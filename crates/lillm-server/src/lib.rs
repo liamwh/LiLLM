@@ -1,4 +1,3 @@
-//! Control plane, persistence and HTTP contracts.
-//! Bootstrap placeholder; implementation intentionally deferred.
+//! Axum control plane. Implementation in progress.
 
 #![forbid(unsafe_code)]

@@ -1,9 +1,32 @@
 [package]
 name = "lillm-inference"
+description = "Generation, KV cache, quantisation, canonical SafeTensors bundle, ONNX and GGUF export with independent runtime validation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Generation, quantisation and portable model exports"
 
 [dependencies]
+lillm-core.workspace = true
+lillm-data.workspace = true
+burn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+safetensors.workspace = true
+prost.workspace = true
+ort.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[features]
+cuda = ["burn/cuda"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

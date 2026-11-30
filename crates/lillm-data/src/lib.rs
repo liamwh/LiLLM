@@ -1,4 +1,11 @@
-//! Dataset acquisition, tokenizer and reproducible batches.
-//! Bootstrap placeholder; implementation intentionally deferred.
+//! Data: dataset acquisition and provenance, the from-scratch byte-level BPE
+//! tokenizer, versioned memory-mapped token shards, reproducible packing and
+//! batching, and the deterministic post-training fixture datasets.
 
 #![forbid(unsafe_code)]
+
+pub mod batching;
+pub mod dataset;
+pub mod fixtures;
+pub mod shards;
+pub mod tokenizer;

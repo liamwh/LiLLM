@@ -1,2 +1,1 @@
-//! Placeholder for `nvml`.
-//! No implementation; not yet registered in the crate module tree.
+//! `nvml` module. Implementation in progress.

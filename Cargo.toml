@@ -3,9 +3,10 @@ resolver = "3"
 members = [
     "crates/lillm-core",
     "crates/lillm-data",
+    "crates/lillm-telemetry",
+    "crates/lillm-registry",
     "crates/lillm-train",
     "crates/lillm-inference",
-    "crates/lillm-telemetry",
     "crates/lillm-server",
     "crates/lillm-cli",
 ]
@@ -15,3 +16,93 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
+rust-version = "1.99"
+
+[workspace.dependencies]
+lillm-core = { path = "crates/lillm-core" }
+lillm-data = { path = "crates/lillm-data" }
+lillm-telemetry = { path = "crates/lillm-telemetry" }
+lillm-registry = { path = "crates/lillm-registry" }
+lillm-train = { path = "crates/lillm-train" }
+lillm-inference = { path = "crates/lillm-inference" }
+lillm-server = { path = "crates/lillm-server" }
+
+# --- ML framework (Burn 0.22: runtime device dispatch, no backend generics) ---
+burn = { version = "=0.22.1", default-features = false, features = ["std", "optim", "flex", "autodiff"] }
+burn-pack = "=0.22.1"
+burn-onnx = { version = "=0.22.0", default-features = false, features = ["export"] }
+safetensors = "0.8.0"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic"] }
+prost = "0.14"
+tokenizers = "0.23.2"
+nvml-wrapper = "0.13.0"
+
+# --- Serialization, config, errors ---
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "=1.2.3"
+thiserror = "2"
+
+jiff = { version = "1.0.3", features = ["serde"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+rand = "0.9"
+rand_chacha = "0.9"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+
+# --- Storage and data ---
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+memmap2 = "0.9"
+fs4 = "1.1.0"
+arrow = "60.2.0"
+parquet = "60.2.0"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip", "json"] }
+regex = "1.13"
+fancy-regex = "0.20"
+
+# --- Async runtime, HTTP, API ---
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "io-util", "net", "process"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures = "0.3"
+axum = { version = "0.8", features = ["json", "macros", "tokio", "http1"] }
+tower = { version = "0.5", features = ["util", "limit", "timeout", "load-shed"] }
+tower-http = { version = "0.7", features = ["fs", "trace", "limit", "set-header", "timeout"] }
+utoipa = { version = "6", features = ["axum_extras", "uuid", "preserve_order"] }
+clap = { version = "4.6", features = ["derive", "cargo", "wrap_help"] }
+
+# --- Observability ---
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+# --- Dev ---
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+opt-level = 1

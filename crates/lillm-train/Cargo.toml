@@ -1,9 +1,37 @@
 [package]
 name = "lillm-train"
+description = "Optimisers, schedules, training loop, post-training, evaluation, native checkpoints, experiments and the durable worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Worker, optimisation, pre-training and post-training"
 
 [dependencies]
+lillm-core.workspace = true
+lillm-data.workspace = true
+lillm-telemetry.workspace = true
+lillm-registry.workspace = true
+lillm-inference.workspace = true
+burn.workspace = true
+burn-pack.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+jiff.workspace = true
+uuid.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tracing.workspace = true
+
+[features]
+cuda = ["burn/cuda", "lillm-core/cuda", "lillm-inference/cuda"]
+nvml = ["lillm-telemetry/nvml"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

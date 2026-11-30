@@ -1,4 +1,4 @@
-//! Worker, optimisation, pre-training and post-training.
-//! Bootstrap placeholder; implementation intentionally deferred.
+//! Optimisers, schedules, training, post-training, evaluation, checkpoints and the worker.
+//! Implementation in progress.
 
 #![forbid(unsafe_code)]

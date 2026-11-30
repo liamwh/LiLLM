@@ -1,4 +1,3 @@
-//! Generation, quantisation and portable model exports.
-//! Bootstrap placeholder; implementation intentionally deferred.
+//! Generation, KV cache, quantisation and portable exports. Implementation in progress.
 
 #![forbid(unsafe_code)]

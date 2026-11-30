@@ -1,2 +1,1 @@
-//! Placeholder for `batching`.
-//! No implementation; not yet registered in the crate module tree.
+//! `batching` module. Implementation in progress.

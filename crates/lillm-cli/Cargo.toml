@@ -1,9 +1,36 @@
 [package]
 name = "lillm-cli"
+description = "The lillm command line interface and service entrypoints"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "CLI and automation entrypoint"
+
+[[bin]]
+name = "lillm"
+path = "src/main.rs"
 
 [dependencies]
+lillm-core.workspace = true
+lillm-data.workspace = true
+lillm-telemetry.workspace = true
+lillm-registry.workspace = true
+lillm-train.workspace = true
+lillm-inference.workspace = true
+lillm-server.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+jiff.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[features]
+cuda = ["lillm-server/cuda", "lillm-train/cuda", "lillm-core/cuda", "lillm-inference/cuda"]
+nvml = ["lillm-train/nvml", "lillm-telemetry/nvml"]
+
+[lints]
+workspace = true

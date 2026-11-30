@@ -1,2 +1,1 @@
-//! Placeholder for `shards`.
-//! No implementation; not yet registered in the crate module tree.
+//! `shards` module. Implementation in progress.
