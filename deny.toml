@@ -12,7 +12,21 @@ feature-depth = 1
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+# Every ignore is a transitive dependency of an approved crate with no
+# lockfile-fixable upgrade; the ban targets first-party use, not graph
+# presence. New advisories still surface as errors.
+ignore = [
+    # chrono is unmaintained (RUSTSEC-2026-0543). Transitive via arrow/parquet
+    # 60.2 (lillm-telemetry) and hf-hub (lillm-data); first-party chrono is
+    # banned (AGENTS.md, clippy.toml). No safe upgrade: arrow 60.x pins it.
+    "RUSTSEC-2026-0543",
+    # humantime is unmaintained (RUSTSEC-2026-0542). Transitive via
+    # xet-runtime -> hf-xet -> hf-hub (lillm-data). No first-party use.
+    "RUSTSEC-2026-0542",
+    # paste is unmaintained (RUSTSEC-2024-0436). Transitive via burn-dispatch
+    # -> burn 0.22.1 (lillm-core); pinned by the Burn qualification (ADR-008).
+    "RUSTSEC-2024-0436",
+]
 
 [licenses]
 version = 2
@@ -31,6 +45,11 @@ allow = [
     "CC0-1.0",
     "BSL-1.0",
     "OpenSSL",
+    # MPL-2.0: weak file-level copyleft, no SaaS/network obligation; transitive
+    # via colored, option-ext (CLI/config stack).
+    "MPL-2.0",
+    # CDLA-Permissive-2.0: permissive data licence; webpki-root-certs TLS roots.
+    "CDLA-Permissive-2.0",
 ]
 exceptions = []
 
@@ -68,5 +87,5 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
-[patches]
-ignore = []
+# cargo-deny 0.20.2 has no [patches] table; it was removed as an invalid key.
+# Patches are governed by the workspace manifest and ADR-032, not here.

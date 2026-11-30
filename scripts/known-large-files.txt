@@ -1,0 +1,10 @@
+# Files exempt from the advisory source-line-limit check.
+# Each entry is a path relative to the repo root. Lines starting with # are
+# comments. The check is advisory; this list suppresses known-cohesive files.
+#
+# These are large by nature (data-format encoders, exhaustive test suites).
+# Split them only when a real module-boundary reason appears, not to satisfy
+# the count. Remove an entry once the file is brought under the soft limit.
+crates/lillm-telemetry/src/jsonl/mod.rs
+crates/lillm-telemetry/src/parquet_export/mod.rs
+crates/lillm-registry/src/tests.rs

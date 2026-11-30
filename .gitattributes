@@ -1,0 +1,12 @@
+# Default: normalise line endings to LF across platforms.
+* text=auto eol=lf
+*.{cmd,[cC][mM][dD]} text eol=crlf
+*.{bat,[bB][aA][tT]} text eol=crlf
+
+# Never let Git mangle binary artefacts (weights, shards, parquet, onnx).
+*.safetensors binary
+*.gguf binary
+*.onnx binary
+*.parquet binary
+*.bin binary
+*.npz binary

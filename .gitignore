@@ -16,3 +16,6 @@
 .env.*
 !.env.example
 .DS_Store
+
+# nextest JUnit reports
+junit*.xml

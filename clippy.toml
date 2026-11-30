@@ -1,0 +1,42 @@
+# Clippy configuration for LiLLM (adapted from Evidia).
+#
+# Compile-time enforcement of the dependency bans in AGENTS.md and ADR-032.
+# These lints are `warn` by default; `cargo clippy -D warnings` (the project
+# gate) turns every hit into an error, so a banned crate cannot be introduced
+# silently. cargo-deny is the second gate (bans rusqlite/fs2/fs4/sea-orm/diesel
+# in the graph); this file catches first-party use of the time/error crates.
+
+# Disallow inline format-arg mixing so `tracing`/`format!` sites stay uniform.
+allow-mixed-uninlined-format-args = false
+
+# =============================================================================
+# Disallowed Types (banned crates — AGENTS.md, ADR-032)
+# =============================================================================
+disallowed-types = [
+    # chrono is banned; use jiff (jiff::Timestamp, jiff::Zoned, jiff::civil::Date).
+    { path = "chrono::DateTime", reason = "use jiff::Timestamp / jiff::Zoned (AGENTS.md)" },
+    { path = "chrono::NaiveDate", reason = "use jiff::civil::Date (AGENTS.md)" },
+    { path = "chrono::NaiveDateTime", reason = "use jiff::civil::DateTime (AGENTS.md)" },
+    { path = "chrono::Duration", reason = "use jiff::SignedDuration / std::time::Duration (AGENTS.md)" },
+    { path = "chrono::Utc", reason = "use jiff::TimeZone (AGENTS.md)" },
+    # The `time` crate is banned; use jiff.
+    { path = "time::OffsetDateTime", reason = "use jiff::Zoned / jiff::Timestamp (AGENTS.md)" },
+    { path = "time::PrimitiveDateTime", reason = "use jiff::civil::DateTime (AGENTS.md)" },
+    # anyhow is banned; thiserror in libraries, color-eyre in binaries.
+    { path = "anyhow::Error", reason = "use thiserror (library) or color-eyre (binary)" },
+    # once_cell is banned; use std::sync::OnceLock / LazyLock.
+    { path = "once_cell::sync::Lazy", reason = "use std::sync::LazyLock" },
+    { path = "once_cell::sync::OnceCell", reason = "use std::sync::OnceLock" },
+    { path = "once_cell::race::OnceBox", reason = "use std::sync::OnceLock" },
+]
+
+# =============================================================================
+# Disallowed Methods (banned crates — AGENTS.md, ADR-032)
+# =============================================================================
+disallowed-methods = [
+    { path = "anyhow::anyhow", reason = "use thiserror / color-eyre (AGENTS.md)" },
+    { path = "anyhow::bail", reason = "use thiserror / color-eyre (AGENTS.md)" },
+    { path = "anyhow::ensure", reason = "use thiserror / color-eyre (AGENTS.md)" },
+    { path = "rand::rng", reason = "use rand_chacha::ChaCha20Rng explicitly (ADR-032)" },
+    { path = "rand::thread_rng", reason = "use rand_chacha::ChaCha20Rng explicitly (ADR-032)" },
+]

@@ -1,0 +1,32 @@
+# cargo-nextest configuration. CPU tests are the default and the CI gate
+# (ADR-029). CUDA tests are opt-in behind the `cuda` feature.
+#
+# The `gpu` group below is supplementary: it only serialises tests whose names
+# contain `cuda`. It does not acquire the shared GPU job lease (ADR-004) and does
+# not satisfy the electricity authorisation (ADR-028); GPU runs need both.
+
+[test-groups.gpu]
+max-threads = 1
+
+[profile.default]
+slow-timeout = { period = "120s", terminate-after = 2 }
+fail-fast = false
+
+[[profile.default.overrides]]
+filter = 'test(cuda)'
+test-group = 'gpu'
+
+[profile.default.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true
+
+[profile.ci]
+fail-fast = false
+success-output = "never"
+failure-output = "immediate"
+
+[profile.ci.junit]
+path = "junit-ci.xml"
+store-success-output = false
+store-failure-output = true

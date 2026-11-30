@@ -1,0 +1,20 @@
+# Rust formatting (adapted from Evidia). LiLLM code uses 4-space indentation,
+# so hard_tabs/tab_spaces differ from Evidia's tab style on purpose.
+# Nightly-only options are noted; enable them when they reach stable.
+edition = "2024"
+style_edition = "2024"
+
+# group_imports = "StdExternalCrate" # nightly-only
+max_width = 100
+hard_tabs = false
+tab_spaces = 4
+remove_nested_parens = true
+use_try_shorthand = true
+use_field_init_shorthand = true
+
+# comment_width = 80        # nightly-only
+# wrap_comments = true      # nightly-only
+# imports_granularity = "Crate" # nightly-only
+use_small_heuristics = "Default"
+reorder_imports = true
+newline_style = "Unix"

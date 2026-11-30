@@ -1,0 +1,11 @@
+# Cargo configuration (adapted from Evidia).
+#
+# Linker and RUSTFLAGS (mold on Linux) are set by the Nix dev shell in
+# flake.nix, not here, so this file does not duplicate them and clobber the
+# shell's RUSTFLAGS.
+
+[net]
+git-fetch-with-cli = true
+
+# (No rustc-wrapper: sccache is not in the Nix dev shell, and setting it here
+# would break `nix develop` builds. Add it to flake.nix first if wanted.)

@@ -2,7 +2,7 @@
 
 This repository implements `spec.md` (LiLLM — Little model. Large lessons.). Read `README.md`, `docs/adr/README.md` and the applicable ADRs before changing code. `docs/implementation-status.md` is the authoritative traceability matrix; update it when behaviour or evidence changes.
 
-Read `docs/rust-guidelines.md` before writing or reviewing Rust: crate boundaries, domain newtypes, `tracing` instrumentation, config/secrets, error settlement, SQL parameterisation, property testing and Cargo.toml versioning.
+Read `docs/rust-guidelines.md` before writing or reviewing Rust. `scripts/check.sh` is the CPU-only gate (rustfmt, clippy `-D warnings`, `cargo deny`, nextest, plus advisory markdownlint and file-size reports); it never runs GPU tests. Project OMP rules live in `.omp/rules/`.
 
 - Treat accepted decisions as constraints; document proposed changes in an ADR before proceeding.
 - ML application code must be Rust (Burn 0.22.1 for tensors, autodiff and devices). Frontend uses SvelteKit, TypeScript, TailwindCSS, Effect and Effect Schema. No handwritten CSS in Svelte components unless genuinely necessary and justified. No Python training or inference dependency; TypeScript is approved for presentation only.

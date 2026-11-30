@@ -1,0 +1,21 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+# Rust is owned by rustfmt (4-space, see rustfmt.toml); keep editor defaults aligned.
+[*.rs]
+indent_size = 4
+
+# TOML is not formatted by rustfmt; 2 spaces is the workspace convention.
+[*.toml]
+indent_size = 2
+
+# Markdown: keep trailing spaces (hard line breaks), trim elsewhere.
+[*.md]
+trim_trailing_whitespace = false

@@ -52,6 +52,7 @@ The web server and worker are separate lifecycle boundaries. Model architecture 
 | `configs` | Future reproducible model and run configurations |
 | `experiments` | Experiment notes, no generated results committed |
 | `docs/adr` | [30 approved architecture decisions](docs/adr/README.md) |
+| `docs/rust-guidelines.md` | Rust coding guidelines (ADRs take precedence) |
 | `docs/research` | [Research and official references](docs/research/README.md) |
 | `docs/learning` | Future executable learning guide |
 | `tests` | Cross-crate and end-to-end testing placeholders |
