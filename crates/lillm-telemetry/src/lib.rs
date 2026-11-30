@@ -11,5 +11,6 @@ pub mod energy;
 pub mod events;
 pub mod jsonl;
 pub mod ledger;
+pub mod migration;
 pub mod nvml;
 pub mod parquet_export;
