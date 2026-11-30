@@ -1,0 +1,15 @@
+{
+	"name": "lillm-tooling",
+	"private": true,
+	"type": "module",
+	"description": "Root tooling for LiLLM git hooks (commitlint, Biome); not the LiLLM Studio app, which lives in frontend/",
+	"scripts": {
+		"prepare": "[ -n \"$CI\" ] || (git config --get core.hooksPath >/dev/null || prek install)"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.5.2",
+		"@commitlint/cli": "^20.2.0",
+		"@commitlint/config-conventional": "^20.2.0",
+		"@commitlint/types": "^20.2.0"
+	}
+}

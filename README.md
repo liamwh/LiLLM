@@ -73,6 +73,17 @@ git init
 
 Read the [ADR register](docs/adr/README.md) and [research bibliography](docs/research/README.md). The Cargo manifests describe an empty, dependency-free library workspace; source files are explicit placeholders, not functional implementations. Frontend package metadata is deliberately minimal. The agent will select and pin compatible dependencies and generate lockfiles and the Nix flake during implementation. Do not start a GPU job from this scaffold.
 
+## Development tooling
+
+Git hooks run under [prek](https://prek.j178.dev/). After cloning:
+
+```sh
+bun install    # installs root tooling (commitlint, Biome) and the hooks
+just hooks-install
+```
+
+`.pre-commit-config.yaml` covers secret scanning (ripsecrets), cross-platform path safety, conflict-marker/whitespace hygiene, TOML/YAML parsing, JSON formatting (Biome), Markdown lint, `Cargo.lock` consistency, `rustfmt`, targeted `clippy` and the Nix flake once `flake.nix` exists. Commit messages follow Conventional Commits (`feat(core): …`). `just` lists the recipes; `just hooks-run-all` checks every file.
+
 ## Licence
 
 Original source code is licensed under Apache-2.0; see [LICENSE](LICENSE). Dataset, dependency and exported model terms must be reviewed separately before redistribution.

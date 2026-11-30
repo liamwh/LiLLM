@@ -11,4 +11,5 @@ This is a repository bootstrap, not the implementation specification. Read `READ
 - Prefer complete, tested reference algorithms before fused optimisations. No arbitrary changes to experiment parameters during recovery.
 - Validate API and SSE payloads at the TypeScript runtime boundary with Effect Schema; keep generated API types and schemas consistent.
 - Keep generated datasets, checkpoints, weights, credentials, experiment logs and build output out of Git. Commit dependency lockfiles once generated.
+- Run `just hooks-install` after cloning; prek enforces secrets, path safety, hygiene, rustfmt, clippy, JSON/Markdown lint and Conventional Commits. Fix hook failures at the source, never with `--no-verify`.
 - Report evidence, limitations and any decisions not approved by the owner. Never fabricate results.
