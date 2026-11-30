@@ -12,7 +12,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 jiff.workspace = true
 uuid.workspace = true
-rusqlite.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
 sha2.workspace = true
 hex.workspace = true
 arrow.workspace = true
@@ -20,12 +21,16 @@ parquet.workspace = true
 rand.workspace = true
 tracing.workspace = true
 nvml-wrapper = { workspace = true, optional = true }
+csv.workspace = true
+tokio-util.workspace = true
 
 [features]
 nvml = ["dep:nvml-wrapper"]
 
 [dev-dependencies]
 tempfile.workspace = true
+proptest.workspace = true
+approx.workspace = true
 
 [lints]
 workspace = true

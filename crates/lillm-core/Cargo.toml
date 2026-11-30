@@ -17,6 +17,7 @@ sha2.workspace = true
 hex.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+serde_path_to_error = "=0.1.20"
 
 [features]
 cuda = ["burn/cuda"]

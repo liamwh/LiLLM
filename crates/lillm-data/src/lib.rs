@@ -2,7 +2,7 @@
 //! tokenizer, versioned memory-mapped token shards, reproducible packing and
 //! batching, and the deterministic post-training fixture datasets.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod batching;
 pub mod dataset;

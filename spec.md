@@ -56,6 +56,18 @@ For an existing ledger, apply an audited, idempotent migration of the project ce
 9. Dense and looped models train from random weights on fixtures, with verified shared gradients, unique parameter counts, logical-depth cache parity, configurable fixed/variable recurrence and input reinjection; all three matched comparison plans are executable under the same budget rules.
 10. SafeTensors is the authoritative portable bundle; real ONNX Runtime CPU inference for dense and fixed-depth looped fixtures and real llama.cpp inference for a trained Qwen-compatible fixture are required. Quantised GGUF is verified on an eligible fixture. Unsupported model/format combinations are explicit errors, not mislabeled exports. No external runtime replaces native Rust inference.
 
+### 0.5 Revision 2.1: dependency governance (owner amendment, 2026-11-30)
+
+The owner issued a dependency-governance amendment on 2026-11-30 that supersedes ambiguous dependency-selection wording above. It is recorded in [ADR-032](docs/adr/032-dependency-governance.md) (approved dependencies, storage and concurrency, frontend and testing tooling) and [ADR-031](docs/adr/031-unsafe-memory-mapping.md) (unsafe-code policy for memory-mapped shards). Key points:
+
+- All SQLite access uses SQLx (Tokio runtime, embedded migrations, compile-time checked query macros with committed offline metadata); rusqlite, SeaORM and Diesel are not used. Database access and migrations are centralised in one shared persistence boundary (`lillm_telemetry::migration`, reused by `lillm-registry`).
+- Dataset downloads use the official `hf-hub` crate at a pinned revision; HTTP uses Axum/Tower/tower-http/utoipa/utoipa-axum; cancellation uses `tokio-util`; randomness uses `ChaCha20Rng` explicitly; CLI tests use `assert_cmd`/`predicates`, property tests `proptest`, numerical assertions `approx`, HTTP tests `wiremock`, microbenchmarks `criterion`.
+- Checked integer newtypes represent money, energy, power, token counts, parameter counts and optimiser steps; ledger arithmetic uses conservative rounding and wide intermediates. The EUR 15 / EUR 12 / EUR 3 budget is unchanged.
+- Memory-mapped shards are the single audited `unsafe` boundary (ADR-031); all other crates keep `#![forbid(unsafe_code)]`.
+- Shared dependencies and feature selections live in the Cargo workspace manifest; member crates inherit them. Versions are pinned and lockfiles committed; `cargo-deny` checks advisories, licences and duplicated majors; `cargo-nextest` is the test runner. Material deviations require an ADR and owner approval.
+- Frontend: TailwindCSS v4, shadcn-svelte with Lucide icons, `openapi-typescript` contract generation, Effect Schema runtime validation, Vitest unit tests and Playwright browser integration tests.
+- No GPU electricity is spent solely to validate these dependency changes.
+
 ## 1. Architecture and implementation boundaries (ADR-001–010, 029–030)
 
 ### 1.1 System architecture

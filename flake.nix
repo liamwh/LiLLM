@@ -1,0 +1,96 @@
+{
+  description = "LiLLM - Little model. Large lessons. A local language-model research laboratory.";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+  };
+
+  outputs = { self, nixpkgs, flake-utils }:
+    let
+      # Rust toolchain version pinned in rust-toolchain.toml; nixpkgs must provide it.
+      toolchainVersion = "1.99.1";
+      lib = nixpkgs.lib;
+    in
+    flake-utils.lib.eachDefaultSystem (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+        isLinux = system == "x86_64-linux" || system == "aarch64-linux";
+        llvmPackages = pkgs.llvmPackages;
+
+        # Tooling shared by the CPU and CUDA shells. onnxruntime and llama.cpp are
+        # the independent export validators (CPU execution providers only);
+        # cargo-nextest, cargo-deny and sqlx-cli are the governance tools (ADR-032).
+        common = [
+          pkgs.rustc
+          pkgs.cargo
+          pkgs.rustfmt
+          pkgs.clippy
+          pkgs.rust-analyzer
+          pkgs.cargo-nextest
+          pkgs.cargo-deny
+          pkgs.sqlx-cli
+          pkgs.bun
+          pkgs.onnxruntime
+          pkgs.llama-cpp
+          pkgs.pkg-config
+          pkgs.git
+          pkgs.curl
+        ] ++ lib.optionals isLinux [ pkgs.mold ];
+
+        commonEnv = {
+          ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime.so";
+          LILLM_LLAMA_CPP_BIN = "${pkgs.llama-cpp}/bin";
+          RUSTFLAGS = lib.optionalString isLinux "-C link-arg=-fuse-ld=mold";
+        };
+
+        cpuShell = pkgs.mkShell {
+          name = "lillm-cpu";
+          packages = common;
+          env = commonEnv // {
+            LILLM_DOC = "CPU dev shell: cargo build/test run on the Burn flex CPU backend; the cuda feature is off.";
+          };
+          shellHook = ''
+            echo "LiLLM CPU shell: rustc ${pkgs.rustc.version}, bun ${pkgs.bun.version}"
+            echo "  ORT_DYLIB_PATH=$ORT_DYLIB_PATH"
+            echo "  LILLM_LLAMA_CPP_BIN=$LILLM_LLAMA_CPP_BIN"
+            if [ "$(rustc --version | cut -d' ' -f2)" != "${toolchainVersion}" ]; then
+              echo "warning: nixpkgs rustc $(rustc --version) differs from pinned ${toolchainVersion}"
+            fi
+          '';
+        };
+
+        # CUDA shell for the RTX 3090 (Ampere, sm_86). The NVIDIA driver is NOT
+        # provided by this shell and is never replaced: it must already be installed
+        # on the host (NixOS `hardware.nvidia` or the vendor driver). CubeCL loads
+        # libcuda from the driver at run time and uses NVRTC/PTX from the toolkit.
+        cudaShell = pkgs.mkShell {
+          name = "lillm-cuda";
+          packages = common ++ (with pkgs.cudaPackages; [
+            cudatoolkit
+            cuda_nvrtc
+            cuda_cudart
+          ]);
+          env = commonEnv // {
+            CUDA_PATH = pkgs.cudaPackages.cudatoolkit;
+            LILLM_DOC = "CUDA dev shell: build with --features cuda; requires a working NVIDIA driver on the host.";
+          };
+          shellHook = ''
+            echo "LiLLM CUDA shell: ${pkgs.cudaPackages.cudatoolkit.version} (toolkit); driver must be provided by the host"
+            echo "  build/test: cargo nextest run -p lillm-core --features cuda"
+          '';
+        };
+      in
+      {
+        devShells = {
+          default = cpuShell;
+          cpu = cpuShell;
+        } // lib.optionalAttrs isLinux { cuda = cudaShell; };
+      })
+    // {
+      # NixOS service units for the control plane and the independent worker are
+      # defined in nix/lillm-services.nix and exposed as a NixOS module.
+      nixosModules.lillm = import ./nix/lillm-services.nix { inherit self nixpkgs; };
+      nixosModules.default = self.nixosModules.lillm;
+    };
+}

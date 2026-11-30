@@ -1,0 +1,72 @@
+# cargo-deny policy (ADR-032). Run with `cargo deny check` inside the Nix shell.
+# Advisories and yanked crates are errors; licences must be in the allow list;
+# crates replaced by owner decision are banned from the graph entirely.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "BSL-1.0",
+    "OpenSSL",
+]
+exceptions = []
+
+[[bans.deny]]
+name = "rusqlite"
+reason = "replaced by SQLx (ADR-032)"
+
+[[bans.deny]]
+name = "fs2"
+reason = "replaced by std File::try_lock (ADR-032)"
+
+[[bans.deny]]
+name = "fs4"
+reason = "replaced by std File::try_lock (ADR-032)"
+
+[[bans.deny]]
+name = "sea-orm"
+reason = "not approved (ADR-032)"
+
+[[bans.deny]]
+name = "diesel"
+reason = "not approved (ADR-032)"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+skip = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[patches]
+ignore = []

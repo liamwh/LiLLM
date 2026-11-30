@@ -26,6 +26,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+proptest.workspace = true
+approx.workspace = true
+rand_distr.workspace = true
 
 [lints]
 workspace = true

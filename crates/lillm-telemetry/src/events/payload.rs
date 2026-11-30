@@ -1,0 +1,416 @@
+//! Typed payload contracts, one struct per [`EventKind`](super::EventKind).
+//!
+//! All fields are unit-suffixed. Optional readings (`Option<f64>` and friends)
+//! serialise to `null` and mean *unavailable*; they are never `0` or NaN.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// One entry of a per-parameter-group scalar (learning rate, weight decay, …).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupValue {
+    /// Optimiser group name (for example `embeddings`, `matrices`, `scalars`).
+    pub group: String,
+    /// Value of the scalar for that group.
+    pub value: f64,
+}
+
+/// Histogram of a gradient or activation statistic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Histogram {
+    /// Bin edges, `counts.len() + 1` ascending values.
+    pub bin_edges: Vec<f64>,
+    /// Number of observations per bin.
+    pub counts: Vec<u64>,
+}
+
+/// State change between two recurrent iterations of the shared core block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IterationDelta {
+    /// Iteration index starting at 1.
+    pub iteration: u32,
+    /// Relative L2 change of the residual state,
+    /// `‖h_t − h_{t−1}‖₂ / (‖h_{t−1}‖₂ + ε)`, evaluated over valid positions.
+    pub rel_l2_delta: f64,
+    /// Cosine similarity `⟨h_t, h_{t−1}⟩ / (‖h_t‖₂ ‖h_{t−1}‖₂ + ε)`.
+    pub cosine: f64,
+}
+
+/// Checkpoint lineage of a resumed attempt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lineage {
+    /// Run the parent attempt belonged to.
+    pub parent_run_id: Uuid,
+    /// Checkpoint the attempt was resumed from.
+    pub checkpoint_id: Uuid,
+    /// Stage name the checkpoint belongs to (for example `pretrain`).
+    pub stage: String,
+}
+
+/// Phase transition of a run or attempt: `started | completed | failed |
+/// cancelled | budget_stopped | interrupted`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LifecyclePayload {
+    /// Phase name (free text so that new phases remain readable).
+    pub phase: String,
+    /// Human-readable detail.
+    pub message: Option<String>,
+    /// SHA-256 of the resolved configuration.
+    pub config_digest: Option<String>,
+    /// Git revision the worker was built from.
+    pub git_revision: Option<String>,
+    /// Whether the working tree had uncommitted changes.
+    pub git_dirty: Option<bool>,
+    /// Base random seed of the attempt.
+    pub seed: Option<u64>,
+    /// Checkpoint lineage when the attempt resumed from a checkpoint.
+    pub lineage: Option<Lineage>,
+    /// Free-form provenance (tool versions, host, …).
+    pub provenance: Option<serde_json::Value>,
+}
+
+impl LifecyclePayload {
+    /// Lifecycle event carrying only a phase.
+    pub fn new(phase: impl Into<String>) -> Self {
+        Self {
+            phase: phase.into(),
+            message: None,
+            config_digest: None,
+            git_revision: None,
+            git_dirty: None,
+            seed: None,
+            lineage: None,
+            provenance: None,
+        }
+    }
+}
+
+/// One optimiser step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainStepPayload {
+    /// Optimiser step index.
+    pub optimizer_step: u64,
+    /// Micro step (gradient accumulation) within the optimiser step.
+    pub micro_step: Option<u64>,
+    /// Number of recurrent iterations executed (`R`), fixed or sampled.
+    pub loop_count: Option<u32>,
+    /// Target tokens that contribute to the loss.
+    pub valid_tokens: u64,
+    /// Padding tokens in the batch.
+    pub padded_tokens: u64,
+    /// Non-padding tokens processed.
+    pub processed_tokens: u64,
+    /// Cumulative tokens processed by the attempt.
+    pub total_tokens: u64,
+    /// Training cross-entropy in nats per token,
+    /// `−Σ log p(y_t | y_<t) / valid_tokens`.
+    pub train_ce_nats: f64,
+    /// Learning rate per optimiser group.
+    pub lr: Vec<GroupValue>,
+    /// Weight decay per optimiser group.
+    pub weight_decay: Vec<GroupValue>,
+    /// Global gradient L2 norm before clipping.
+    pub grad_norm_before_clip: Option<f64>,
+    /// Global gradient L2 norm after clipping.
+    pub grad_norm_after_clip: Option<f64>,
+    /// L2 norm of the parameter update of this step.
+    pub update_norm: Option<f64>,
+    /// Global L2 norm of all parameters.
+    pub param_norm: Option<f64>,
+    /// Throughput, `processed_tokens / step_wall_s`.
+    pub tokens_per_s: Option<f64>,
+    /// Wall-clock duration of the step.
+    pub step_wall_ms: Option<u64>,
+    /// Time spent in device kernels (model forward/backward, optimiser).
+    pub compute_ms: Option<u64>,
+    /// Time spent in the optimiser update.
+    pub optimizer_ms: Option<u64>,
+    /// Time spent waiting for data (tokenisation, batching, host-to-device).
+    pub data_ms: Option<u64>,
+    /// Wall (whole-machine) electrical energy of the step.
+    pub wall_joules: Option<u64>,
+    /// Board (GPU) electrical energy of the step.
+    pub gpu_joules: Option<u64>,
+    /// Electricity cost of the step in micro-euros (1e-6 EUR), exact integer.
+    pub cost_micro_eur: Option<u64>,
+    /// Estimated FLOPs of the step under the documented assumptions.
+    pub estimated_flops: Option<f64>,
+    /// Peak device memory allocated during the step.
+    pub peak_vram_bytes: Option<u64>,
+    /// Energy source used for this step (`measured`, `estimate`, …).
+    pub elapsed_energy_source: Option<String>,
+}
+
+/// Aggregate over a window of consecutive optimiser steps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainAggregatePayload {
+    /// Number of steps in the window.
+    pub window_steps: u64,
+    /// Arithmetic mean of `train_ce_nats` over the window.
+    pub mean_ce_nats: f64,
+    /// Mean gradient norm before clipping.
+    pub mean_grad_norm: Option<f64>,
+    /// Maximum gradient norm before clipping.
+    pub max_grad_norm: Option<f64>,
+    /// Mean throughput over the window.
+    pub mean_tokens_per_s: Option<f64>,
+    /// Steps with a non-finite loss or gradient.
+    pub nonfinite_steps: u64,
+    /// Steps whose gradient was clipped.
+    pub clipped_steps: u64,
+}
+
+/// Evaluation on one split at a given step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValidationPayload {
+    /// Optimiser step the evaluation ran at.
+    pub optimizer_step: u64,
+    /// Split name (`validation`, `test`, …).
+    pub split: String,
+    /// Cross-entropy in nats per token.
+    pub ce_nats: f64,
+    /// `exp(ce_nats)`; `None` when it overflows or is undefined.
+    pub perplexity: Option<f64>,
+    /// Bits per byte of raw text, `ce_nats × n_valid_tokens / (ln 2 × raw_bytes)`.
+    pub bpb: Option<f64>,
+    /// Tokens that contribute to the loss.
+    pub n_valid_tokens: u64,
+    /// Raw UTF-8 bytes of the evaluated text.
+    pub raw_bytes: Option<u64>,
+    /// Number of evaluated documents.
+    pub documents: Option<u64>,
+    /// Share of the split that was evaluated, in percent.
+    pub coverage_pct: Option<f64>,
+    /// Evaluation throughput.
+    pub samples_per_second: Option<f64>,
+}
+
+/// One generated text sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SamplePayload {
+    /// Optimiser step the sample was generated at.
+    pub optimizer_step: u64,
+    /// Prompt text.
+    pub prompt: String,
+    /// Prompt token identifiers.
+    pub prompt_token_ids: Vec<u32>,
+    /// Generated text.
+    pub generated: String,
+    /// Generated token identifiers.
+    pub generated_token_ids: Vec<u32>,
+    /// Sampling seed.
+    pub seed: u64,
+    /// Sampling temperature.
+    pub temperature: f64,
+    /// Top-k cutoff.
+    pub top_k: Option<u32>,
+    /// Top-p (nucleus) cutoff.
+    pub top_p: Option<f64>,
+    /// Recurrent iterations used for generation.
+    pub loop_count: Option<u32>,
+    /// Why generation stopped (`eos`, `length`, `stop_sequence`, …).
+    pub stop_reason: String,
+    /// Mean token log-probability of the generated tokens.
+    pub logprob_mean: Option<f64>,
+}
+
+/// Gradient statistics of one optimiser group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GradientSummaryPayload {
+    /// Optimiser step the statistics describe.
+    pub optimizer_step: u64,
+    /// Optimiser group name.
+    pub group: String,
+    /// L2 norm of the group's gradients.
+    pub grad_norm: Option<f64>,
+    /// Largest absolute gradient.
+    pub grad_max_abs: Option<f64>,
+    /// Number of non-finite gradient entries.
+    pub nonfinite_count: u64,
+    /// Largest absolute activation in the group's outputs.
+    pub activation_max_abs: Option<f64>,
+    /// Gradient magnitude histogram.
+    pub histogram: Option<Histogram>,
+}
+
+/// Checkpoint written to disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointPayload {
+    /// Identifier of the checkpoint directory.
+    pub checkpoint_id: Uuid,
+    /// Optimiser step captured.
+    pub optimizer_step: u64,
+    /// `initial | periodic | best | final | budget_stop`.
+    pub kind: String,
+    /// Digest of the checkpoint contents.
+    pub path_digest: String,
+    /// Total size on disk.
+    pub bytes: u64,
+    /// Time spent writing the checkpoint.
+    pub duration_ms: u64,
+    /// Whether the checkpoint was reloaded and verified after writing.
+    pub resume_verified: bool,
+}
+
+/// Failure of a run, job or component.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FailurePayload {
+    /// Whether the failure ends the run or job.
+    pub fatal: bool,
+    /// Stable machine-readable code (`OOM`, `CUDA_ERROR`, `DATA_CORRUPT`, …).
+    pub code: String,
+    /// Human-readable message.
+    pub message: String,
+    /// Documents involved, when the failure is data-related.
+    pub document_ids: Option<Vec<String>>,
+    /// Free-form detail (stack, stderr tail, …).
+    pub detail: Option<serde_json::Value>,
+}
+
+/// Statistics of one post-training rollout group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolloutSummaryPayload {
+    /// Post-training method (`grpo`, `dpo`, …).
+    pub method: String,
+    /// Identifier of the prompt the group was generated for.
+    pub prompt_id: String,
+    /// Number of completions in the group.
+    pub group_size: u32,
+    /// Mean reward of the group.
+    pub reward_mean: f64,
+    /// Population standard deviation of the reward.
+    pub reward_std: f64,
+    /// Share of completions that reached the target.
+    pub success_rate: f64,
+    /// Mean completion length.
+    pub mean_length_tokens: f64,
+    /// Whether every completion had the same reward (no learning signal).
+    pub zero_variance: bool,
+    /// Completions rejected as invalid.
+    pub invalid_completions: u32,
+}
+
+/// Throughput and energy benchmark of a fixed workload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkPayload {
+    /// Benchmark name.
+    pub name: String,
+    /// Throughput.
+    pub tokens_per_s: f64,
+    /// Mean step duration.
+    pub step_ms: f64,
+    /// Micro batch size.
+    pub micro_batch: u32,
+    /// Sequence length.
+    pub seq_len: u32,
+    /// Peak device memory.
+    pub peak_vram_bytes: Option<u64>,
+    /// Board electrical energy of the benchmark.
+    pub gpu_joules: Option<u64>,
+    /// Wall electrical energy of the benchmark.
+    pub wall_joules: Option<u64>,
+    /// Board joules per million tokens.
+    pub joules_per_million_tokens: Option<f64>,
+    /// Device identifier.
+    pub device: String,
+    /// Numeric precision (`bf16`, `fp32`, …).
+    pub precision: String,
+}
+
+/// Scalar post-training metrics at a step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PostTrainMetricsPayload {
+    /// Post-training method.
+    pub method: String,
+    /// Optimiser step the metrics describe.
+    pub optimizer_step: u64,
+    /// Named metrics (accuracy, KL, reward, …).
+    pub metrics: Vec<GroupValue>,
+}
+
+/// Recurrent-iteration state convergence at a step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecurrenceDiagnosticsPayload {
+    /// Optimiser step the diagnostics describe.
+    pub optimizer_step: u64,
+    /// Number of recurrent iterations executed (`R`).
+    pub loop_count: u32,
+    /// One entry per iteration after the first, in iteration order.
+    pub iterations: Vec<IterationDelta>,
+}
+
+/// Attempt resumed from a checkpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumePayload {
+    /// Checkpoint resumed from.
+    pub from_checkpoint_id: Uuid,
+    /// Optimiser step the checkpoint captures.
+    pub optimizer_step: u64,
+    /// Last sequence the new attempt considers committed from earlier
+    /// segments (superseded tail records are ignored on replay).
+    pub last_logged_sequence: u64,
+    /// Log segments (attempt ids) whose uncommitted tail was superseded.
+    pub segments_superseded: Vec<String>,
+    /// Why the attempt was resumed (`worker restart`, `preemption`, …).
+    pub reason: String,
+}
+
+/// Unit-of-work progress of a job (tokenisation, export, quantisation, …).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobProgressPayload {
+    /// Job identifier.
+    pub job_id: Uuid,
+    /// Phase name.
+    pub phase: String,
+    /// Units completed so far.
+    pub completed_units: Option<u64>,
+    /// Total units, when known.
+    pub total_units: Option<u64>,
+    /// Human-readable detail.
+    pub message: Option<String>,
+}
+
+/// Ad-hoc inspection summary (attention, activations, per-depth probe, …).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectPayload {
+    /// Inspection kind.
+    pub kind: String,
+    /// Logical layer inspected, when applicable.
+    pub logical_layer: Option<String>,
+    /// Recurrent iteration inspected, when applicable.
+    pub iteration: Option<u32>,
+    /// Free-form summary.
+    pub summary: serde_json::Value,
+}
+
+/// Minimal valid `train_step` payload with every optional reading absent.
+#[cfg(test)]
+pub(crate) fn train_step_fixture(optimizer_step: u64) -> TrainStepPayload {
+    TrainStepPayload {
+        optimizer_step,
+        micro_step: None,
+        loop_count: None,
+        valid_tokens: 1024,
+        padded_tokens: 0,
+        processed_tokens: 1024,
+        total_tokens: 1024 * optimizer_step.max(1),
+        train_ce_nats: 10.0 / (optimizer_step.max(1) as f64),
+        lr: vec![],
+        weight_decay: vec![],
+        grad_norm_before_clip: None,
+        grad_norm_after_clip: None,
+        update_norm: None,
+        param_norm: None,
+        tokens_per_s: None,
+        step_wall_ms: None,
+        compute_ms: None,
+        optimizer_ms: None,
+        data_ms: None,
+        wall_joules: None,
+        gpu_joules: None,
+        cost_micro_eur: None,
+        estimated_flops: None,
+        peak_vram_bytes: None,
+        elapsed_energy_source: None,
+    }
+}
