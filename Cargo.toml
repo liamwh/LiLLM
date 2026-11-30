@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lillm-core",
+    "crates/lillm-data",
+    "crates/lillm-train",
+    "crates/lillm-inference",
+    "crates/lillm-telemetry",
+    "crates/lillm-server",
+    "crates/lillm-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false

@@ -1,0 +1,7 @@
+{
+  "name": "lillm-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LiLLM Studio bootstrap; dependencies and scripts intentionally deferred"
+}

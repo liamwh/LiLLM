@@ -1,0 +1,9 @@
+[package]
+name = "lillm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "CLI and automation entrypoint"
+
+[dependencies]

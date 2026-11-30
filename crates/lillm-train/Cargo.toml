@@ -1,0 +1,9 @@
+[package]
+name = "lillm-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Worker, optimisation, pre-training and post-training"
+
+[dependencies]

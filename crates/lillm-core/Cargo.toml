@@ -1,0 +1,9 @@
+[package]
+name = "lillm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Model mathematics, architecture and numerical reference algorithms"
+
+[dependencies]
