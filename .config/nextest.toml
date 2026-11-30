@@ -2,8 +2,8 @@
 # (ADR-029). CUDA tests are opt-in behind the `cuda` feature.
 #
 # The `gpu` group below is supplementary: it only serialises tests whose names
-# contain `cuda`. It does not acquire the shared GPU job lease (ADR-004) and does
-# not satisfy the electricity authorisation (ADR-028); GPU runs need both.
+# contain `cuda`. It does not take the shared GPU job lease (ADR-004) or book
+# energy (ADR-028). Run CUDA tests through scripts/gpu-run.sh, which does both.
 
 [test-groups.gpu]
 max-threads = 1

@@ -2,7 +2,7 @@
 
 **Little model. Large lessons.**
 
-An educational language model laboratory, built from random weights in Rust on one NVIDIA RTX 3090 (24 GB), with a hard **€10 total project electricity budget**.
+An educational language model laboratory, built from random weights in Rust on one NVIDIA RTX 3090 (24 GB), with a hard **€15 total project electricity budget**.
 
 LiLLM explores the complete lifecycle: data preparation, byte-level BPE, transformer mathematics, pre-training, optimisation, evaluation, post-training, quantisation, generation and interpretability. The aim is understanding, not a production assistant or competitive benchmark score.
 
@@ -16,7 +16,7 @@ LiLLM explores the complete lifecycle: data preparation, byte-level BPE, transfo
 - Prefer transparent mathematics and independent correctness tests before optimising.
 - Train from random initialisation; pin data, dependencies and experiment provenance.
 - Compare research ideas under matched energy and tuning budgets, not merely equal tokens.
-- Stop before the project-wide €10 limit; planned expenditure €8, contingency €2. No actual spend is authorised by this bootstrap.
+- Stop before the project-wide €15 limit; planned expenditure €12, locked contingency €3. Agents may spend up to €1.50 of the planned amount on bounded GPU development tests (ADR-028); all other spend needs owner approval.
 
 ## Architecture
 

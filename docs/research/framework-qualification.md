@@ -5,6 +5,8 @@ Status: **CPU gates executed on the development machine; CUDA gates not executed
 command that produced it. No GPU job was run during implementation: the project
 tariff, wall measurement/bound and run budget were not approved, and the RTX 3090 on
 the host was occupied by unrelated inference workloads that must not be disturbed.
+That approval requirement has since been replaced by the autonomous development
+allowance (ADR-028 owner amendment, 2026-11-30); see the next actions below.
 
 ## Environment (gate: Environment)
 
@@ -73,14 +75,17 @@ attempt: recorded in `lillm-inference` docs/tests. GGUF: validated with nixpkgs
 `llama-cpp` 1.1.0 (build 12359, commit `b1b770d`) on CPU (`-ngl 0`). Details and
 parity numbers: `lillm-inference` tests and `docs/implementation-status.md`.
 
-## Blockers and exact next actions for the owner
+## Blockers and next actions
 
-1. Approve an electricity accounting basis: tariff (EUR/kWh), either a wall-meter feed
-   (file path and units) or a conservative whole-system power bound (W) valid across
-   workload/idle/shutdown, the attribution policy for shared-host workloads, and a run
-   budget in EUR. Record it with `lillm energy approve ...`.
-2. Free the GPU or authorise contention: the 3090 currently holds ~21 GB from other
-   processes; the qualification smoke tests need the device otherwise idle.
-3. Run the CUDA gates in the CUDA shell:
-   `nix develop .#cuda -c cargo nextest run -p lillm-core --features cuda` and
-   `lillm qualify --device cuda --max-cost-eur <approved-cap>`.
+1. Run the CUDA gates through the bootstrap GPU lease and ledger, within the
+   EUR 1.50 development allowance and the five-minute per-invocation limit. Compile
+   first (compilation needs no approval and no allowance):
+   `nix develop .#cuda -c cargo nextest run -p lillm-core --features cuda --no-run`,
+   then run:
+   `nix develop .#cuda -c scripts/gpu-run.sh --label qualify -- cargo nextest run -p lillm-core --features cuda`.
+2. GPU occupancy: the 3090 currently holds ~21 GB for the Strata workload. The
+   owner permits stopping it for LiLLM training (ADR-028); anything else on the GPU
+   must not be disturbed, so smoke tests otherwise need to fit alongside it.
+3. Research-scale runs and spend beyond the allowance still need an owner-approved
+   tariff, wall measurement/bound, attribution policy and run budget
+   (`lillm energy approve ...`, `lillm qualify --device cuda --max-cost-eur <approved-cap>`).

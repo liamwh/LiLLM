@@ -125,8 +125,8 @@ the detail. Where a rule conflicts with an accepted ADR, the ADR wins.
   quantisation round-trips, energy accounting) get property tests with
   `proptest` in addition to fixed-vector tests.
 - Every `assert!`/`assert_eq!`/`assert_ne!` in a test carries a message.
-- CPU tests must pass without CUDA (AGENTS.md); CUDA tests stay explicitly
-  authorised.
+- CPU tests must pass without CUDA (AGENTS.md). CUDA tests run only through
+  `scripts/gpu-run.sh` within the autonomous development allowance (ADR-028).
 
 ## Commands
 

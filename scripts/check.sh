@@ -3,9 +3,9 @@
 # cargo-nextest, cargo-deny) plus a version-pinned `bunx` markdownlint, so it is
 # reproducible under `nix develop` with no global installs.
 #
-# CPU-only (ADR-029): never runs CUDA/GPU tests. GPU runs need the shared GPU
-# lease and electricity authorisation (ADR-004, ADR-028); this script does not
-# provide either.
+# CPU-only (ADR-029): never runs CUDA/GPU tests. Run those through
+# scripts/gpu-run.sh (shared GPU lease, five-minute limit, ledgered within the
+# autonomous development allowance, ADR-028).
 #
 # Blocking: rustfmt, clippy, cargo-deny, nextest. Advisory (reported, never
 # failing): markdownlint and source line counts.
