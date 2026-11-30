@@ -1,0 +1,36 @@
+{
+	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true
+	},
+	"files": {
+		"includes": [
+			"package.json",
+			"biome.json",
+			".markdownlint.jsonc",
+			".vscode/*.json",
+			"frontend/**/*.json",
+			"configs/**/*.json",
+			"docs/**/*.json"
+		]
+	},
+	"formatter": {
+		"enabled": true,
+		"indentStyle": "tab",
+		"lineWidth": 100,
+		"lineEnding": "lf"
+	},
+	"linter": {
+		"enabled": false
+	},
+	"assist": {
+		"enabled": false
+	},
+	"json": {
+		"parser": {
+			"allowComments": true
+		}
+	}
+}

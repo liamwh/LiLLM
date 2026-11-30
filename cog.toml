@@ -1,0 +1,83 @@
+#:schema https://docs.cocogitto.io/cog-schema.json
+# Cocogitto: Conventional Commits, semver and changelog for LiLLM.
+# Reference: https://docs.cocogitto.io/reference/config
+#
+# Commit messages are verified by the `cog-verify` prek hook (commit-msg stage)
+# and by `cog check` on pre-push. Compose a compliant message with
+# `cog commit <type> "<summary>" [scope]`.
+#
+# cocogitto's own git hooks are deliberately NOT configured: prek owns
+# .git/hooks (see .pre-commit-config.yaml) and `cog install-hook` would
+# overwrite the prek launcher.
+#
+# TOML note: keys after a `[table]` header belong to that table, so the
+# top-level settings below must stay above `[changelog]` and `[commit_types]`.
+
+# Semver bumps are only allowed on the mainline branch.
+branch_whitelist = ["main"]
+
+# Merge and fixup commits carry no conventional metadata.
+ignore_merge_commits = true
+ignore_fixup_commits = true
+
+# Tags are `v0.1.0`, matching the Cargo workspace version.
+tag_prefix = "v"
+
+# Pre-release ladder for hardware qualification: `cog bump --auto --pre` yields
+# v0.1.0-alpha.1, -alpha.2, ... for Burn/CUDA/precision milestones (ADR-008/009/010).
+pre = "alpha.*"
+
+# Bumps must be reproducible: a dirty tree is rejected.
+skip_untracked = false
+
+# cocogitto owns the version. The pre-bump hook rewrites [workspace.package]
+# version in Cargo.toml and refreshes Cargo.lock; both land in the bump commit.
+# Release stays owner-controlled: no automatic push. Run `cog bump --auto`,
+# review, then push the commit and tag yourself.
+pre_bump_hooks = ["./scripts/bump-cargo-version.sh {{version}}"]
+post_bump_hooks = []
+
+# Allowed scopes: the seven workspace crates, the Studio frontend and the
+# repository-level areas. `version` is the scope cog gives its own bump commits.
+# An unlisted scope fails `cog verify` and `cog check`.
+scopes = [
+    "core",
+    "data",
+    "train",
+    "inference",
+    "telemetry",
+    "server",
+    "cli",
+    "frontend",
+    "configs",
+    "experiments",
+    "fixtures",
+    "tests",
+    "docs",
+    "adr",
+    "learning",
+    "research",
+    "spec",
+    "gpu",
+    "nix",
+    "ci",
+    "deps",
+    "tooling",
+    "version",
+]
+
+[changelog]
+path = "CHANGELOG.md"
+template = "remote"
+remote = "github.com"
+repository = "LiLLM"
+owner = "liamwh"
+authors = [{ signature = "Liam Woodleigh-Hardinge", username = "liamwh" }]
+
+# chore, style and test are noise in a research changelog; keep them out of it.
+[commit_types]
+chore = { changelog_title = "Chores", omit_from_changelog = true }
+style = { changelog_title = "Style", omit_from_changelog = true }
+test = { changelog_title = "Tests", omit_from_changelog = true }
+
+[bump_profiles]

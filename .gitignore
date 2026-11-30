@@ -1,21 +1,183 @@
-/target
-/frontend/node_modules
-/frontend/.svelte-kit
-/frontend/build
-/frontend/test-results
-/frontend/playwright-report
-/frontend/.bun
-/runs
-/LILLM_HOME
-/lillm-home
+# Repository policy (AGENTS.md, ADR-007, ADR-027, ADR-029): generated datasets,
+# checkpoints, weights, credentials, experiment logs and build output stay out of
+# Git. Lockfiles (Cargo.lock, bun.lock, flake.lock) ARE committed once generated.
+
+# =============================================================================
+# Rust / Cargo
+# =============================================================================
+/target/
+**/target/
+# Isolated cargo target dirs for qualification runs (CUDA, container, seed checks).
+/target-*/
+# cargo-audit fetches its advisory database locally; a stray gitlink here breaks
+# cargo git-dependency checkouts.
+.cargo/advisory-db/
+# Coverage, profiling and CUDA compilation caches; never commit raw profiles.
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+coverage.dat
+covdir/
+.nv/
+
+# =============================================================================
+# Frontend: SvelteKit / TypeScript / Tailwind / Bun
+# =============================================================================
+node_modules/
+**/.svelte-kit/
+# Parallel SvelteKit output dirs for concurrent/packaged builds.
+**/.svelte-kit-*/
+/build/
+/build-*/
+/static/build/
+/package
+dist/
+dist-ssr/
+.vite/
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+*.tsbuildinfo
+.output
+.vercel
+.eslintcache
+
+# =============================================================================
+# Nix
+# =============================================================================
+/result
+/result-*
+.direnv/
+.nix/
+
+# =============================================================================
+# Generated data, model artefacts and run output
+# =============================================================================
+# Corpus downloads, tokenised shards, tokenizer training output (ADR-014–016).
+/data/
+/datasets/
+runs/
+experiments/results/
+**/shards/
+**/checkpoints/
+/artifacts/
+/models/
+/cache/
+# Weights, checkpoints and exports (ADR-007).
+*.safetensors
+*.safetensors.*
+*.burnpack
+*.ckpt
+*.bin
+*.pt
+*.pth
+*.npz
+*.npy
+*.parquet
+*.gguf
+*.onnx
+# Tokenizer artefacts are derived from the pinned corpus; regenerate, do not commit.
+*.tokenizer.json
+vocab.json
+merges.txt
+# Metrics, telemetry, energy ledger and registry (ADR-006).
+**/metrics.jsonl
+**/telemetry.jsonl
+**/energy.jsonl
+*.jsonl.gz
+*.db
+*.db-*
+*.sqlite
 *.sqlite3
-*.sqlite3-wal
-*.sqlite3-shm
-*.sqlite3-journal
+*.sqlite-wal
+*.sqlite-shm
+*.wal
+*.shm
+
+# =============================================================================
+# Secrets, credentials, local config
+# =============================================================================
 .env
 .env.*
 !.env.example
-.DS_Store
+!.env.test
+**/*.key
+**/*.pem
+**/*.p12
+**/*.p8
+**/*.jks
+**/*.keystore
+secrets/
+**/secrets/*.env
+*.sops.env
+config.local.toml
+*.local.toml
+*.local.json
+*.local.yaml
+*.local.yml
 
-# nextest JUnit reports
+# =============================================================================
+# Logs, caches, test and browser-tool output
+# =============================================================================
+logs/
+*.log
+bun-debug.log*
+npm-debug.log*
+pnpm-debug.log*
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.tmp/
+tmp/
+test-results/
+playwright-report/
+blob-report/
+**/__screenshots__/
+/screenshots/
+/coverage/
+coverage.xml
+lcov.info
+.coverage
+.coverage.*
+
+# =============================================================================
+# Documentation build output
+# =============================================================================
+/docs/_build/
+/site/
+/public/
+
+# =============================================================================
+# OS / editor / agent scratch
+# =============================================================================
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+.idea/
+*.iml
+.zed/settings.json
+*.sw?
+*~
+.worktrees/
+.claude/worktrees/
+.pi/
+
+# LiLLM development state and nextest reports
+/frontend/build/
+/frontend/.bun/
+/LILLM_HOME/
+/lillm-home/
+bootstrap-energy.*
 junit*.xml
+*.sqlite3-journal

@@ -1,12 +1,21 @@
-# Default: normalise line endings to LF across platforms.
+# Set the default behaviour, in case people don't have core.autocrlf set.
 * text=auto eol=lf
-*.{cmd,[cC][mM][dD]} text eol=crlf
-*.{bat,[bB][aA][tT]} text eol=crlf
+*.[cC][mM][dD] text eol=crlf
+*.[bB][aA][tT] text eol=crlf
 
-# Never let Git mangle binary artefacts (weights, shards, parquet, onnx).
+# Binary artefacts must never be text-normalised.
 *.safetensors binary
+*.burnpack binary
+*.ckpt binary
+*.bin binary
+*.pt binary
+*.pth binary
+*.npz binary
+*.npy binary
+*.parquet binary
 *.gguf binary
 *.onnx binary
-*.parquet binary
-*.bin binary
-*.npz binary
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+*.gz binary

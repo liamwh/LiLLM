@@ -1,0 +1,189 @@
+# Pre-commit hooks managed by prek
+# See https://prek.j178.dev/configuration/ for reference
+#
+# Parallel execution: hooks with the same priority run in parallel; hooks execute
+# in priority order (0 first, then 5, then 10, ...).
+#
+# Scope: this repository is a Rust workspace plus a SvelteKit frontend, with Nix
+# for the environment. Hooks cover secrets, path safety, hygiene, Rust
+# (rustfmt/clippy/lockfile), JSON/Markdown config formatting, commit messages and
+# the Nix flake once it exists. Nothing mobile, Terraform, Python-service or
+# API-contract-generation related belongs here.
+
+default_stages: [pre-commit]
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+fail_fast: false
+
+repos:
+  # cog-verify: Conventional Commits validation via cocogitto (commit-msg stage).
+  # cog.toml owns the type list and the allowed scope list; prek hands the
+  # commit-message file to `cog verify --file`.
+  - repo: local
+    hooks:
+      - id: cog-verify
+        name: Lint commit message (cocogitto)
+        entry: cog verify --file
+        language: system
+        stages: [commit-msg]
+        pass_filenames: true
+
+
+  # Hook 1: ripsecrets - secret detection (Rust, fast). .secretsignore lists
+  # known false positives; --strict-ignore keeps ignored paths out of staged runs.
+  - repo: local
+    hooks:
+      - id: ripsecrets
+        name: Scan for secrets with ripsecrets
+        entry: ripsecrets --strict-ignore
+        language: system
+        pass_filenames: true
+        always_run: true
+        priority: 0
+
+  # Hook 2: path-safety - cross-platform-safe repository paths.
+  # pre-commit validates staged paths; pre-push validates HEAD.
+  - repo: local
+    hooks:
+      - id: path-safety
+        name: Validate cross-platform path safety
+        entry: bash scripts/check-path-safety.sh --mode auto
+        language: system
+        stages: [pre-commit, pre-push]
+        pass_filenames: false
+        always_run: true
+        priority: 0
+
+  # Hook 3: hygiene - conflict markers, trailing whitespace, final newline.
+  - repo: local
+    hooks:
+      - id: hygiene
+        name: Check conflict markers, whitespace and final newline
+        entry: bash scripts/check-hygiene.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+        priority: 0
+
+  # Hook 4: check-config-files - TOML/YAML parse checks for staged config files.
+  - repo: local
+    hooks:
+      - id: check-config-files
+        name: Validate TOML and YAML configuration
+        entry: bash scripts/check-config-files.sh
+        language: system
+        pass_filenames: false
+        always_run: false
+        files: '\.toml$|\.ya?ml$'
+        priority: 0
+
+  # Hook 5: check-json - JSON/JSONC formatting check (non-mutating). Biome owns
+  # JSON/JSONC only; scope and tab/width/LF settings live in biome.json. `--staged`
+  # limits the check to staged files while honouring that whitelist.
+  - repo: local
+    hooks:
+      - id: check-json
+        name: Check JSON/JSONC formatting (Biome)
+        entry: bun x biome check --staged --vcs-enabled=false --no-errors-on-unmatched
+        language: system
+        stages: [pre-commit]
+        pass_filenames: false
+        files: '\.json[c]?$'
+        priority: 5
+
+  # Hook 6: check-markdown - Markdown lint for ADRs, research notes and guides.
+  - repo: local
+    hooks:
+      - id: check-markdown
+        name: Lint Markdown (markdownlint)
+        entry: bash scripts/check-markdown.sh
+        language: system
+        stages: [pre-commit]
+        pass_filenames: false
+        files: '\.md$'
+        priority: 5
+
+  # Hook 7: check-cargo-lock - Cargo.lock must stay in sync with Cargo.toml.
+  - repo: local
+    hooks:
+      - id: check-cargo-lock
+        name: Check Cargo.lock is consistent
+        entry: >
+          bash -c '
+            echo "🔒 Checking Cargo.lock consistency...";
+            if cargo metadata --locked --format-version 1 >/dev/null 2>&1; then
+              echo "✅ Cargo.lock is consistent";
+              exit 0;
+            fi;
+            echo "❌ Cargo.lock is out of sync with Cargo.toml";
+            echo "";
+            echo "💡 Fix: cargo generate-lockfile && git add Cargo.lock";
+            exit 1;
+          '
+        language: system
+        pass_filenames: false
+        files: '(^|/)Cargo\.toml$|(^|/)Cargo\.lock$'
+        priority: 5
+
+  # Hook 8: format-rust - rustfmt staged Rust files, then re-stage them.
+  - repo: local
+    hooks:
+      - id: format-rust
+        name: Format Rust code (rustfmt)
+        entry: >
+          bash -c '
+            RUST_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep "\.rs$" || true);
+            if [ -n "$RUST_FILES" ]; then
+              echo "🦀 Formatting Rust code...";
+              if echo "$RUST_FILES" | xargs -r rustfmt; then
+                echo "$RUST_FILES" | xargs -r git add;
+                echo "✅ Rust code formatted";
+              else
+                echo "❌ Failed to format Rust code";
+                exit 1;
+              fi;
+            fi;
+          '
+        language: system
+        pass_filenames: false
+        always_run: false
+        files: '\.rs$'
+        priority: 5
+
+  # Hook 9: clippy-rust - lint the crates touched by staged Rust changes, plus
+  # their reverse-dependency closure. Whole-workspace when a manifest, the
+  # lockfile, the toolchain or .cargo config changes.
+  - repo: local
+    hooks:
+      - id: clippy-rust
+        name: Lint Rust code with clippy
+        entry: bash scripts/clippy-rust-hook.sh
+        language: system
+        pass_filenames: false
+        always_run: false
+        files: '(^|/)Cargo\.toml$|(^|/)Cargo\.lock$|(^|/)rust-toolchain(\.toml)?$|^\.cargo/|\.rs$'
+        priority: 10
+
+  # Hook 10: check-nix-flake - nix flake check once flake.nix exists.
+  - repo: local
+    hooks:
+      - id: check-nix-flake
+        name: Check Nix flake
+        entry: bash scripts/check-nix-flake.sh
+        language: system
+        pass_filenames: false
+        always_run: false
+        files: '^flake\.(nix|lock)$'
+        priority: 20
+
+  # Hook 11: cog-check - every commit in the pushed range is Conventional
+  # Commits compliant (cocogitto), so history stays semver-bumpable.
+  - repo: local
+    hooks:
+      - id: cog-check
+        name: Check pushed commits (cocogitto)
+        entry: cog check --ignore-merge-commits --ignore-fixup-commits
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+        priority: 0
