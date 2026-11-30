@@ -15,14 +15,18 @@ default_install_hook_types: [pre-commit, commit-msg, pre-push]
 fail_fast: false
 
 repos:
-  # commitlint: Conventional Commits validation (commit-msg stage).
+  # cog-verify: Conventional Commits validation via cocogitto (commit-msg stage).
+  # cog.toml owns the type list and the allowed scope list; prek hands the
+  # commit-message file to `cog verify --file`.
   - repo: local
     hooks:
-      - id: commitlint
-        name: Lint commit message
-        entry: bunx commitlint --edit
+      - id: cog-verify
+        name: Lint commit message (cocogitto)
+        entry: cog verify --file
         language: system
         stages: [commit-msg]
+        pass_filenames: true
+
 
   # Hook 1: ripsecrets - secret detection (Rust, fast). .secretsignore lists
   # known false positives; --strict-ignore keeps ignored paths out of staged runs.
@@ -170,3 +174,16 @@ repos:
         always_run: false
         files: '^flake\.(nix|lock)$'
         priority: 20
+
+  # Hook 11: cog-check - every commit in the pushed range is Conventional
+  # Commits compliant (cocogitto), so history stays semver-bumpable.
+  - repo: local
+    hooks:
+      - id: cog-check
+        name: Check pushed commits (cocogitto)
+        entry: cog check --ignore-merge-commits --ignore-fixup-commits
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+        priority: 0

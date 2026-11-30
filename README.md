@@ -78,11 +78,17 @@ Read the [ADR register](docs/adr/README.md) and [research bibliography](docs/res
 Git hooks run under [prek](https://prek.j178.dev/). After cloning:
 
 ```sh
-bun install    # installs root tooling (commitlint, Biome) and the hooks
+bun install    # installs root tooling (Biome) and the hooks
 just hooks-install
 ```
 
-`.pre-commit-config.yaml` covers secret scanning (ripsecrets), cross-platform path safety, conflict-marker/whitespace hygiene, TOML/YAML parsing, JSON formatting (Biome), Markdown lint, `Cargo.lock` consistency, `rustfmt`, targeted `clippy` and the Nix flake once `flake.nix` exists. Commit messages follow Conventional Commits (`feat(core): …`). `just` lists the recipes; `just hooks-run-all` checks every file.
+`.pre-commit-config.yaml` covers secret scanning (ripsecrets), cross-platform path safety, conflict-marker/whitespace hygiene, TOML/YAML parsing, JSON formatting (Biome), Markdown lint, `Cargo.lock` consistency, `rustfmt`, targeted `clippy` and the Nix flake once `flake.nix` exists. `just` lists the recipes; `just hooks-run-all` checks every file.
+
+### Commits and releases (Cocogitto)
+
+[Cocogitto](https://github.com/cocogitto/cocogitto) (`brew install cocogitto`) enforces Conventional Commits and owns versioning. `cog.toml` defines the allowed scopes (crate names, `frontend`, `docs`, `adr`, `nix`, `tooling`, …). The `cog-verify` hook checks each commit message and `cog-check` checks the pushed history. Write messages as `feat(core): add rotary embeddings`, or use `just commit feat "add rotary embeddings" core`.
+
+`cog bump --auto` derives the next semver from commit types, rewrites the workspace version in `Cargo.toml`, refreshes `Cargo.lock`, updates `CHANGELOG.md` and tags `vX.Y.Z`. It never pushes; review, then push the commit and tag. Preview with `just release-dry-run`.
 
 ## Licence
 

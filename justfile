@@ -54,3 +54,21 @@ fe-install:
 # Lint all Markdown.
 lint-md:
     @markdownlint --config .markdownlint.jsonc '**/*.md'
+
+# ---- Conventional Commits and releases (cocogitto) ---------------------------
+
+# Create a Conventional Commit, e.g. `just commit feat "add rope" core`.
+commit type message scope="":
+    @cog commit {{type}} "{{message}}" {{scope}}
+
+# Verify every commit in history against Conventional Commits and cog.toml scopes.
+commits-check:
+    @cog check --ignore-merge-commits --ignore-fixup-commits
+
+# Show the changelog for unreleased commits.
+changelog:
+    @cog changelog
+
+# Dry-run the next automatic version bump (no files, commit or tag written).
+release-dry-run:
+    @cog bump --auto --dry-run
