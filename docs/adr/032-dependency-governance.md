@@ -54,6 +54,7 @@ rejected and the exceptions that remain.
 | Tabular export | `csv` 1.3 | ledger CSV export | telemetry |
 | Artefacts | `safetensors` 0.8.0, `ort` 2.0.0-rc.15 (`std`, `ndarray`, `load-dynamic`), `prost` 0.14 | canonical weight bundle, independent ONNX Runtime validation, protobuf decoding of ONNX graphs in tests | inference |
 | Integrity | `sha2` 0.10, `hex` 0.4 | content digests and checksums | all |
+| OS interfaces | `rustix` 1 (`std`, `fs`, `process`) | descriptor-relative no-follow opens, `statvfs`, atomic publication without replacement, Linux-sealed shard snapshots, and worker process-group controls | data, registry, train, server, inference |
 | GPU telemetry | `nvml-wrapper` 0.13.0 (feature `nvml`) | board telemetry and capability probe | telemetry |
 | Fixtures | `tempfile` 3 | atomic temp-write + rename primitives and isolated test directories | all |
 
@@ -109,6 +110,11 @@ framework without a documented architectural justification.
 - `fancy-regex` in addition to `regex`: the Qwen2/GPT-2 pre-tokeniser patterns
   contain a lookahead (`\s+(?!\S)`) that `regex` cannot express.
 - `memmap2` introduces the single audited `unsafe` boundary (ADR-031).
+- `rustix` (approved by the owner during implementation, 2026-12-01): every
+  call it replaces would otherwise be handwritten `unsafe` `libc`, which
+  ADR-031 forbids outside the single mapping boundary. It is used only for
+  the safe OS interfaces listed above and introduces no `unsafe` in this
+  repository.
 - `prost` is used only to decode ONNX protobuf in validation tests; the graph
   itself is written by an explicit encoder.
 - `burn-onnx` is an optional evaluation dependency; it is never on the required

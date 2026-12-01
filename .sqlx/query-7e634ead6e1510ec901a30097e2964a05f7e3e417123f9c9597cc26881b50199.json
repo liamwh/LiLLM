@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE energy_state SET pending_unreconciled = pending_unreconciled + 1 WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "7e634ead6e1510ec901a30097e2964a05f7e3e417123f9c9597cc26881b50199"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE energy_reservations SET last_end_utc = ?2, baseline_joules = ?3 WHERE id = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "9ef29050231d35c4bfd4317c8153ae7c2210fe666062a9de4626857682394ffa"
+}

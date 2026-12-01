@@ -16,7 +16,7 @@ CREATE TABLE tokenizers (
 ) STRICT;
 
 CREATE TABLE model_configs (
-    digest TEXT PRIMARY KEY NOT NULL,
+    digest TEXT PRIMARY KEY NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
     toml TEXT NOT NULL,
     config_json TEXT NOT NULL CHECK (json_valid(config_json)),
     parameter_count INTEGER NOT NULL CHECK (parameter_count >= 0),
@@ -94,7 +94,8 @@ CREATE TABLE jobs (
     CHECK ((claimed_by IS NULL) = (fence IS NULL))
 ) STRICT;
 
-CREATE INDEX jobs_claim_order ON jobs (priority DESC, created_at, id) WHERE status = 'queued';
+CREATE INDEX jobs_claim_order ON jobs (priority DESC, created_at, id) WHERE status IN ('queued', 'reserved');
+CREATE INDEX jobs_active_owner ON jobs (claimed_by, heartbeat_at) WHERE status IN ('running', 'cancel_requested', 'stopping');
 CREATE INDEX jobs_by_creation ON jobs (created_at, id);
 CREATE INDEX jobs_by_status ON jobs (status, created_at, id);
 CREATE INDEX jobs_by_run ON jobs (run_id, created_at, id);

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (EXISTS(SELECT 1 FROM energy_approvals WHERE fixture != ?1)\n                 OR EXISTS(SELECT 1 FROM energy_reservations WHERE fixture != ?1)\n                 OR EXISTS(SELECT 1 FROM energy_entries WHERE fixture != ?1)) AS 'mixed!: bool'",
+  "describe": {
+    "columns": [
+      {
+        "name": "mixed!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7583acdb0d6ff982ed43c646d9971045ce6f68d2e2cdfe42689b5fe290e846b0"
+}

@@ -25,13 +25,18 @@ rand_chacha.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tracing.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+rustix.workspace = true
+tempfile.workspace = true
 
 [features]
 cuda = ["burn/cuda", "lillm-core/cuda", "lillm-inference/cuda"]
 nvml = ["lillm-telemetry/nvml"]
 
 [dev-dependencies]
-tempfile.workspace = true
+approx.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

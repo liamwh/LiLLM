@@ -380,6 +380,7 @@ pub struct InspectPayload {
     /// Recurrent iteration inspected, when applicable.
     pub iteration: Option<u32>,
     /// Free-form summary.
+    #[serde(deserialize_with = "serde_json::Value::deserialize")]
     pub summary: serde_json::Value,
 }
 

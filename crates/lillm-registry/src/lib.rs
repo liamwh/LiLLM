@@ -15,8 +15,8 @@ pub use jobs::{
 };
 pub use records::{
     CheckpointRecord, DatasetRecord, DiskSpace, ExperimentRecord, ExperimentStatus, ExportKind,
-    ExportRecord, ExportStatus, ModelConfigRecord, ReconciliationReport, Registry, ResourceStatus,
-    RunRecord, TokenizerRecord,
+    ExportRecord, ExportStatus, IdempotencyKeyRecord, ModelConfigRecord, ReconciliationReport,
+    Registry, ResourceStatus, RunRecord, TokenizerRecord,
 };
 pub use workers::{
     GpuLock, Holder, LockError, ProcessLifetimeLimit, SystemLiveness, Watchdog, WorkerIdentity,

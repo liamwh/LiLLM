@@ -1,4 +1,14 @@
 //! Optimisers, schedules, training, post-training, evaluation, checkpoints and the worker.
-//! Implementation in progress.
 
 #![forbid(unsafe_code)]
+
+pub mod checkpoint;
+pub mod config;
+pub mod evaluation;
+pub mod optim;
+pub mod posttrain;
+pub mod pretrain;
+pub mod scheduler;
+pub mod stability;
+#[cfg(target_os = "linux")]
+pub mod worker;

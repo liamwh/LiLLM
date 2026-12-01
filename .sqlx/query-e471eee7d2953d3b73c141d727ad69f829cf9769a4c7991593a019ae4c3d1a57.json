@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE energy_state SET charged_micro_eur = charged_micro_eur + ?1 WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "e471eee7d2953d3b73c141d727ad69f829cf9769a4c7991593a019ae4c3d1a57"
+}

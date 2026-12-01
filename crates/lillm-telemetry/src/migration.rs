@@ -72,7 +72,9 @@ pub enum MigrationError {
         expected: String,
     },
     /// The database records a migration of the same namespace that this binary does not know.
-    #[error("database has {namespace} migration {version} ({name}) which this binary does not define")]
+    #[error(
+        "database has {namespace} migration {version} ({name}) which this binary does not define"
+    )]
     UnknownApplied {
         /// Namespace of the recorded migration.
         namespace: String,
@@ -115,16 +117,44 @@ pub fn checksum(sql: &str) -> String {
 /// process uses: WAL journaling, `FULL` synchronisation (the file is the
 /// canonical ledger), foreign keys enabled and a five second busy timeout so
 /// that the API server and the worker can share it.
+/// An initial WAL transition can return `SQLITE_BUSY` without waiting on the
+/// busy handler. Retry only that failure, within the same five-second limit.
 pub async fn open(path: impl AsRef<Path>) -> Result<SqlitePool, MigrationError> {
+    const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full)
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new().connect_with(options).await?;
-    Ok(pool)
+        .busy_timeout(BUSY_TIMEOUT);
+    let deadline = tokio::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        let result = tokio::time::timeout_at(
+            deadline,
+            SqlitePoolOptions::new()
+                .max_connections(5)
+                .acquire_timeout(BUSY_TIMEOUT)
+                .connect_with(options.clone()),
+        )
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?;
+        match result {
+            Err(error)
+                if error
+                    .as_database_error()
+                    .and_then(|error| error.code())
+                    .is_some_and(|code| code == "5")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep_until(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(10)),
+                )
+                .await;
+            }
+            other => return Ok(other?),
+        }
+    }
 }
 
 /// Open a private in-memory database (tests and fixtures). A single connection
@@ -267,28 +297,22 @@ mod tests {
     use super::*;
 
     const A: SqlMigration = SqlMigration::new(1, "ledger", "a", "CREATE TABLE a(x INTEGER);");
-    const B: SqlMigration = SqlMigration::new(
-        2,
-        "ledger",
-        "b",
-        "ALTER TABLE a ADD COLUMN y INTEGER;",
-    );
-    const B_CHANGED: SqlMigration = SqlMigration::new(
-        2,
-        "ledger",
-        "b",
-        "ALTER TABLE a ADD COLUMN z INTEGER;",
-    );
+    const B: SqlMigration =
+        SqlMigration::new(2, "ledger", "b", "ALTER TABLE a ADD COLUMN y INTEGER;");
+    const B_CHANGED: SqlMigration =
+        SqlMigration::new(2, "ledger", "b", "ALTER TABLE a ADD COLUMN z INTEGER;");
     const B_STANDALONE: SqlMigration =
         SqlMigration::new(2, "ledger", "b", "CREATE TABLE c(x INTEGER);");
-    const R1: SqlMigration = SqlMigration::new(1001, "registry", "r1", "CREATE TABLE r(x INTEGER);");
+    const R1: SqlMigration =
+        SqlMigration::new(1001, "registry", "r1", "CREATE TABLE r(x INTEGER);");
     const R2: SqlMigration = SqlMigration::new(
         1002,
         "registry",
         "r2",
         "ALTER TABLE r ADD COLUMN y INTEGER;",
     );
-    const R3: SqlMigration = SqlMigration::new(1003, "registry", "r3", "CREATE TABLE s(x INTEGER);");
+    const R3: SqlMigration =
+        SqlMigration::new(1003, "registry", "r3", "CREATE TABLE s(x INTEGER);");
 
     #[tokio::test]
     async fn applies_in_order_and_is_idempotent() {
@@ -310,9 +334,15 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         apply(&pool, &[A, B]).await.unwrap();
         let err = apply(&pool, &[A, B_CHANGED]).await.unwrap_err();
-        assert!(matches!(err, MigrationError::ChecksumMismatch { version: 2, .. }));
+        assert!(matches!(
+            err,
+            MigrationError::ChecksumMismatch { version: 2, .. }
+        ));
         let err = apply(&pool, &[A]).await.unwrap_err();
-        assert!(matches!(err, MigrationError::UnknownApplied { version: 2, .. }));
+        assert!(matches!(
+            err,
+            MigrationError::UnknownApplied { version: 2, .. }
+        ));
     }
 
     #[tokio::test]
@@ -329,7 +359,13 @@ mod tests {
         let pool = open_in_memory().await.unwrap();
         apply(&pool, &[B_STANDALONE]).await.unwrap();
         let err = apply(&pool, &[A, B_STANDALONE]).await.unwrap_err();
-        assert!(matches!(err, MigrationError::Unordered { previous: 2, next: 1 }));
+        assert!(matches!(
+            err,
+            MigrationError::Unordered {
+                previous: 2,
+                next: 1
+            }
+        ));
         assert_eq!(applied(&pool).await.unwrap().len(), 1);
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'a'",
@@ -362,29 +398,25 @@ mod tests {
     async fn concurrent_openers_serialise_on_one_immediate_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shared.sqlite3");
-        let pools: Vec<SqlitePool> = {
-            let mut pools = Vec::new();
-            for _ in 0..4 {
-                pools.push(open(&path).await.unwrap());
-            }
-            pools
-        };
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
-        let run = |pool: &SqlitePool, barrier: std::sync::Arc<tokio::sync::Barrier>| async move {
-            barrier.wait().await;
-            apply(pool, &[A, B]).await.unwrap();
+        let run = |barrier: std::sync::Arc<tokio::sync::Barrier>| {
+            let path = &path;
+            async move {
+                barrier.wait().await;
+                let pool = open(path).await.unwrap();
+                apply(&pool, &[A, B]).await.unwrap();
+            }
         };
-        let (a, b, c, d) = tokio::join!(
-            run(&pools[0], barrier.clone()),
-            run(&pools[1], barrier.clone()),
-            run(&pools[2], barrier.clone()),
-            run(&pools[3], barrier),
+        tokio::join!(
+            run(barrier.clone()),
+            run(barrier.clone()),
+            run(barrier.clone()),
+            run(barrier),
         );
-        (a, b, c, d);
         let conn = open(&path).await.unwrap();
         let rows = applied(&conn).await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].namespace, "ledger");
+        assert_eq!(rows.len(), 2, "each migration applied once");
+        assert_eq!(rows[1].namespace, "ledger", "correct migration namespace");
     }
 
     #[tokio::test]

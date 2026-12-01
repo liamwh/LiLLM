@@ -1,0 +1,55 @@
+{
+  "format": "lillm.posttraining-fixture.v1",
+  "licence": "Apache-2.0",
+  "origin": "Original short story tasks written for LiLLM",
+  "examples": [
+    {
+      "id": "story-kit-train",
+      "split": "train",
+      "prompt": "Write exactly two short sentences about Kit on a rainy day. End with the word home.",
+      "chosen": "Kit carried a red umbrella. The rain followed Kit home.",
+      "rejected": "Kit carried a red umbrella. The rain followed Kit outside.",
+      "reward": { "character": "Kit", "ending": "home" }
+    },
+    {
+      "id": "story-mina-train",
+      "split": "train",
+      "prompt": "Write exactly two short sentences about Mina at the pond. End with the word boat.",
+      "chosen": "Mina folded a paper sail. The breeze carried her boat.",
+      "rejected": "Nico folded a paper sail. The breeze carried his boat.",
+      "reward": { "character": "Mina", "ending": "boat" }
+    },
+    {
+      "id": "story-jo-train",
+      "split": "train",
+      "prompt": "Write exactly two short sentences about Jo in a field. End with the word kite.",
+      "chosen": "Jo ran across the field. The wind lifted the kite.",
+      "rejected": "Jo ran across the field with the wind lifting the kite.",
+      "reward": { "character": "Jo", "ending": "kite" }
+    },
+    {
+      "id": "story-uma-valid",
+      "split": "validation",
+      "prompt": "Write exactly two short sentences about Uma after dark. End with the word moon.",
+      "chosen": "Uma heard the gate click. An owl flew across the moon.",
+      "rejected": "Uma heard the gate click. An owl flew across the sky.",
+      "reward": { "character": "Uma", "ending": "moon" }
+    },
+    {
+      "id": "story-ari-test",
+      "split": "test",
+      "prompt": "Write exactly two short sentences about Ari in a garden. End with the word seed.",
+      "chosen": "Ari dug a tiny hole. A robin watched him plant the seed.",
+      "rejected": "Ari dug a tiny hole. A robin watched him plant the bean.",
+      "reward": { "character": "Ari", "ending": "seed" }
+    },
+    {
+      "id": "story-ona-test",
+      "split": "test",
+      "prompt": "Write exactly two short sentences about Ona in the snow. End with the word scarf.",
+      "chosen": "Ona built a little snowman. She gave it her scarf.",
+      "rejected": "Ina built a little snowman. She gave it her scarf.",
+      "reward": { "character": "Ona", "ending": "scarf" }
+    }
+  ]
+}

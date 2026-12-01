@@ -1,0 +1,26 @@
+schema_version = 1
+family = "qwen-compatible"
+
+[shape]
+vocab_size = 4096
+d_model = 256
+n_layers = 4
+n_q_heads = 4
+n_kv_heads = 2
+d_head = 64
+context_length = 256
+
+[shape.mlp]
+activation = "swiglu"
+hidden = 1024
+
+[shape.attention]
+rope_base = 1000000.0
+rope_layout = "split_half"
+qk_norm = true
+
+[norm]
+epsilon = 1e-6
+
+[embeddings]
+tied = true

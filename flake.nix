@@ -17,6 +17,29 @@
         pkgs = nixpkgs.legacyPackages.${system};
         isLinux = system == "x86_64-linux" || system == "aarch64-linux";
         llvmPackages = pkgs.llvmPackages;
+        # Permit CUDA EULA packages only in the opt-in toolchain package set.
+        cudaPackages = (import nixpkgs {
+          inherit system;
+          config.allowUnfreePredicate = pkg:
+            lib.any (license: (license.shortName or "") == "CUDA EULA")
+              (lib.toList (pkg.meta.license or []));
+        }).cudaPackages;
+        llamaCpp = pkgs.llama-cpp;
+        llamaProbe = pkgs.runCommandCC "lillm-llama-validate-12359" {
+          buildInputs = [ llamaCpp ];
+        } ''
+          mkdir -p "$out/bin"
+          "$CXX" -std=c++20 -O2 \
+            -I${lib.getDev llamaCpp}/include -L${llamaCpp}/lib \
+            -Wl,-rpath,${llamaCpp}/lib \
+            '-DLILLM_LLAMA_BACKENDS="${llamaCpp}/bin"' \
+            ${./crates/lillm-inference/native/llama-validate.cpp} \
+            -lllama -lggml -lggml-base -o "$out/bin/lillm-llama-validate"
+        '';
+        llamaTools = pkgs.symlinkJoin {
+          name = "lillm-llama-tools-12359";
+          paths = [ llamaProbe llamaCpp ];
+        };
 
         # Tooling shared by the CPU and CUDA shells. onnxruntime and llama.cpp are
         # the independent export validators (CPU execution providers only);
@@ -32,15 +55,15 @@
           pkgs.sqlx-cli
           pkgs.bun
           pkgs.onnxruntime
-          pkgs.llama-cpp
+          llamaTools
           pkgs.pkg-config
           pkgs.git
           pkgs.curl
         ] ++ lib.optionals isLinux [ pkgs.mold pkgs.python3 ];
 
         commonEnv = {
-          ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime.so";
-          LILLM_LLAMA_CPP_BIN = "${pkgs.llama-cpp}/bin";
+          ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+          LILLM_LLAMA_CPP_BIN = "${llamaTools}/bin";
           RUSTFLAGS = lib.optionalString isLinux "-C link-arg=-fuse-ld=mold";
         };
 
@@ -66,17 +89,17 @@
         # libcuda from the driver at run time and uses NVRTC/PTX from the toolkit.
         cudaShell = pkgs.mkShell {
           name = "lillm-cuda";
-          packages = common ++ (with pkgs.cudaPackages; [
+          packages = common ++ (with cudaPackages; [
             cudatoolkit
             cuda_nvrtc
             cuda_cudart
           ]);
           env = commonEnv // {
-            CUDA_PATH = pkgs.cudaPackages.cudatoolkit;
+            CUDA_PATH = cudaPackages.cudatoolkit;
             LILLM_DOC = "CUDA dev shell: build with --features cuda; requires a working NVIDIA driver on the host.";
           };
           shellHook = ''
-            echo "LiLLM CUDA shell: ${pkgs.cudaPackages.cudatoolkit.version} (toolkit); driver must be provided by the host"
+            echo "LiLLM CUDA shell: ${cudaPackages.cudatoolkit.version} (toolkit); driver must be provided by the host"
             echo "  compile only: cargo nextest run -p lillm-core --features cuda --no-run"
             echo "  bounded GPU execution: scripts/gpu-run.sh (see ADR-028)"
           '';

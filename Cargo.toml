@@ -39,7 +39,7 @@ nvml-wrapper = "0.13.0"
 
 # --- Serialization, config, errors ---
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 toml = "=1.2.3"
 thiserror = "2"
 
@@ -54,7 +54,8 @@ hex = "0.4"
 # --- Storage and data ---
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "uuid", "json", "macros"] }
 memmap2 = "0.9"
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+bytemuck = "1"
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 arrow = "60.2.0"
 parquet = "60.2.0"
 regex = "1.13"
@@ -90,7 +91,9 @@ predicates = "3"
 criterion = { version = "0.7", default-features = false }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Crates carry `#![forbid(unsafe_code)]` individually; lillm-data uses deny + one audited
+# allow at the memory-mapping boundary (ADR-031).
+unsafe_code = "deny"
 missing_docs = "warn"
 
 [workspace.lints.clippy]

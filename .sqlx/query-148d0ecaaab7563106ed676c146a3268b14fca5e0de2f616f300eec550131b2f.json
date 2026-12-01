@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE energy_approvals SET revoked_at = ?2, revoked_by = ?3, revocation_reason = ?4\n             WHERE id = ?1 AND revoked_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "148d0ecaaab7563106ed676c146a3268b14fca5e0de2f616f300eec550131b2f"
+}

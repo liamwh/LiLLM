@@ -149,7 +149,7 @@ impl SpecialTokens {
     pub fn id_for_spelling(self, spelling: &str) -> Option<SpecialToken> {
         SpecialToken::ALL
             .into_iter()
-            .find(|token| self.get(token) == spelling)
+            .find(|token| self.get(*token) == spelling)
     }
 
     /// Every `(token, spelling)` pair in id order.
@@ -190,5 +190,11 @@ impl SpecialTokenPolicy {
             SpecialTokenPolicy::Only(set) => set.contains(&token),
             SpecialTokenPolicy::All => true,
         }
+    }
+}
+
+impl std::fmt::Display for SpecialToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.name())
     }
 }

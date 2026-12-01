@@ -34,9 +34,16 @@ disallowed-types = [
 # Disallowed Methods (banned crates — AGENTS.md, ADR-032)
 # =============================================================================
 disallowed-methods = [
-    { path = "anyhow::anyhow", reason = "use thiserror / color-eyre (AGENTS.md)" },
-    { path = "anyhow::bail", reason = "use thiserror / color-eyre (AGENTS.md)" },
-    { path = "anyhow::ensure", reason = "use thiserror / color-eyre (AGENTS.md)" },
-    { path = "rand::rng", reason = "use rand_chacha::ChaCha20Rng explicitly (ADR-032)" },
-    { path = "rand::thread_rng", reason = "use rand_chacha::ChaCha20Rng explicitly (ADR-032)" },
+    # `anyhow!` and `bail!` are macros: the path cannot resolve to a function,
+    # but Clippy still disallows the call sites named here.
+    { path = "anyhow::anyhow", reason = "use thiserror / color-eyre (AGENTS.md)", allow-invalid = true },
+    { path = "anyhow::bail", reason = "use thiserror / color-eyre (AGENTS.md)", allow-invalid = true },
+    { path = "anyhow::ensure", reason = "use thiserror / color-eyre (AGENTS.md)", allow-invalid = true },
+    # Clippy resolves these against the crate graph it is checking. The
+    # workspace depends on rand 0.9, where `thread_rng` is deprecated and
+    # `rng` is a module, so neither path resolves to a reachable function;
+    # both are kept (allowed) so a call written against either name is still
+    # reported when it does resolve.
+    { path = "rand::thread_rng", reason = "use rand_chacha::ChaCha20Rng explicitly (ADR-032)", allow-invalid = true },
+    { path = "rand::rng", reason = "use rand_chacha::ChaCha20Rng explicitly (ADR-032)", allow-invalid = true },
 ]

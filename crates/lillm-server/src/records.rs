@@ -1,0 +1,399 @@
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use jiff::Timestamp;
+use lillm_registry::{
+    CheckpointRecord, DatasetRecord, ExperimentRecord, ExperimentStatus, ExportKind, ExportRecord,
+    ExportStatus, JobKind, JobStatus, ModelConfigRecord, ResourceStatus, RunRecord,
+    TokenizerRecord,
+};
+use lillm_telemetry::units::MicroEuros;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::errors::{ApiError, ApiResult, ErrorBody, Id, Input, Params};
+use crate::wire::{
+    Availability, ExperimentState, ExportCategory, ExportState, JobState, Listing, Operation,
+    Pagination, digest, listing, redact,
+};
+
+// Only the mapped fields are public. Registry JSON and internal path digests
+// are not transport contracts and new database columns do not leak into them.
+macro_rules! view {
+    ($dto:ident from $record:ident { $($(#[$attr:meta])* $name:ident: $type:ty $(=> $map:expr)?,)* }) => {
+        #[derive(Serialize, ToSchema)]
+        pub(crate) struct $dto { $($(#[$attr])* $name: $type,)* }
+        impl From<$record> for $dto {
+            fn from(record: $record) -> Self {
+                Self { $($name: view!(@value record.$name $(=> $map)?),)* }
+            }
+        }
+    };
+    (@value $rec:ident.$name:ident => $map:expr) => { ($map)($rec.$name) };
+    (@value $rec:ident.$name:ident) => { $rec.$name };
+}
+
+view!(DatasetView from DatasetRecord {
+    id: Uuid,
+    name: String,
+    #[schema(value_type = Availability)]
+    status: ResourceStatus,
+    manifest_json: Value => redact,
+    #[schema(value_type = String)]
+    created_at: Timestamp,
+});
+
+view!(TokenizerView from TokenizerRecord {
+    id: Uuid,
+    name: String,
+    dataset_id: Option<Uuid>,
+    #[schema(value_type = Availability)]
+    status: ResourceStatus,
+    manifest_json: Value => redact,
+    #[schema(value_type = String)]
+    created_at: Timestamp,
+});
+
+view!(ConfigView from ModelConfigRecord {
+    digest: String,
+    config_json: Value => redact,
+    parameter_count: u64,
+    family: String,
+    profile: String,
+});
+
+view!(ExperimentView from ExperimentRecord {
+    id: Uuid,
+    version: u32,
+    parent_id: Option<Uuid>,
+    #[schema(value_type = ExperimentState)]
+    status: ExperimentStatus,
+    allocated_cost_micro_eur: i64 => MicroEuros::get,
+    config_json: Value => redact,
+    selection_rule: Value => redact,
+    #[schema(value_type = String)]
+    created_at: Timestamp,
+});
+
+view!(RunView from RunRecord {
+    id: Uuid,
+    #[schema(value_type = Operation)]
+    kind: JobKind,
+    stage: String,
+    experiment_id: Option<Uuid>,
+    parent_run_id: Option<Uuid>,
+    config_digest: String,
+    dataset_id: Uuid,
+    tokenizer_id: Uuid,
+    base_checkpoint_id: Option<Uuid>,
+    seed: String => |seed: u64| seed.to_string(),
+    #[schema(value_type = JobState)]
+    status: JobStatus,
+    #[schema(value_type = String)]
+    created_at: Timestamp,
+    #[schema(value_type = Option<String>)]
+    started_at: Option<Timestamp>,
+    #[schema(value_type = Option<String>)]
+    finished_at: Option<Timestamp>,
+    attempt_count: u32,
+    last_checkpoint_id: Option<Uuid>,
+    summary_json: Option<Value> => |value: Option<Value>| value.map(redact),
+    failure_json: Option<Value> => |value: Option<Value>| value.map(|_| serde_json::json!({"message":"Run reported a failure; see local worker logs"})),
+    lineage_json: Value => redact,
+});
+
+view!(CheckpointView from CheckpointRecord {
+    id: Uuid,
+    run_id: Uuid,
+    attempt_id: Uuid,
+    job_id: Uuid,
+    optimizer_step: u64,
+    kind: String,
+    bytes: u64,
+    metrics_json: Value => redact,
+    parent_checkpoint_id: Option<Uuid>,
+    #[schema(value_type = String)]
+    created_at: Timestamp,
+    verified: bool,
+});
+
+view!(ExportView from ExportRecord {
+    id: Uuid,
+    #[schema(value_type = ExportCategory)]
+    kind: ExportKind,
+    format: String,
+    source_checkpoint_id: Option<Uuid>,
+    source_run_ids: Vec<Uuid>,
+    request_json: Value => redact,
+    #[schema(value_type = ExportState)]
+    status: ExportStatus,
+    validation_json: Option<Value> => |value: Option<Value>| value.map(redact),
+    file_bytes: Option<u64>,
+    runtime_versions_json: Value => redact,
+    #[schema(value_type = String)]
+    created_at: Timestamp,
+    #[schema(value_type = Option<String>)]
+    finished_at: Option<Timestamp>,
+    reason: Option<&'static str> => |reason: Option<String>| reason.map(|_| "Worker reported an export issue; see local worker logs"),
+});
+
+macro_rules! list {
+    ($handler:ident, $method:ident, $dto:ty, $route:literal) => {
+        #[utoipa::path(get, path = $route, params(Pagination),
+            responses((status = 200, body = Listing<$dto>), (status = 400, body = ErrorBody), (status = 422, body = ErrorBody)))]
+        pub(crate) async fn $handler(State(state): State<crate::State>, Params(page): Params<Pagination>) -> ApiResult<Json<Listing<$dto>>> {
+            let page = page.page()?;
+            let rows = state.db.registry().$method(page).await?;
+            Ok(listing(page, rows.into_iter().map(Into::into).collect()))
+        }
+    };
+}
+
+macro_rules! detail {
+    ($handler:ident, $method:ident, $dto:ty, $route:literal, $resource:literal) => {
+        #[utoipa::path(get, path = $route, params(("id" = Uuid, Path)),
+            responses((status = 200, body = $dto), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
+        pub(crate) async fn $handler(State(state): State<crate::State>, Id(id): Id<Uuid>) -> ApiResult<Json<$dto>> {
+            let record = state.db.registry().$method(id).await?.ok_or_else(|| ApiError::missing(concat!($resource, " not found")))?;
+            Ok(Json(record.into()))
+        }
+    };
+}
+
+list!(list_datasets, list_datasets, DatasetView, "/datasets");
+detail!(
+    get_dataset,
+    get_dataset,
+    DatasetView,
+    "/datasets/{id}",
+    "Dataset"
+);
+list!(
+    list_tokenizers,
+    list_tokenizers,
+    TokenizerView,
+    "/tokenizers"
+);
+detail!(
+    get_tokenizer,
+    get_tokenizer,
+    TokenizerView,
+    "/tokenizers/{id}",
+    "Tokenizer"
+);
+list!(
+    list_configs,
+    list_model_configs,
+    ConfigView,
+    "/models/configs"
+);
+list!(
+    list_experiments,
+    list_experiments,
+    ExperimentView,
+    "/experiments"
+);
+detail!(
+    get_experiment,
+    get_experiment,
+    ExperimentView,
+    "/experiments/{id}",
+    "Experiment"
+);
+list!(list_runs, list_runs, RunView, "/runs");
+detail!(get_run, get_run, RunView, "/runs/{id}", "Run");
+list!(
+    list_checkpoints,
+    list_checkpoints,
+    CheckpointView,
+    "/checkpoints"
+);
+detail!(
+    get_checkpoint,
+    get_checkpoint,
+    CheckpointView,
+    "/checkpoints/{id}",
+    "Checkpoint"
+);
+list!(list_exports, list_exports, ExportView, "/exports");
+detail!(
+    get_export,
+    get_export,
+    ExportView,
+    "/exports/{id}",
+    "Export"
+);
+
+#[utoipa::path(get, path = "/models/configs/{digest}", params(("digest" = String, Path)),
+    responses((status = 200, body = ConfigView), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody)))]
+pub(crate) async fn get_config(
+    State(state): State<crate::State>,
+    Id(id): Id<String>,
+) -> ApiResult<Json<ConfigView>> {
+    if !digest(&id) {
+        return Err(ApiError::bad("Model digest must be lowercase SHA-256"));
+    }
+    let record = state
+        .db
+        .registry()
+        .get_model_config(&id)
+        .await?
+        .ok_or_else(|| ApiError::missing("Model configuration not found"))?;
+    Ok(Json(record.into()))
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExperimentInput {
+    parent_id: Option<Uuid>,
+    name: String,
+    objective: String,
+    allocated_cost_micro_eur: i64,
+    selection_rule: SelectionRule,
+    candidates: Vec<ExperimentCandidate>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum SelectionRule {
+    LowestValidationCrossEntropy,
+    LowestValidationBitsPerByte,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct ExperimentCandidate {
+    model_config_digest: String,
+    dataset_id: Uuid,
+    tokenizer_id: Uuid,
+    /// Decimal representation preserves the full seed in browser clients.
+    seed: String,
+    cost_cap_micro_eur: i64,
+}
+
+async fn validate_experiment(
+    state: &crate::State,
+    input: ExperimentInput,
+) -> ApiResult<ExperimentRecord> {
+    if input.name.trim().is_empty()
+        || input.name.len() > 160
+        || input.objective.trim().is_empty()
+        || input.objective.len() > 4096
+        || !(1..=64).contains(&input.candidates.len())
+        || input.allocated_cost_micro_eur <= 0
+    {
+        return Err(ApiError::invalid(
+            "Invalid experiment description, budget or candidate count",
+        ));
+    }
+    let registry = state.db.registry();
+    let mut total = 0i64;
+    let mut identities = std::collections::BTreeSet::new();
+    for candidate in &input.candidates {
+        let seed = candidate
+            .seed
+            .parse::<u64>()
+            .map_err(|_| ApiError::invalid("Invalid decimal seed"))?;
+        if !digest(&candidate.model_config_digest) || candidate.cost_cap_micro_eur <= 0 {
+            return Err(ApiError::invalid(
+                "Invalid candidate model digest or cost cap",
+            ));
+        }
+        total = total
+            .checked_add(candidate.cost_cap_micro_eur)
+            .ok_or_else(|| ApiError::invalid("Candidate cost overflow"))?;
+        if !identities.insert((
+            &candidate.model_config_digest,
+            candidate.dataset_id,
+            candidate.tokenizer_id,
+            seed,
+        )) {
+            return Err(ApiError::invalid("Duplicate experiment candidate"));
+        }
+        registry
+            .get_model_config(&candidate.model_config_digest)
+            .await?
+            .ok_or_else(|| ApiError::missing("Candidate model configuration not found"))?;
+        let dataset = registry
+            .get_dataset(candidate.dataset_id)
+            .await?
+            .ok_or_else(|| ApiError::missing("Candidate dataset not found"))?;
+        let tokenizer = registry
+            .get_tokenizer(candidate.tokenizer_id)
+            .await?
+            .ok_or_else(|| ApiError::missing("Candidate tokenizer not found"))?;
+        if dataset.status != ResourceStatus::Ready
+            || tokenizer.status != ResourceStatus::Ready
+            || tokenizer.dataset_id != Some(dataset.id)
+        {
+            return Err(ApiError::conflict(
+                "candidate_provenance",
+                "Candidate tokenizer and dataset must be ready and agree on training provenance",
+            ));
+        }
+    }
+    if total > input.allocated_cost_micro_eur
+        || input.allocated_cost_micro_eur > state.ledger.status().await?.budget_remaining_micro_eur
+    {
+        return Err(ApiError::conflict(
+            "budget_unavailable",
+            "Plan would exceed the available electricity budget",
+        ));
+    }
+    let version = match input.parent_id {
+        Some(id) => registry
+            .get_experiment(id)
+            .await?
+            .ok_or_else(|| ApiError::missing("Parent experiment not found"))?
+            .version
+            .checked_add(1)
+            .ok_or_else(|| ApiError::invalid("Experiment version overflow"))?,
+        None => 1,
+    };
+    Ok(ExperimentRecord {
+        id: Uuid::now_v7(),
+        parent_id: input.parent_id,
+        version,
+        status: ExperimentStatus::Draft,
+        allocated_cost_micro_eur: MicroEuros::new(input.allocated_cost_micro_eur)
+            .map_err(ApiError::internal)?,
+        selection_rule: serde_json::to_value(&input.selection_rule).map_err(ApiError::internal)?,
+        config_json: serde_json::to_value(input).map_err(ApiError::internal)?,
+        created_at: Timestamp::now(),
+    })
+}
+
+#[utoipa::path(post, path = "/experiments", request_body = ExperimentInput,
+    responses((status = 201, body = ExperimentView), (status = 409, body = ErrorBody), (status = 422, body = ErrorBody)))]
+pub(crate) async fn create_experiment(
+    State(state): State<crate::State>,
+    Input(input): Input<ExperimentInput>,
+) -> ApiResult<(StatusCode, Json<ExperimentView>)> {
+    let plan = validate_experiment(&state, input).await?;
+    state.db.registry().insert_experiment(&plan).await?;
+    Ok((StatusCode::CREATED, Json(plan.into())))
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct PlanCheck {
+    version: u32,
+    candidates: usize,
+    allocated_cost_micro_eur: i64,
+}
+
+#[utoipa::path(post, path = "/experiments/dry-run", request_body = ExperimentInput,
+    responses((status = 200, body = PlanCheck), (status = 409, body = ErrorBody), (status = 422, body = ErrorBody)))]
+pub(crate) async fn dry_run_experiment(
+    State(state): State<crate::State>,
+    Input(input): Input<ExperimentInput>,
+) -> ApiResult<Json<PlanCheck>> {
+    let candidates = input.candidates.len();
+    let plan = validate_experiment(&state, input).await?;
+    Ok(Json(PlanCheck {
+        version: plan.version,
+        candidates,
+        allocated_cost_micro_eur: plan.allocated_cost_micro_eur.get(),
+    }))
+}

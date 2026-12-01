@@ -69,8 +69,8 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::events::{
-    extract_metric, metric_column, validate_payload, EventEnvelope, EventKind, MetricType, RawEvent,
-    StreamId, StreamKind,
+    EventEnvelope, EventKind, MetricType, RawEvent, StreamId, StreamKind, extract_metric,
+    metric_column, validate_payload,
 };
 
 mod scan;
@@ -109,7 +109,9 @@ pub enum JsonlError {
         reason: String,
     },
     /// A record belongs to another run or attempt.
-    #[error("{path}: record at line {line} belongs to run/attempt {found:?} but the stream is {expected:?}")]
+    #[error(
+        "{path}: record at line {line} belongs to run/attempt {found:?} but the stream is {expected:?}"
+    )]
     IdentityMismatch {
         /// File concerned.
         path: PathBuf,
@@ -166,6 +168,12 @@ pub enum JsonlError {
         /// Committed byte length.
         committed: u64,
     },
+    /// A scan stopped because its caller asked to cancel.
+    #[error("{path}: scan cancelled")]
+    Cancelled {
+        /// File concerned.
+        path: PathBuf,
+    },
     /// A value could not be serialised into a record.
     #[error("cannot serialise a record for {path}: {source}")]
     Serialize {
@@ -210,7 +218,10 @@ impl JsonlError {
     }
 
     fn io(path: &Path, source: std::io::Error) -> Self {
-        JsonlError::Io { path: path.to_path_buf(), source }
+        JsonlError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
     }
 }
 
@@ -233,7 +244,10 @@ pub struct EventClock {
 impl EventClock {
     /// Starts the clock at `started_at` (the attempt's wall-clock start).
     pub fn new(started_at: Timestamp) -> Self {
-        Self { started_at, origin: Instant::now() }
+        Self {
+            started_at,
+            origin: Instant::now(),
+        }
     }
 
     /// Monotonic milliseconds since the clock started.
@@ -263,7 +277,10 @@ pub struct ManualClock {
 impl ManualClock {
     /// Starts the clock at `started_at` with zero elapsed time.
     pub fn new(started_at: Timestamp) -> Self {
-        Self { started_at, elapsed_ms: AtomicU64::new(0) }
+        Self {
+            started_at,
+            elapsed_ms: AtomicU64::new(0),
+        }
     }
 
     /// Advances the clock by `ms` milliseconds and returns the new elapsed
@@ -288,7 +305,10 @@ impl Clock for ManualClock {
 fn add_ms(ts: Timestamp, ms: u64) -> Timestamp {
     let ms = i64::try_from(ms).unwrap_or(i64::MAX);
     let target = ts.as_millisecond().saturating_add(ms);
-    let (min, max) = (Timestamp::MIN.as_millisecond(), Timestamp::MAX.as_millisecond());
+    let (min, max) = (
+        Timestamp::MIN.as_millisecond(),
+        Timestamp::MAX.as_millisecond(),
+    );
     // The clamped value is inside the representable range by construction.
     match Timestamp::from_millisecond(target.clamp(min, max)) {
         Ok(ts) => ts,
@@ -391,8 +411,10 @@ impl JsonlLog {
     /// The returned [`Recovery`] describes what was found. The caller must
     /// be the only writer of this file until the log is dropped.
     pub fn open(dir: &Path, stream: &StreamId) -> Result<(JsonlLog, Recovery), JsonlError> {
-        std::fs::create_dir_all(dir)
-            .map_err(|source| JsonlError::Io { path: dir.to_path_buf(), source })?;
+        std::fs::create_dir_all(dir).map_err(|source| JsonlError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
         let path = stream.path_in(dir);
         let file = OpenOptions::new()
             .read(true)
@@ -400,16 +422,25 @@ impl JsonlLog {
             .create(true)
             .open(&path)
             .map_err(|source| JsonlError::io(&path, source))?;
-        let file_len = file.metadata().map_err(|source| JsonlError::io(&path, source))?.len();
-        let scan = {
-            let mut reader = BufReader::with_capacity(BUFFER_BYTES, &file);
-            scan::scan_reader(&mut reader, scan::Scanner::new(&path, Some(*stream)))?
-        };
+        let file_len = file
+            .metadata()
+            .map_err(|source| JsonlError::io(&path, source))?
+            .len();
+        let scan = scan::scan_file(
+            &file,
+            file_len,
+            scan::Scanner::new(&path, Some(*stream)).without_index(),
+            &|| false,
+        )?
+        .ok_or_else(|| JsonlError::Cancelled {
+            path: path.to_path_buf(),
+        })?;
         // Nothing is modified before the scan has accepted the whole file.
         if scan.committed_len < file_len {
             file.set_len(scan.committed_len)
                 .map_err(|source| JsonlError::io(&path, source))?;
-            file.sync_data().map_err(|source| JsonlError::io(&path, source))?;
+            file.sync_data()
+                .map_err(|source| JsonlError::io(&path, source))?;
         }
         let recovery = Recovery {
             truncated_tail_bytes: scan
@@ -418,7 +449,7 @@ impl JsonlLog {
                 .filter(|e| e.reason == TailReason::IncompleteTail)
                 .map(|e| e.bytes)
                 .sum(),
-            recovered_records: scan.index.len() as u64,
+            recovered_records: scan.records,
             last_sequence: scan.last_sequence,
             duplicate_sequences_dropped: scan
                 .exclusions
@@ -452,24 +483,35 @@ impl JsonlLog {
         clock: &impl Clock,
     ) -> Result<EventEnvelope<serde_json::Value>, JsonlError> {
         if self.poisoned {
-            return Err(JsonlError::Poisoned { path: self.path.clone() });
+            return Err(JsonlError::Poisoned {
+                path: self.path.clone(),
+            });
         }
-        let payload = serde_json::to_value(payload)
-            .map_err(|source| JsonlError::Serialize { path: self.path.clone(), source })?;
+        let payload = serde_json::to_value(payload).map_err(|source| JsonlError::Serialize {
+            path: self.path.clone(),
+            source,
+        })?;
         validate_payload(kind, &payload)?;
-        let sequence = self
-            .last_sequence
-            .checked_add(1)
-            .ok_or_else(|| JsonlError::SequenceExhausted { path: self.path.clone() })?;
+        let sequence =
+            self.last_sequence
+                .checked_add(1)
+                .ok_or_else(|| JsonlError::SequenceExhausted {
+                    path: self.path.clone(),
+                })?;
         let (timestamp, elapsed_ms) = clock.now();
         let envelope =
             EventEnvelope::new(self.stream, sequence, timestamp, elapsed_ms, kind, payload);
-        let mut line = serde_json::to_vec(&envelope)
-            .map_err(|source| JsonlError::Serialize { path: self.path.clone(), source })?;
+        let mut line = serde_json::to_vec(&envelope).map_err(|source| JsonlError::Serialize {
+            path: self.path.clone(),
+            source,
+        })?;
         line.push(b'\n');
         if let Err(source) = self.writer.write_all(&line) {
             self.poisoned = true;
-            return Err(JsonlError::Io { path: self.path.clone(), source });
+            return Err(JsonlError::Io {
+                path: self.path.clone(),
+                source,
+            });
         }
         self.last_sequence = sequence;
         self.unflushed += 1;
@@ -502,16 +544,24 @@ impl JsonlLog {
     /// reaches [`Self::last_sequence`].
     pub fn flush(&mut self) -> Result<(), JsonlError> {
         if self.poisoned {
-            return Err(JsonlError::Poisoned { path: self.path.clone() });
+            return Err(JsonlError::Poisoned {
+                path: self.path.clone(),
+            });
         }
         self.flush_at(None)
     }
 
     fn flush_at(&mut self, elapsed_ms: Option<u64>) -> Result<(), JsonlError> {
-        let synced = self.writer.flush().and_then(|()| self.writer.get_ref().sync_data());
+        let synced = self
+            .writer
+            .flush()
+            .and_then(|()| self.writer.get_ref().sync_data());
         if let Err(source) = synced {
             self.poisoned = true;
-            return Err(JsonlError::Io { path: self.path.clone(), source });
+            return Err(JsonlError::Io {
+                path: self.path.clone(),
+                source,
+            });
         }
         self.watermark = self.last_sequence;
         self.unflushed = 0;
@@ -564,7 +614,8 @@ impl JsonlLog {
             });
         }
         let mut file = self.writer.get_ref();
-        file.seek(SeekFrom::Start(0)).map_err(|source| JsonlError::io(&self.path, source))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| JsonlError::io(&self.path, source))?;
         let mut reader = BufReader::with_capacity(BUFFER_BYTES, file);
         scan::digest_prefix(&mut reader, &self.path, upto_sequence, u64::MAX)
     }
@@ -607,10 +658,19 @@ impl EventReader {
 
     fn open_expected(path: PathBuf, expected: Option<StreamId>) -> Result<Self, JsonlError> {
         let file = File::open(&path).map_err(|source| JsonlError::io(&path, source))?;
-        let scan = {
-            let mut reader = BufReader::with_capacity(BUFFER_BYTES, &file);
-            scan::scan_reader(&mut reader, scan::Scanner::new(&path, expected))?
-        };
+        let file_len = file
+            .metadata()
+            .map_err(|source| JsonlError::io(&path, source))?
+            .len();
+        let scan = scan::scan_file(
+            &file,
+            file_len,
+            scan::Scanner::new(&path, expected),
+            &|| false,
+        )?
+        .ok_or_else(|| JsonlError::Cancelled {
+            path: path.to_path_buf(),
+        })?;
         let state = ReaderState {
             file,
             expected,
@@ -620,11 +680,16 @@ impl EventReader {
             last_sequence: scan.last_sequence,
             exclusions: scan.exclusions,
         };
-        Ok(Self { path, state: Mutex::new(state) })
+        Ok(Self {
+            path,
+            state: Mutex::new(state),
+        })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ReaderState>, JsonlError> {
-        self.state.lock().map_err(|_| JsonlError::ReaderPoisoned { path: self.path.clone() })
+        self.state.lock().map_err(|_| JsonlError::ReaderPoisoned {
+            path: self.path.clone(),
+        })
     }
 
     /// Path of the log file.
@@ -659,7 +724,8 @@ impl EventReader {
 
     /// [`Self::tail_state_result`] as of the last refresh.
     pub fn tail_state(&self) -> TailState {
-        self.lock().map_or(TailState::Clean, |state| tail_state_of(&state))
+        self.lock()
+            .map_or(TailState::Clean, |state| tail_state_of(&state))
     }
 
     /// State of the bytes after the last committed record, after
@@ -698,7 +764,11 @@ impl EventReader {
                 Some(to) => start + state.index[start..].partition_point(|l| l.sequence <= to),
                 None => state.index.len(),
             };
-            state.index[start..end].iter().take(limit).copied().collect()
+            state.index[start..end]
+                .iter()
+                .take(limit)
+                .copied()
+                .collect()
         };
         self.read_lines(&lines)
     }
@@ -753,7 +823,9 @@ impl EventReader {
             return Err(crate::events::EventError::UnknownColumn(field.to_owned()).into());
         };
         if spec.ty == MetricType::Utf8 {
-            return Err(JsonlError::NotNumericField { field: field.to_owned() });
+            return Err(JsonlError::NotNumericField {
+                field: field.to_owned(),
+            });
         }
         if max_points < 2 {
             return Err(JsonlError::InvalidMaxPoints(max_points));
@@ -777,7 +849,15 @@ impl EventReader {
             if event.kind == EventKind::TrainStep {
                 let value = extract_metric(EventKind::TrainStep, &event.payload, field)?
                     .and_then(|v| v.as_f64());
-                candidates.push((scan::LineIndex { offset, len: n as u64, sequence: event.sequence, ordinal }, value));
+                candidates.push((
+                    scan::LineIndex {
+                        offset,
+                        len: n as u64,
+                        sequence: event.sequence,
+                        ordinal,
+                    },
+                    value,
+                ));
             }
             offset += n as u64;
         }
@@ -825,7 +905,8 @@ impl EventReader {
     }
 
     fn digest_with(&self, end: u64, upto: u64) -> Result<String, JsonlError> {
-        let mut file = File::open(&self.path).map_err(|source| JsonlError::io(&self.path, source))?;
+        let mut file =
+            File::open(&self.path).map_err(|source| JsonlError::io(&self.path, source))?;
         let mut reader = BufReader::with_capacity(BUFFER_BYTES, &mut file);
         scan::digest_prefix(&mut reader, &self.path, upto, end)
     }
@@ -835,12 +916,18 @@ impl EventReader {
             return Ok(Vec::new());
         }
         let first_ordinal = lines[0].ordinal;
-        let mut file = File::open(&self.path).map_err(|source| JsonlError::io(&self.path, source))?;
+        let mut file =
+            File::open(&self.path).map_err(|source| JsonlError::io(&self.path, source))?;
         let mut buf = Vec::new();
         let mut out = Vec::with_capacity(lines.len());
         for (i, line) in lines.iter().enumerate() {
             scan::read_at(&mut file, line.offset, line.len, &mut buf, &self.path)?;
-            out.push(scan::parse_record(&buf, &self.path, first_ordinal + i as u64, line.offset)?);
+            out.push(scan::parse_record(
+                &buf,
+                &self.path,
+                first_ordinal + i as u64,
+                line.offset,
+            )?);
         }
         Ok(out)
     }
@@ -899,14 +986,25 @@ fn select_min_max(
 
 fn tail_state_of(state: &ReaderState) -> TailState {
     let bytes: u64 = state.exclusions.iter().map(|e| e.bytes).sum();
-    if bytes == 0 { TailState::Clean } else { TailState::IncompleteTail { bytes } }
+    if bytes == 0 {
+        TailState::Clean
+    } else {
+        TailState::IncompleteTail { bytes }
+    }
 }
 
 /// Re-scans the bytes appended since the last call.
 fn refresh(path: &Path, state: &mut ReaderState) -> Result<(), JsonlError> {
-    let len = state.file.metadata().map_err(|source| JsonlError::io(path, source))?.len();
+    let len = state
+        .file
+        .metadata()
+        .map_err(|source| JsonlError::io(path, source))?
+        .len();
     if len < state.committed_len {
-        return Err(JsonlError::SourceShrank { path: path.to_path_buf(), committed: state.committed_len });
+        return Err(JsonlError::SourceShrank {
+            path: path.to_path_buf(),
+            committed: state.committed_len,
+        });
     }
     if len == state.committed_len {
         return Ok(());
@@ -919,14 +1017,18 @@ fn refresh(path: &Path, state: &mut ReaderState) -> Result<(), JsonlError> {
         path,
         state.expected,
         state.identity,
-        std::mem::take(&mut state.index),
         state.committed_len,
+        state.last_sequence,
+        state.index.len() as u64,
     );
-    let scan = {
-        let mut reader = BufReader::with_capacity(BUFFER_BYTES, &state.file);
-        scan::scan_reader(&mut reader, scanner)?
-    };
-    state.index = scan.index;
+    let scan = scan::scan_file(&state.file, len, scanner, &|| false)?.ok_or_else(|| {
+        JsonlError::Cancelled {
+            path: path.to_path_buf(),
+        }
+    })?;
+    // The scanner returns only the lines scanned since the last call; the
+    // committed prefix keeps its existing index entries.
+    state.index.extend(scan.index);
     state.committed_len = scan.committed_len;
     state.last_sequence = scan.last_sequence;
     state.identity = scan.identity;
@@ -1006,29 +1108,29 @@ pub(crate) mod test_support {
 
     /// Stream identifier for tests (`n` distinguishes streams).
     pub(crate) fn test_stream(n: u128, stream: StreamKind) -> StreamId {
-        StreamId::new(Uuid::from_u128(0xa000 + n), Uuid::from_u128(0xb000 + n), stream)
+        StreamId::new(
+            Uuid::from_u128(0xa000 + n),
+            Uuid::from_u128(0xb000 + n),
+            stream,
+        )
     }
 
     /// Wall-clock start used by the test clocks.
     pub(crate) fn test_start() -> Timestamp {
-        Timestamp::parse_rfc3339("2026-11-30T19:00:00Z").unwrap()
+        "2026-11-30T19:00:00Z".parse().unwrap()
     }
 
     /// Appends `n` deterministic `train_step` records with a manual clock and
-    /// returns the log.
+    /// returns the log's last sequence (its watermark, well defined for `n = 0`).
     pub(crate) fn append_train_steps(log: &mut JsonlLog, clock: &ManualClock, n: u64) -> u64 {
-        let mut last = 0;
         for step in 0..n {
             let mut payload = train_step_fixture(step);
             payload.grad_norm_before_clip = Some(1.0 + (step % 17) as f64 / 10.0);
             payload.tokens_per_s = Some(1000.0 + (step % 5) as f64);
-            last = log
-                .append(EventKind::TrainStep, &payload, clock)
-                .unwrap()
-                .sequence;
+            log.append(EventKind::TrainStep, &payload, clock).unwrap();
             clock.advance_ms(100);
         }
-        last
+        log.last_sequence()
     }
 
     /// Reads a file's bytes.
@@ -1054,10 +1156,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
     use std::thread;
     use std::time::Duration;
 
@@ -1066,6 +1166,7 @@ mod tests {
 
     use super::test_support::*;
     use super::*;
+    use crate::events::{LifecyclePayload, train_step_fixture};
 
     fn sha256(bytes: &[u8]) -> String {
         hex::encode(Sha256::digest(bytes))
@@ -1085,22 +1186,37 @@ mod tests {
         assert_eq!(log.stream_id(), stream);
         let clock = ManualClock::new(test_start());
 
-        let first = log.append(EventKind::Lifecycle, &LifecyclePayload::new("started"), &clock).unwrap();
+        let first = log
+            .append(
+                EventKind::Lifecycle,
+                &LifecyclePayload::new("started"),
+                &clock,
+            )
+            .unwrap();
         assert_eq!(first.sequence, 1);
         assert_eq!(first.elapsed_ms, 0);
         assert_eq!(first.timestamp, test_start());
         clock.advance_ms(1500);
-        let second = log.append(EventKind::TrainStep, &train_step_fixture(0), &clock).unwrap();
+        let second = log
+            .append(EventKind::TrainStep, &train_step_fixture(0), &clock)
+            .unwrap();
         assert_eq!(second.sequence, 2);
         assert_eq!(second.elapsed_ms, 1500);
-        assert_eq!(second.timestamp, test_start().as_millisecond() + 1500);
+        assert_eq!(
+            second.timestamp.as_millisecond(),
+            test_start().as_millisecond() + 1500,
+            "UTC and elapsed time advance together"
+        );
         assert_eq!(second.run_id, stream.run_id);
         assert_eq!(log.last_sequence(), 2);
         assert_eq!(log.watermark(), 2);
 
         let lines = split_lines(&read_bytes(log.path()));
         assert_eq!(lines.len(), 2);
-        let parsed: Vec<RawEvent> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let parsed: Vec<RawEvent> = lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(sequences(&parsed), vec![1, 2]);
         assert_eq!(parsed[1].payload, second.payload);
         assert!(lines[0].contains("\"kind\":\"lifecycle\""));
@@ -1115,11 +1231,19 @@ mod tests {
         let clock = ManualClock::new(test_start());
         let bad = serde_json::json!({"valid_tokens": 4, "train_ce_nats": 1.0});
         let err = log.append(EventKind::TrainStep, &bad, &clock).unwrap_err();
-        assert!(matches!(err, JsonlError::Event(crate::events::EventError::InvalidPayload { .. })));
-        assert!(log.append(EventKind::TrainStep, &serde_json::json!("NaN"), &clock).is_err());
+        assert!(matches!(
+            err,
+            JsonlError::Event(crate::events::EventError::InvalidPayload { .. })
+        ));
+        assert!(
+            log.append(EventKind::TrainStep, &serde_json::json!("NaN"), &clock)
+                .is_err()
+        );
         assert!(read_bytes(log.path()).is_empty());
         assert_eq!(log.last_sequence(), 0);
-        let next = log.append(EventKind::TrainStep, &train_step_fixture(0), &clock).unwrap();
+        let next = log
+            .append(EventKind::TrainStep, &train_step_fixture(0), &clock)
+            .unwrap();
         assert_eq!(next.sequence, 1);
     }
 
@@ -1142,16 +1266,21 @@ mod tests {
             f.write_all(torn).unwrap();
         }
         let (mut log, recovery) = open_log(dir.path(), &stream);
-        assert_eq!(recovery, Recovery {
-            truncated_tail_bytes: torn.len() as u64,
-            recovered_records: 5,
-            last_sequence: 5,
-            duplicate_sequences_dropped: 0,
-        });
+        assert_eq!(
+            recovery,
+            Recovery {
+                truncated_tail_bytes: torn.len() as u64,
+                recovered_records: 5,
+                last_sequence: 5,
+                duplicate_sequences_dropped: 0,
+            }
+        );
         assert_eq!(log.recovery(), &recovery);
         assert_eq!(read_bytes(&path), intact);
         assert_eq!(log.watermark(), 5);
-        let next = log.append(EventKind::TrainStep, &train_step_fixture(5), &clock).unwrap();
+        let next = log
+            .append(EventKind::TrainStep, &train_step_fixture(5), &clock)
+            .unwrap();
         assert_eq!(next.sequence, 6);
         assert_eq!(split_lines(&read_bytes(&path)).len(), 6);
     }
@@ -1171,7 +1300,10 @@ mod tests {
         // Replace the third line with malformed JSON of the same length.
         let third = lines[2].clone();
         let garbage = format!("{{\"broken\":{}", " ".repeat(third.len() - 10));
-        let start = bytes.windows(third.len()).position(|w| w == third.as_bytes()).unwrap();
+        let start = bytes
+            .windows(third.len())
+            .position(|w| w == third.as_bytes())
+            .unwrap();
         bytes.splice(start..start + third.len(), garbage.bytes());
         std::fs::write(&path, &bytes).unwrap();
 
@@ -1179,7 +1311,9 @@ mod tests {
         match err {
             JsonlError::CorruptRecord { line, reason, .. } => {
                 assert_eq!(line, 3);
-                assert!(reason.contains("broken") || reason.contains("expected"), "{reason}");
+                // Serde's wording for truncated JSON is not part of the
+                // contract; the file line number and untouched bytes are.
+                assert!(!reason.is_empty(), "corruption reason must be reported");
             }
             other => panic!("unexpected error: {other}"),
         }
@@ -1187,20 +1321,29 @@ mod tests {
 
         // A complete line that parses but fails validation names its sequence.
         let mut value: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
-        value["payload"].as_object_mut().unwrap().remove("optimizer_step");
+        value["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("optimizer_step");
         let mut replaced = serde_json::to_string(&value).unwrap();
         replaced.push('\n');
         let mut bytes2 = read_bytes(&path);
         let garbage_line = garbage + "\n";
-        let pos = bytes2.windows(garbage_line.len()).position(|w| w == garbage_line.as_bytes()).unwrap();
+        let pos = bytes2
+            .windows(garbage_line.len())
+            .position(|w| w == garbage_line.as_bytes())
+            .unwrap();
         bytes2.splice(pos..pos + garbage_line.len(), replaced.bytes());
         std::fs::write(&path, &bytes2).unwrap();
         let err = JsonlLog::open(dir.path(), &stream).unwrap_err();
         assert_eq!(err.sequence(), Some(3));
         assert!(err.to_string().contains("optimizer_step"), "{err}");
         assert!(matches!(
-            EventReader::open(&path).unwrap_err(),
-            JsonlError::CorruptRecord { sequence: Some(3), .. }
+            EventReader::open(&path),
+            Err(JsonlError::CorruptRecord {
+                sequence: Some(3),
+                ..
+            })
         ));
     }
 
@@ -1223,17 +1366,27 @@ mod tests {
         stale.push(b'\n');
         stale.extend_from_slice(lines[3].as_bytes());
         stale.push(b'\n');
-        stale.extend_from_slice(b"{\"schema_version\":1,\"run"); // and a torn tail after them
+        let torn_tail = b"{\"schema_version\":1,\"run";
+        stale.extend_from_slice(torn_tail); // and a torn tail after them
         std::fs::write(&path, &stale).unwrap();
         let (mut log, recovery) = open_log(dir.path(), &stream);
-        assert_eq!(recovery, Recovery {
-            truncated_tail_bytes: 25,
-            recovered_records: 5,
-            last_sequence: 5,
-            duplicate_sequences_dropped: 2,
-        });
+        assert_eq!(
+            recovery,
+            Recovery {
+                truncated_tail_bytes: torn_tail.len() as u64,
+                recovered_records: 5,
+                last_sequence: 5,
+                duplicate_sequences_dropped: 2,
+            }
+        );
         assert_eq!(read_bytes(&path), committed);
-        assert_eq!(log.append(EventKind::TrainStep, &train_step_fixture(5), &clock).unwrap().sequence, 6);
+        assert_eq!(
+            log.append(EventKind::TrainStep, &train_step_fixture(5), &clock)
+                .unwrap()
+                .sequence,
+            6
+        );
+        drop(log);
 
         // 1..5, a duplicate 3, then a record that increases: corruption.
         let mut middle = committed.clone();
@@ -1246,7 +1399,17 @@ mod tests {
         middle.push(b'\n');
         std::fs::write(&path, &middle).unwrap();
         let err = JsonlLog::open(dir.path(), &stream).unwrap_err();
-        assert!(matches!(err, JsonlError::SequenceNotIncreasing { sequence: 6, previous: 5, .. }), "{err}");
+        assert!(
+            matches!(
+                err,
+                JsonlError::SequenceNotIncreasing {
+                    sequence: 6,
+                    previous: 5,
+                    ..
+                }
+            ),
+            "{err}"
+        );
         assert_eq!(read_bytes(&path), middle, "file must be left untouched");
         assert!(EventReader::open(&path).is_err());
 
@@ -1254,14 +1417,35 @@ mod tests {
         std::fs::write(&path, &stale).unwrap();
         let reader = EventReader::open(&path).unwrap();
         assert_eq!(reader.last_sequence_result().unwrap(), 5);
-        assert_eq!(reader.tail_state_result().unwrap(), TailState::IncompleteTail { bytes: lines[2].len() as u64 + 1 + lines[3].len() as u64 + 1 + 25 });
+        assert_eq!(
+            reader.tail_state_result().unwrap(),
+            TailState::IncompleteTail {
+                bytes: lines[2].len() as u64
+                    + 1
+                    + lines[3].len() as u64
+                    + 1
+                    + torn_tail.len() as u64
+            }
+        );
         let exclusions = reader.tail_exclusions().unwrap();
         assert_eq!(exclusions.len(), 3);
-        assert_eq!((exclusions[0].sequence, exclusions[0].reason), (Some(3), TailReason::DuplicateSequence));
-        assert_eq!((exclusions[1].sequence, exclusions[1].reason), (Some(4), TailReason::DuplicateSequence));
-        assert_eq!((exclusions[2].sequence, exclusions[2].reason), (None, TailReason::IncompleteTail));
+        assert_eq!(
+            (exclusions[0].sequence, exclusions[0].reason),
+            (Some(3), TailReason::DuplicateSequence)
+        );
+        assert_eq!(
+            (exclusions[1].sequence, exclusions[1].reason),
+            (Some(4), TailReason::DuplicateSequence)
+        );
+        assert_eq!(
+            (exclusions[2].sequence, exclusions[2].reason),
+            (None, TailReason::IncompleteTail)
+        );
         assert_eq!(read_bytes(&path), stale);
-        assert_eq!(sequences(&reader.read(SeqRange::from(1), 100).unwrap()), vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            sequences(&reader.read(SeqRange::from(1), 100).unwrap()),
+            vec![1, 2, 3, 4, 5]
+        );
     }
 
     #[test]
@@ -1273,14 +1457,24 @@ mod tests {
         append_train_steps(&mut log, &clock, 5);
         let bytes = read_bytes(log.path());
         let lines = split_lines(&bytes);
-        let prefix3: Vec<u8> = lines[..3].iter().flat_map(|l| [l.as_bytes(), b"\n"].concat()).collect();
-        let full: Vec<u8> = lines.iter().flat_map(|l| [l.as_bytes(), b"\n"].concat()).collect();
+        let prefix3: Vec<u8> = lines[..3]
+            .iter()
+            .flat_map(|l| [l.as_bytes(), b"\n"].concat())
+            .collect();
+        let full: Vec<u8> = lines
+            .iter()
+            .flat_map(|l| [l.as_bytes(), b"\n"].concat())
+            .collect();
         assert_eq!(log.prefix_digest(3).unwrap(), sha256(&prefix3));
         assert_eq!(log.prefix_digest(5).unwrap(), sha256(&full));
         assert_eq!(log.full_digest().unwrap(), sha256(&full));
         assert!(matches!(
             log.prefix_digest(6).unwrap_err(),
-            JsonlError::SequenceBeyondWatermark { requested: 6, watermark: 5 }
+            JsonlError::SequenceBeyondWatermark {
+                requested: 6,
+                watermark: 5,
+                ..
+            }
         ));
 
         let reader = EventReader::open(log.path()).unwrap();
@@ -1288,7 +1482,11 @@ mod tests {
         assert_eq!(reader.full_digest().unwrap(), sha256(&full));
         assert!(matches!(
             reader.prefix_digest(6).unwrap_err(),
-            JsonlError::SequenceBeyondWatermark { requested: 6, watermark: 5 }
+            JsonlError::SequenceBeyondWatermark {
+                requested: 6,
+                watermark: 5,
+                ..
+            }
         ));
     }
 
@@ -1304,7 +1502,10 @@ mod tests {
         assert_eq!(log.last_sequence(), 2);
         append_train_steps(&mut log, &clock, 1);
         assert_eq!(log.watermark(), 3);
-        assert!(matches!(log.prefix_digest(4), Err(JsonlError::SequenceBeyondWatermark { .. })));
+        assert!(matches!(
+            log.prefix_digest(4),
+            Err(JsonlError::SequenceBeyondWatermark { .. })
+        ));
 
         log.set_flush_policy(FlushPolicy::EveryMs(1000));
         append_train_steps(&mut log, &clock, 1);
@@ -1335,13 +1536,28 @@ mod tests {
         }
         let reader = EventReader::open(&path).unwrap();
         assert_eq!(reader.path(), path.as_path());
-        assert_eq!(reader.identity().unwrap(), Some((stream.run_id, stream.attempt_id)));
+        assert_eq!(
+            reader.identity().unwrap(),
+            Some((stream.run_id, stream.attempt_id))
+        );
         assert_eq!(reader.tail_state(), TailState::Clean);
         assert_eq!(reader.last_sequence(), 10);
-        assert_eq!(sequences(&reader.read(SeqRange::upto(3, 5), 2).unwrap()), vec![3, 4]);
-        assert_eq!(sequences(&reader.read(SeqRange::upto(3, 5), 10).unwrap()), vec![3, 4, 5]);
-        assert_eq!(sequences(&reader.read(SeqRange::from(8), 100).unwrap()), vec![8, 9, 10]);
-        assert_eq!(sequences(&reader.read(SeqRange::from(0), 100).unwrap()), (1..=10).collect::<Vec<_>>());
+        assert_eq!(
+            sequences(&reader.read(SeqRange::upto(3, 5), 2).unwrap()),
+            vec![3, 4]
+        );
+        assert_eq!(
+            sequences(&reader.read(SeqRange::upto(3, 5), 10).unwrap()),
+            vec![3, 4, 5]
+        );
+        assert_eq!(
+            sequences(&reader.read(SeqRange::from(8), 100).unwrap()),
+            vec![8, 9, 10]
+        );
+        assert_eq!(
+            sequences(&reader.read(SeqRange::from(0), 100).unwrap()),
+            (1..=10).collect::<Vec<_>>()
+        );
         assert_eq!(sequences(&reader.read_after(9, 10).unwrap()), vec![10]);
         assert!(reader.read_after(10, 10).unwrap().is_empty());
         assert!(reader.read(SeqRange::from(1), 0).unwrap().is_empty());
@@ -1350,12 +1566,10 @@ mod tests {
         assert_eq!(all.len(), 10);
         assert!(all.iter().all(Result::is_ok));
         assert_eq!(reader.iter().path(), path.as_path());
-        assert_eq!(reader.committed_len().unwrap(), std::fs::metadata(&path).unwrap().len());
-        let _hash = {
-            let mut h = DefaultHasher::new();
-            reader.path().hash(&mut h);
-            h.finish()
-        };
+        assert_eq!(
+            reader.committed_len().unwrap(),
+            std::fs::metadata(&path).unwrap().len()
+        );
     }
 
     #[test]
@@ -1369,10 +1583,16 @@ mod tests {
             append_train_steps(&mut log, &clock, 3);
         }
         let mut bytes = read_bytes(&path);
-        bytes.extend_from_slice(b"{\"schema_version\":1,\"sequence\":4,\"pay");
+        let torn_tail = b"{\"schema_version\":1,\"sequence\":4,\"pay";
+        bytes.extend_from_slice(torn_tail);
         std::fs::write(&path, &bytes).unwrap();
         let reader = EventReader::open(&path).unwrap();
-        assert_eq!(reader.tail_state(), TailState::IncompleteTail { bytes: 40 });
+        assert_eq!(
+            reader.tail_state(),
+            TailState::IncompleteTail {
+                bytes: torn_tail.len() as u64
+            }
+        );
         assert_eq!(reader.last_sequence(), 3);
         assert_eq!(sequences(&reader.read_after(2, 10).unwrap()), vec![3]);
         assert_eq!(reader.iter().count(), 3);
@@ -1381,8 +1601,8 @@ mod tests {
         // A record of another attempt is rejected by `open_stream`.
         let other = StreamId::new(stream.run_id, Uuid::from_u128(0xff), StreamKind::Samples);
         assert!(matches!(
-            EventReader::open_stream(&path, other).unwrap_err(),
-            JsonlError::IdentityMismatch { .. }
+            EventReader::open_stream(&path, other),
+            Err(JsonlError::IdentityMismatch { .. })
         ));
         let empty = dir.path().join("empty.jsonl");
         std::fs::write(&empty, b"").unwrap();
@@ -1390,7 +1610,10 @@ mod tests {
         assert_eq!(reader.identity().unwrap(), None);
         assert_eq!(reader.last_sequence(), 0);
         assert_eq!(reader.tail_state(), TailState::Clean);
-        assert!(matches!(EventReader::open(dir.path().join("missing.jsonl")), Err(JsonlError::Io { .. })));
+        assert!(matches!(
+            EventReader::open(dir.path().join("missing.jsonl")),
+            Err(JsonlError::Io { .. })
+        ));
     }
 
     #[test]
@@ -1416,18 +1639,40 @@ mod tests {
         let seqs = sequences(&picked);
         assert!(seqs.windows(2).all(|w| w[0] < w[1]), "sorted, distinct");
         let value = |e: &RawEvent| e.payload["grad_norm_before_clip"].as_f64();
-        assert!(picked.iter().any(|e| e.sequence == 251 && value(e) == Some(0.01)), "global min kept");
-        assert!(picked.iter().any(|e| e.sequence == 751 && value(e) == Some(100.0)), "global max kept");
+        assert!(
+            picked
+                .iter()
+                .any(|e| e.sequence == 251 && value(e) == Some(0.01)),
+            "global min kept"
+        );
+        assert!(
+            picked
+                .iter()
+                .any(|e| e.sequence == 751 && value(e) == Some(100.0)),
+            "global max kept"
+        );
         let gap_points = picked.iter().filter(|e| value(e).is_none()).count();
         assert!(gap_points >= 1, "all-gap bucket keeps a None point");
         assert!(picked.iter().all(|e| e.kind == EventKind::TrainStep));
         assert_eq!(reader.downsample("ce_nats", 2000).unwrap().len(), 1000);
         let lr = reader.downsample("lr", 50).unwrap();
-        assert!(lr.iter().all(|e| e.payload["lr"].as_array().unwrap().is_empty()));
+        assert!(
+            lr.iter()
+                .all(|e| e.payload["lr"].as_array().unwrap().is_empty())
+        );
 
-        assert!(matches!(reader.downsample("nope", 10).unwrap_err(), JsonlError::Event(crate::events::EventError::UnknownColumn(_))));
-        assert!(matches!(reader.downsample("split", 10).unwrap_err(), JsonlError::NotNumericField { .. }));
-        assert!(matches!(reader.downsample("ce_nats", 1).unwrap_err(), JsonlError::InvalidMaxPoints(1)));
+        assert!(matches!(
+            reader.downsample("nope", 10).unwrap_err(),
+            JsonlError::Event(crate::events::EventError::UnknownColumn(_))
+        ));
+        assert!(matches!(
+            reader.downsample("split", 10).unwrap_err(),
+            JsonlError::NotNumericField { .. }
+        ));
+        assert!(matches!(
+            reader.downsample("ce_nats", 1).unwrap_err(),
+            JsonlError::InvalidMaxPoints(1)
+        ));
     }
 
     #[test]
@@ -1443,7 +1688,8 @@ mod tests {
             log.set_flush_policy(FlushPolicy::EveryN(7));
             let clock = ManualClock::new(test_start());
             for step in 0..total {
-                log.append(EventKind::TrainStep, &train_step_fixture(step), &clock).unwrap();
+                log.append(EventKind::TrainStep, &train_step_fixture(step), &clock)
+                    .unwrap();
                 if step == 0 {
                     ready_tx.send(()).unwrap();
                 }
@@ -1465,20 +1711,34 @@ mod tests {
                     continue;
                 }
                 for event in page {
-                    assert_eq!(event.sequence, last + 1, "strictly increasing, no gaps or dups");
+                    assert_eq!(
+                        event.sequence,
+                        last + 1,
+                        "strictly increasing, no gaps or dups"
+                    );
                     assert_eq!(event.payload["optimizer_step"].as_u64(), Some(last));
                     last = event.sequence;
                     count += 1;
                 }
-                assert!(reader.tail_state() == TailState::Clean);
+                // While the writer is mid-append a batched flush can leave a
+                // torn line; the reader reports it instead of reading it, so
+                // the tail is only guaranteed clean once the writer closes.
             }
             (count, last, reader.last_sequence_result().unwrap(), pages)
         })
         .join()
         .unwrap();
         writer.join().unwrap();
+        assert_eq!(
+            EventReader::open(&path).unwrap().tail_state(),
+            TailState::Clean,
+            "closed log ends on a record boundary"
+        );
         assert_eq!(seen, (total, total, total, seen.3));
-        assert!(seen.3 > total / 16);
+        // A page holds at most the requested 16 records, so reading all of
+        // them needs at least total/16 pages. How many *more* depends on how
+        // fast the writer thread runs on this machine, so it is not asserted.
+        assert!(seen.3 >= total / 16, "{}", seen.3);
     }
 
     #[test]

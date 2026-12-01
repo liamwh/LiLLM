@@ -131,6 +131,21 @@ pub trait EnergySource: Send {
     fn approval_id(&self) -> Option<crate::ledger::ApprovalId> {
         None
     }
+    /// Energy across two consecutive observations. Sources with fractional
+    /// counters may add a quantisation allowance before pricing the interval.
+    fn interval_joules(
+        &self,
+        start: EnergyReading,
+        end: EnergyReading,
+    ) -> Result<u64, EnergyError> {
+        counter_delta(start, end)
+    }
+}
+
+fn counter_delta(start: EnergyReading, end: EnergyReading) -> Result<u64, EnergyError> {
+    end.cumulative_joules
+        .checked_sub(start.cumulative_joules)
+        .ok_or_else(|| EnergyError::Invalid("energy counter reset".to_owned()))
 }
 
 /// Energy event for canonical JSONL and the derived Parquet export.

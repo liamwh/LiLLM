@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO idempotency_keys (key, job_id, created_at) VALUES (?1, ?2, ?3)\n                 ON CONFLICT (key) DO UPDATE SET job_id = excluded.job_id, created_at = excluded.created_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "a586f635f5430c7f519dbc9d23610142080c332dcc94109629cbca40adc163a5"
+}

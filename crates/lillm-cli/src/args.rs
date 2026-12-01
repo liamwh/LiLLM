@@ -1,0 +1,483 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use lillm_registry::specs::DeviceSelection;
+use lillm_telemetry::units::MicroEuros;
+use uuid::Uuid;
+
+#[derive(Parser)]
+#[command(version, about = "LiLLM: local language-model research laboratory")]
+pub struct Cli {
+    /// Existing application home (default: LILLM_HOME or XDG state directory).
+    #[arg(long, global = true)]
+    pub home: Option<PathBuf>,
+    /// Emit compact JSON; diagnostics always go to stderr.
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Create a private data root and apply durable SQLite migrations.
+    Init,
+    /// Inspect local capabilities without launching a model or worker.
+    Doctor,
+    /// Write the server's OpenAPI document.
+    Openapi {
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Serve the API and optional built Studio locally.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: SocketAddr,
+        /// Directory produced by the Studio static build.
+        #[arg(long)]
+        studio: Option<PathBuf>,
+        /// Repeat for each owner-controlled private authority.
+        #[arg(long)]
+        allowed_host: Vec<String>,
+        /// Identity recorded on owner ledger actions. Omit to disable mutations.
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Run the independent budget-gated supervisor.
+    Worker {
+        #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
+        device: DeviceArg,
+    },
+    #[command(hide = true)]
+    WorkerChild,
+    /// Submit an explicit versioned job envelope stored in a local JSON file.
+    Submit {
+        file: PathBuf,
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Inspect or cancel durable requests.
+    #[command(subcommand)]
+    Job(Job),
+    /// Import, prepare and inspect datasets.
+    #[command(subcommand)]
+    Data(Data),
+    /// Train, inspect and use a persisted tokenizer.
+    #[command(subcommand)]
+    Tokenizer(Tokenizer),
+    /// Inspect configurations and publish portable checkpoints.
+    #[command(subcommand)]
+    Model(Model),
+    /// Submit or validate a run recipe.
+    #[command(subcommand)]
+    Train(Train),
+    /// Inspect and control a registered run.
+    #[command(subcommand)]
+    Run(Run),
+    /// Export versioned typed Parquet run metrics.
+    #[command(subcommand)]
+    Metrics(Metrics),
+    /// Inspect electricity accounting and export its audit history.
+    #[command(subcommand)]
+    Energy(Energy),
+    /// Submit a bounded framework qualification suite.
+    Qualify {
+        #[arg(long = "suite")]
+        suites: Vec<String>,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    /// Validate or submit a throughput run recipe.
+    Benchmark {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    /// Evaluate a checkpoint on a frozen split.
+    Eval {
+        #[arg(long)]
+        checkpoint: Uuid,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        run: Option<Uuid>,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    /// Quantise a checkpoint to a separate native packed artefact.
+    Quantise {
+        #[arg(long)]
+        checkpoint: Uuid,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(4..=8))]
+        bits: u8,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    /// Queue a prompt continuation with fixed sampling settings.
+    Generate(Box<Generate>),
+    /// Inspect a registered experiment or compare its actual runs.
+    #[command(subcommand)]
+    Experiment(Experiment),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum DeviceArg {
+    #[default]
+    Cpu,
+    Cuda,
+}
+
+impl From<DeviceArg> for DeviceSelection {
+    fn from(device: DeviceArg) -> Self {
+        match device {
+            DeviceArg::Cpu => Self::Cpu,
+            DeviceArg::Cuda => Self::Cuda,
+        }
+    }
+}
+
+#[derive(Args, Default)]
+pub struct Submission {
+    #[arg(long, value_enum, default_value_t)]
+    pub device: DeviceArg,
+    /// Owner-approved maximum cost, decimal euros with up to six places.
+    #[arg(long, value_parser = euro_cap)]
+    pub max_cost_eur: Option<MicroEuros>,
+    /// Key that returns an existing job rather than submitting it twice.
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
+    /// Wait for a terminal outcome; interrupting this wait never cancels the job.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+fn euro_cap(raw: &str) -> Result<MicroEuros, &'static str> {
+    const ERROR: &str = "expected non-negative decimal euros with up to six fractional digits";
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || fraction.len() > 6
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || raw.ends_with('.')
+    {
+        return Err(ERROR);
+    }
+    let whole = whole.parse::<i64>().map_err(|_| ERROR)?;
+    let fraction_units = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i64>().map_err(|_| ERROR)? * 10_i64.pow(6 - fraction.len() as u32)
+    };
+    let units = whole
+        .checked_mul(1_000_000)
+        .and_then(|n| n.checked_add(fraction_units))
+        .ok_or(ERROR)?;
+    MicroEuros::new(units).map_err(|_| ERROR)
+}
+
+#[derive(Subcommand)]
+pub enum Job {
+    Status {
+        id: Uuid,
+    },
+    Wait {
+        id: Uuid,
+    },
+    /// Read the committed JSONL events from the job's latest attempt.
+    Logs {
+        id: Uuid,
+        #[arg(long, value_enum, default_value_t)]
+        stream: LogStream,
+    },
+    Cancel {
+        id: Uuid,
+    },
+    List,
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+pub enum LogStream {
+    #[default]
+    Metrics,
+    Hardware,
+    Samples,
+}
+
+impl From<LogStream> for lillm_telemetry::events::StreamKind {
+    fn from(stream: LogStream) -> Self {
+        match stream {
+            LogStream::Metrics => Self::Metrics,
+            LogStream::Hardware => Self::Hardware,
+            LogStream::Samples => Self::Samples,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Source {
+    Fixture,
+    Tinystories,
+}
+
+#[derive(Subcommand)]
+pub enum Data {
+    Download {
+        #[arg(long, value_enum)]
+        source: Source,
+        /// Must match the pinned TinyStories revision when supplied.
+        #[arg(long)]
+        revision: Option<String>,
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    Prepare {
+        #[arg(long)]
+        dataset: Uuid,
+        #[arg(long)]
+        tokenizer: Uuid,
+        #[arg(long, default_value_t = 128)]
+        seq_len: u32,
+        /// Reject rather than truncate any document above this token count, including BOS/EOS.
+        #[arg(long, default_value_t = 32_768)]
+        max_doc_tokens: u32,
+        #[arg(long)]
+        max_documents: Option<u64>,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    Inspect {
+        id: Uuid,
+        /// Include the prepared splits for this registered tokenizer.
+        #[arg(long)]
+        tokenizer: Option<Uuid>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Profile {
+    LillmDefault,
+    Qwen2,
+}
+
+#[derive(Subcommand)]
+pub enum Tokenizer {
+    Train {
+        #[arg(long)]
+        dataset: Uuid,
+        #[arg(long, default_value_t = 4096)]
+        vocab_size: u32,
+        #[arg(long, value_enum, default_value = "lillm-default")]
+        profile: Profile,
+        #[arg(long)]
+        max_documents: Option<u64>,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    Encode {
+        #[arg(long)]
+        tokenizer: Uuid,
+        #[arg(long)]
+        text: String,
+    },
+    Decode {
+        #[arg(long)]
+        tokenizer: Uuid,
+        #[arg(long, value_delimiter = ',', num_args = 1..)]
+        ids: Vec<u16>,
+        /// Render explicit role/sequence tokens rather than rejecting them.
+        #[arg(long)]
+        allow_special: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Format {
+    Safetensors,
+    Onnx,
+    Gguf,
+}
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Dtype {
+    F32,
+    Bf16,
+}
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Gguf {
+    None,
+    #[value(name = "q8_0")]
+    Q8,
+    #[value(name = "q4_k_m")]
+    Q4,
+}
+#[derive(Subcommand)]
+pub enum Model {
+    Inspect {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    Export {
+        #[arg(long)]
+        checkpoint: Uuid,
+        #[arg(long, value_enum)]
+        format: Format,
+        #[arg(long, value_enum, default_value = "f32")]
+        dtype: Dtype,
+        #[arg(long)]
+        loops: Option<u32>,
+        #[arg(long, value_enum)]
+        quantisation: Option<Gguf>,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    ValidateExport {
+        #[arg(long)]
+        export: Uuid,
+    },
+}
+
+#[derive(Args)]
+pub struct Stage {
+    #[arg(long)]
+    pub config: PathBuf,
+    /// Existing draft run of this stage.
+    #[arg(long)]
+    pub run: Uuid,
+    #[command(flatten)]
+    pub submission: Submission,
+}
+#[derive(Subcommand)]
+pub enum Train {
+    Pretrain {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        run: Option<Uuid>,
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    Sft(Stage),
+    Lora(Stage),
+    Dpo(Stage),
+    Grpo(Stage),
+    Distill(Stage),
+}
+#[derive(Subcommand)]
+pub enum Run {
+    /// Validate and register an immutable pretraining recipe without starting compute.
+    Create {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        dataset: Uuid,
+        #[arg(long)]
+        tokenizer: Uuid,
+    },
+    Status {
+        id: Uuid,
+    },
+    Logs {
+        id: Uuid,
+        #[arg(long)]
+        attempt: Uuid,
+    },
+    Cancel {
+        id: Uuid,
+    },
+    Resume {
+        id: Uuid,
+        #[command(flatten)]
+        submission: Submission,
+    },
+}
+#[derive(Subcommand)]
+pub enum Metrics {
+    Export {
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        run: Vec<Uuid>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value = "parquet", value_parser = ["parquet"])]
+        format: String,
+        #[command(flatten)]
+        submission: Submission,
+    },
+}
+#[derive(Subcommand)]
+pub enum Energy {
+    Status,
+    Report,
+}
+
+#[derive(Args)]
+pub struct Generate {
+    #[arg(long)]
+    pub checkpoint: Uuid,
+    #[arg(long)]
+    pub prompt: String,
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    #[arg(long)]
+    pub loops: Option<u32>,
+    #[arg(long, default_value_t = 32)]
+    pub max_new_tokens: usize,
+    /// Stochastic sampler temperature. Omit for greedy.
+    #[arg(long)]
+    pub temperature: Option<f32>,
+    #[arg(long, requires = "temperature")]
+    pub top_k: Option<usize>,
+    #[arg(long, requires = "temperature")]
+    pub top_p: Option<f64>,
+    #[arg(long, default_value_t = 1.0)]
+    pub repetition_penalty: f32,
+    #[arg(long, default_value_t = 64)]
+    pub repetition_window: usize,
+    /// Comparison checkpoints, using exactly the same prompt and seed.
+    #[arg(long, value_delimiter = ',')]
+    pub compare_with: Vec<Uuid>,
+    /// Explicit full-prefix reference mode instead of a KV cache.
+    #[arg(long)]
+    pub full_prefix: bool,
+    #[arg(long, default_value_t = 128 * 1024 * 1024)]
+    pub max_cache_bytes: usize,
+    #[command(flatten)]
+    pub submission: Submission,
+}
+
+#[derive(Subcommand)]
+pub enum Experiment {
+    Plan { id: Uuid },
+    Compare { id: Uuid },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn euro_cap_does_not_round_or_accept_overflow() {
+        assert_eq!(
+            euro_cap("12.000001").map(MicroEuros::get),
+            Ok(12_000_001),
+            "exact micro-euros"
+        );
+        for invalid in ["1e-4", "-0.1", "1.0000001", "1.", ".5", "9223372036855"] {
+            assert!(
+                euro_cap(invalid).is_err(),
+                "reject invalid or out-of-range {invalid}"
+            );
+        }
+    }
+}

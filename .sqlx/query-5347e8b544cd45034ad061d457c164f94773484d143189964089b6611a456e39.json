@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE exports SET status = 'failed', reason = 'missing artefact', finished_at = coalesce(finished_at, ?3)\n                 WHERE id = ?1 AND file_path_digest = ?2 AND NOT (status = 'failed' AND reason IS 'missing artefact')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "5347e8b544cd45034ad061d457c164f94773484d143189964089b6611a456e39"
+}

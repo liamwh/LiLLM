@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::energy::EnergySourceKind;
+use crate::{
+    energy::EnergySourceKind,
+    units::{Joules, MicroEurosPerKwh, MilliWatts, UnitError},
+};
 
 /// A persisted owner approval ID.
 pub type ApprovalId = Uuid;
@@ -337,7 +340,10 @@ pub struct Page {
 
 impl Default for Page {
     fn default() -> Self {
-        Self { after: 0, limit: 100 }
+        Self {
+            after: 0,
+            limit: 100,
+        }
     }
 }
 
@@ -428,6 +434,12 @@ pub enum LedgerError {
     /// CSV output failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// CSV encoding failed.
+    #[error(transparent)]
+    Csv(#[from] csv::Error),
+    /// Checked electricity arithmetic rejected a quantity.
+    #[error(transparent)]
+    Unit(#[from] UnitError),
     /// Caller-supplied data is invalid.
     #[error("invalid ledger input: {0}")]
     Invalid(&'static str),
@@ -535,13 +547,15 @@ pub fn cost_micro_eur(joules: u64, tariff_micro_eur_per_kwh: i64) -> Result<i64,
     if tariff_micro_eur_per_kwh <= 0 {
         return Err(LedgerError::Invalid("tariff must be positive"));
     }
-    let product = u128::from(joules) * tariff_micro_eur_per_kwh as u128;
-    i64::try_from(product.div_ceil(3_600_000)).map_err(|_| LedgerError::Invalid("cost out of range"))
+    Ok(Joules::new(joules)?
+        .cost(MicroEurosPerKwh::new(tariff_micro_eur_per_kwh)?)?
+        .get())
 }
 
 /// Computes `ceil(milliwatts * milliseconds / 1_000_000)` integer joules.
 /// This upper bound includes elapsed gaps rather than treating them as zero.
 pub fn bound_joules(watts_milli: u64, elapsed_ms: u64) -> Result<u64, LedgerError> {
-    let product = u128::from(watts_milli) * u128::from(elapsed_ms);
-    u64::try_from(product.div_ceil(1_000_000)).map_err(|_| LedgerError::Invalid("energy out of range"))
+    Ok(MilliWatts::new(watts_milli)?
+        .energy_bound(elapsed_ms)?
+        .get())
 }

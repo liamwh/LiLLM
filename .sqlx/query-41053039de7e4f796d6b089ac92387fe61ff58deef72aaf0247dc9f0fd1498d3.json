@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE workers SET state = 'offline' WHERE worker_id = ?1 AND last_heartbeat_at < ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "41053039de7e4f796d6b089ac92387fe61ff58deef72aaf0247dc9f0fd1498d3"
+}

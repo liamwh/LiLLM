@@ -56,7 +56,9 @@ impl MetricType {
     /// Human description of the accepted JSON shape.
     const fn accepted(self) -> &'static str {
         match self {
-            MetricType::UInt16 | MetricType::UInt32 | MetricType::UInt64 => "a non-negative integer",
+            MetricType::UInt16 | MetricType::UInt32 | MetricType::UInt64 => {
+                "a non-negative integer"
+            }
             MetricType::Float32 | MetricType::Float64 => "a number",
             MetricType::Utf8 => "a string",
         }
@@ -105,6 +107,7 @@ pub const METRIC_COLUMNS: &[MetricColumn] = &[
     col("util_gpu_pct", MetricType::Float32),
     col("vram_used_bytes", MetricType::UInt64),
     col("temp_c", MetricType::Float32),
+    col("peak_vram_bytes", MetricType::UInt64),
     col("rel_l2_delta", MetricType::Float64),
     col("cosine", MetricType::Float64),
     col("reward_mean", MetricType::Float64),
@@ -175,7 +178,11 @@ pub fn extract_metric(
     column: &str,
 ) -> Result<Option<MetricValue>, EventError> {
     let spec = metric_column(column).ok_or_else(|| EventError::UnknownColumn(column.to_owned()))?;
-    let field = if kind == EventKind::TrainStep && column == "ce_nats" { "train_ce_nats" } else { column };
+    let field = if kind == EventKind::TrainStep && column == "ce_nats" {
+        "train_ce_nats"
+    } else {
+        column
+    };
     let per_group = column == "lr" || column == "weight_decay";
     let raw = match payload.get(field) {
         None => return Ok(None),
@@ -206,22 +213,30 @@ fn convert(raw: Option<&Value>, spec: &MetricColumn) -> Result<Option<MetricValu
     match (spec.ty, raw) {
         (MetricType::Utf8, Value::String(s)) => Ok(Some(MetricValue::Utf8(s.clone()))),
         (MetricType::Utf8, _) => Err(mismatch()),
-        (MetricType::Float32, Value::Number(n)) => {
-            n.as_f64().map(|v| Some(MetricValue::Float32(v as f32))).ok_or_else(mismatch)
-        }
-        (MetricType::Float64, Value::Number(n)) => {
-            n.as_f64().map(|v| Some(MetricValue::Float64(v))).ok_or_else(mismatch)
-        }
+        (MetricType::Float32, Value::Number(n)) => n
+            .as_f64()
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .map(|v| Some(MetricValue::Float32(v)))
+            .ok_or_else(mismatch),
+        (MetricType::Float64, Value::Number(n)) => n
+            .as_f64()
+            .map(|v| Some(MetricValue::Float64(v)))
+            .ok_or_else(mismatch),
         (MetricType::Float32, _) | (MetricType::Float64, _) => Err(mismatch()),
         (ty, Value::Number(n)) => match integer_value(n) {
-            Some(v) => fit_integer(ty, v).map(Some).ok_or_else(|| EventError::TypeMismatch {
-                column: spec.name.to_owned(),
-                expected: ty.arrow_name(),
-                found: v.to_string(),
-            }),
+            Some(v) => fit_integer(ty, v)
+                .map(Some)
+                .ok_or_else(|| EventError::TypeMismatch {
+                    column: spec.name.to_owned(),
+                    expected: ty.arrow_name(),
+                    found: v.to_string(),
+                }),
             None => Err(mismatch()),
         },
-        (MetricType::UInt16, _) | (MetricType::UInt32, _) | (MetricType::UInt64, _) => Err(mismatch()),
+        (MetricType::UInt16, _) | (MetricType::UInt32, _) | (MetricType::UInt64, _) => {
+            Err(mismatch())
+        }
     }
 }
 
@@ -232,7 +247,8 @@ fn integer_value(n: &serde_json::Number) -> Option<u64> {
         return Some(v);
     }
     let v = n.as_f64()?;
-    (v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= u64::MAX as f64).then_some(v as u64)
+    // Above this limit an integer-valued float can conceal a rounded count.
+    (v >= 0.0 && v < (1u64 << f64::MANTISSA_DIGITS) as f64 && v.fract() == 0.0).then_some(v as u64)
 }
 
 fn fit_integer(ty: MetricType, v: u64) -> Option<MetricValue> {
@@ -258,7 +274,10 @@ fn describe(value: &Value) -> String {
 /// `recurrence_diagnostics` (at least one), otherwise exactly one.
 pub fn row_count(kind: EventKind, payload: &Value) -> usize {
     if kind == EventKind::RecurrenceDiagnostics {
-        payload.get("iterations").and_then(Value::as_array).map_or(1, <[Value]>::len)
+        payload
+            .get("iterations")
+            .and_then(Value::as_array)
+            .map_or(1, |its| its.len().max(1))
     } else {
         1
     }
@@ -274,7 +293,10 @@ pub fn row_payload(kind: EventKind, payload: &Value, row: usize) -> Value {
         return payload.clone();
     }
     let mut view = payload.clone();
-    let delta = payload.get("iterations").and_then(Value::as_array).and_then(|its| its.get(row));
+    let delta = payload
+        .get("iterations")
+        .and_then(Value::as_array)
+        .and_then(|its| its.get(row));
     if let (Some(object), Some(delta)) = (view.as_object_mut(), delta) {
         for name in ["iteration", "rel_l2_delta", "cosine"] {
             if let Some(value) = delta.get(name) {
@@ -324,7 +346,10 @@ mod tests {
             ("split", Some(MetricValue::Utf8("validation".into()))),
             ("perplexity", Some(MetricValue::Float64(4.5))),
         ] {
-            assert_eq!(extract_metric(EventKind::Validation, &validation, column).unwrap(), expected);
+            assert_eq!(
+                extract_metric(EventKind::Validation, &validation, column).unwrap(),
+                expected
+            );
         }
     }
 
@@ -332,9 +357,9 @@ mod tests {
     fn hardware_and_energy_columns_are_typed_exactly() {
         let hardware = json!({
             "ts": "2026-11-30T19:20:00Z", "elapsed_ms": 1000, "gpu_index": 0, "gpu_uuid": "GPU-abc",
-            "util_gpu_pct": 37.5, "util_mem_pct": 10.0, "vram_used_bytes": 12345678901,
-            "vram_total_bytes": 25769803776, "temp_c": 61, "power_mw": 310000, "power_limit_mw": 350000,
-            "sm_clock_mhz": 1700, "mem_clock_mhz": 9751, "pstate": "P2", "throttle_reasons": [],
+            "util_gpu_pct": 37.5, "util_mem_pct": 10.0, "vram_used_bytes": 12_345_678_901_u64,
+            "vram_total_bytes": 25_769_803_776_u64, "temp_c": 61, "power_mw": 310000, "power_limit_mw": 350000,
+            "sm_clock_mhz": 1700, "mem_clock_mhz": 9751, "pstate": 2, "throttle_reasons": [],
             "energy_counter_j": 1200, "energy_delta_j": 3, "competing_processes": null,
             "stale": false, "quality": "measured"
         });
@@ -342,18 +367,21 @@ mod tests {
         assert_eq!(get("power_mw"), Some(MetricValue::UInt32(310_000)));
         assert_eq!(get("energy_delta_j"), Some(MetricValue::UInt64(3)));
         assert_eq!(get("util_gpu_pct"), Some(MetricValue::Float32(37.5)));
-        assert_eq!(get("vram_used_bytes"), Some(MetricValue::UInt64(12_345_678_901)));
+        assert_eq!(
+            get("vram_used_bytes"),
+            Some(MetricValue::UInt64(12_345_678_901))
+        );
         assert_eq!(get("temp_c"), Some(MetricValue::Float32(61.0)));
         assert_eq!(get("cost_micro_eur"), None);
         // Envelope-like payload fields are not metric columns.
         assert!(extract_metric(EventKind::Hardware, &hardware, "elapsed_ms").is_err());
 
         let energy = json!({
-            "ts": "2026-11-30T19:20:00Z", "elapsed_ms": 1000, "source_kind": "wall_meter",
+            "ts": "2026-11-30T19:20:00Z", "elapsed_ms": 1000, "source_kind": "wall_meter_feed",
             "interval_joules": 120, "interval_ms": 1000, "cumulative_joules": 5000,
             "cost_micro_eur": 9_007_199_254_740_993u64, "is_estimate": false,
-            "reservation_micro_eur": null, "remaining_micro_eur": null,
-            "budget_remaining_micro_eur": null, "quality": "measured"
+            "reservation_micro_eur": 5_000_000, "remaining_micro_eur": 4_999_000,
+            "budget_remaining_micro_eur": 11_000_000, "quality": "measured"
         });
         assert_eq!(
             extract_metric(EventKind::EnergyReference, &energy, "cost_micro_eur").unwrap(),
@@ -368,16 +396,21 @@ mod tests {
             ("power_mw", json!(3.5)),
             ("power_mw", json!("310000")),
             ("power_mw", json!(-1)),
-            ("power_mw", json!(70000)),
+            ("power_mw", json!(1u64 << 32)),
             ("cost_micro_eur", json!(0.5)),
+            ("cost_micro_eur", json!(18_446_744_073_709_551_616.0)),
             ("cost_micro_eur", json!(true)),
             ("phase", json!(7)),
             ("util_gpu_pct", json!("37")),
+            ("util_gpu_pct", json!(1e40)),
         ] {
             let mut payload = base.clone();
             payload[column] = bad;
             let err = extract_metric(EventKind::Hardware, &payload, column).unwrap_err();
-            assert!(matches!(err, EventError::TypeMismatch { .. }), "{column}: {err}");
+            assert!(
+                matches!(err, EventError::TypeMismatch { .. }),
+                "{column}: {err}"
+            );
         }
         assert!(matches!(
             extract_metric(EventKind::TrainStep, &base, "nope").unwrap_err(),
@@ -403,9 +436,15 @@ mod tests {
             {"iteration": 3, "rel_l2_delta": 0.1, "cosine": 0.99}
         ]});
         assert_eq!(row_count(EventKind::RecurrenceDiagnostics, &payload), 3);
-        assert_eq!(row_count(EventKind::RecurrenceDiagnostics, &json!({"iterations": []})), 1);
+        assert_eq!(
+            row_count(EventKind::RecurrenceDiagnostics, &json!({"iterations": []})),
+            1
+        );
         assert_eq!(row_count(EventKind::TrainStep, &json!({})), 1);
-        for (i, (delta, cosine)) in [(0.5, 0.9), (0.2, 0.95), (0.1, 0.99)].into_iter().enumerate() {
+        for (i, (delta, cosine)) in [(0.5, 0.9), (0.2, 0.95), (0.1, 0.99)]
+            .into_iter()
+            .enumerate()
+        {
             let view = row_payload(EventKind::RecurrenceDiagnostics, &payload, i);
             let get = |c: &str| extract_metric(EventKind::RecurrenceDiagnostics, &view, c).unwrap();
             assert_eq!(get("iteration"), Some(MetricValue::UInt32(i as u32 + 1)));
@@ -413,8 +452,15 @@ mod tests {
             assert_eq!(get("cosine"), Some(MetricValue::Float64(cosine)));
             assert_eq!(get("loop_count"), Some(MetricValue::UInt32(3)));
         }
-        let empty = row_payload(EventKind::RecurrenceDiagnostics, &json!({"iterations": []}), 0);
-        assert_eq!(extract_metric(EventKind::RecurrenceDiagnostics, &empty, "rel_l2_delta").unwrap(), None);
+        let empty = row_payload(
+            EventKind::RecurrenceDiagnostics,
+            &json!({"iterations": []}),
+            0,
+        );
+        assert_eq!(
+            extract_metric(EventKind::RecurrenceDiagnostics, &empty, "rel_l2_delta").unwrap(),
+            None
+        );
     }
 
     #[test]

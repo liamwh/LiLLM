@@ -14,7 +14,7 @@ WITH history AS (
 SELECT CAST(released AS INTEGER),
     migration_blocked OR revision != 1 OR cap_micro_eur != 10000000
     OR locked_reserve_micro_eur != 2000000 OR released NOT BETWEEN 0 AND 2000000
-    OR planned_micro_eur != 8000000 + released OR locked_micro_eur != 2000000 - released
+    OR planned_micro_eur != 8000000 OR locked_micro_eur != 2000000 - released
     OR charged != charged_micro_eur OR held != held_micro_eur OR pending != pending_unreconciled
     OR charged + held + locked_micro_eur > 10000000
     OR charged + held + (3000000 - released) > 15000000,
@@ -22,7 +22,7 @@ SELECT CAST(released AS INTEGER),
 FROM energy_config JOIN energy_state USING (id) CROSS JOIN history CROSS JOIN totals;
 
 UPDATE energy_config SET cap_micro_eur = 15000000, locked_reserve_micro_eur = 3000000, revision = 2,
-    planned_micro_eur = 12000000 + CASE WHEN blocked THEN 0 ELSE released END,
+    planned_micro_eur = 12000000,
     migration_blocked = blocked
 FROM energy_rev2_decision WHERE id = 1;
 UPDATE energy_state SET locked_micro_eur = 3000000 - released
@@ -59,4 +59,24 @@ END;
 CREATE TRIGGER energy_config_fixture_immutable BEFORE UPDATE OF fixture ON energy_config
 WHEN OLD.fixture != NEW.fixture BEGIN
     SELECT RAISE(ABORT, 'database fixture mode is immutable');
+END;
+
+CREATE TRIGGER energy_entries_no_replace BEFORE INSERT ON energy_entries
+WHEN EXISTS (SELECT 1 FROM energy_entries WHERE id = NEW.id OR seq = NEW.seq) BEGIN
+    SELECT RAISE(ABORT, 'energy_entries is append-only');
+END;
+CREATE TRIGGER energy_reserve_releases_no_update BEFORE UPDATE ON energy_reserve_releases BEGIN
+    SELECT RAISE(ABORT, 'owner reserve releases are append-only');
+END;
+CREATE TRIGGER energy_reserve_releases_no_delete BEFORE DELETE ON energy_reserve_releases BEGIN
+    SELECT RAISE(ABORT, 'owner reserve releases are append-only');
+END;
+CREATE TRIGGER energy_reserve_releases_no_replace BEFORE INSERT ON energy_reserve_releases
+WHEN EXISTS (SELECT 1 FROM energy_reserve_releases WHERE id = NEW.id OR entry_id = NEW.entry_id) BEGIN
+    SELECT RAISE(ABORT, 'owner reserve releases are append-only');
+END;
+CREATE TRIGGER energy_state_enforce_cap BEFORE UPDATE ON energy_state
+WHEN (NEW.charged_micro_eur + NEW.held_micro_eur + NEW.locked_micro_eur) >
+    (SELECT cap_micro_eur FROM energy_config WHERE id = 1) BEGIN
+    SELECT RAISE(ABORT, 'electricity budget cap exceeded');
 END;

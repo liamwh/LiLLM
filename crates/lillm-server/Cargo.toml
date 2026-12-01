@@ -20,15 +20,17 @@ jiff.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
-futures.workspace = true
 axum.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 utoipa.workspace = true
+utoipa-axum.workspace = true
+rustix.workspace = true
+toml.workspace = true
+hex.workspace = true
+csv.workspace = true
+sha2.workspace = true
 tracing.workspace = true
-
-[features]
-cuda = ["lillm-train/cuda"]
 
 [dev-dependencies]
 tempfile.workspace = true

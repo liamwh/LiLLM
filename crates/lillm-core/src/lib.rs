@@ -9,3 +9,4 @@ pub mod loss;
 pub mod model;
 pub mod reference;
 pub mod registry;
+pub mod units;

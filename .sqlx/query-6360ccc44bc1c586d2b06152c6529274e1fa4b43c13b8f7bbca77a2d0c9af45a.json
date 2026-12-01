@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE energy_state SET held_micro_eur = held_micro_eur - ?1,\n         pending_unreconciled = pending_unreconciled - ?2 WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "6360ccc44bc1c586d2b06152c6529274e1fa4b43c13b8f7bbca77a2d0c9af45a"
+}

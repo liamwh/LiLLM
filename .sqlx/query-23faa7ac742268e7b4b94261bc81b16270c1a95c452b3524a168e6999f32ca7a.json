@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT coalesce(max(fence), 0) AS \"fence!: i64\" FROM jobs",
+  "describe": {
+    "columns": [
+      {
+        "name": "fence!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "23faa7ac742268e7b4b94261bc81b16270c1a95c452b3524a168e6999f32ca7a"
+}

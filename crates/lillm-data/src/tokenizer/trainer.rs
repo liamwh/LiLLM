@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 
 use super::encoding::Pair;
 use super::pretokenize::PretokenizerProfile;
-use super::{TokenizerError, FIRST_LEARNED_ID, MAX_VOCAB_SIZE, MIN_VOCAB_SIZE};
+use super::{FIRST_LEARNED_ID, MAX_VOCAB_SIZE, MIN_VOCAB_SIZE, TokenizerError};
 
 /// A pair must occur at least this often (weighted) to be merged.
 pub const MIN_PAIR_COUNT: u32 = 2;
@@ -266,7 +266,10 @@ impl TrainRun {
     fn new() -> Self {
         Self {
             merges: Vec::new(),
-            vocab_bytes: (0..256).map(|byte| vec![byte as u8]).collect(),
+            vocab_bytes: (0..256)
+                .map(|byte| vec![byte as u8])
+                .chain((0..7).map(|_| Vec::new()))
+                .collect(),
             stop_reason: StopReason::VocabSizeReached,
             tie_steps: 0,
         }
@@ -285,16 +288,10 @@ impl TrainRun {
             right: pair.1,
             new_id: self.new_id(),
             pair_bytes: bytes,
-            count_at_merge: u32::try_from(count).map_err(|_| TokenizerError::CountOverflow {
-                pair,
-                count,
-            })?,
+            count_at_merge: u32::try_from(count)
+                .map_err(|_| TokenizerError::CountOverflow { pair, count })?,
         });
         Ok(())
-    }
-
-    fn finish(self) -> Self {
-        self
     }
 }
 
@@ -333,7 +330,7 @@ pub(crate) fn train_reference(
         }
         run.record(pair, count)?;
     }
-    Ok(run.finish())
+    Ok(run)
 }
 
 /// Heap entry of the incremental trainer. `Ord` is count ascending, then pair
@@ -424,7 +421,8 @@ impl<'a> Incremental<'a> {
                 }
                 touched.push(old);
             }
-            if let Some(merged) = merge_word(&self.words[word_index].symbols, pair.0, pair.1, new_id)
+            if let Some(merged) =
+                merge_word(&self.words[word_index].symbols, pair.0, pair.1, new_id)
             {
                 self.words[word_index].symbols = merged;
                 for window in self.words[word_index].symbols.windows(2) {
@@ -438,13 +436,13 @@ impl<'a> Incremental<'a> {
         touched.sort_unstable();
         touched.dedup();
         for pair in touched {
-            if let Some(&count) = self.counts.get(&pair) {
-                if count > 0 {
-                    self.heap.push(Candidate {
-                        count,
-                        pair: Reverse(pair),
-                    });
-                }
+            if let Some(&count) = self.counts.get(&pair)
+                && count > 0
+            {
+                self.heap.push(Candidate {
+                    count,
+                    pair: Reverse(pair),
+                });
             }
         }
     }
@@ -475,5 +473,5 @@ pub(crate) fn train_incremental(
         state.apply(pair, run.new_id());
         run.record(pair, best.count)?;
     }
-    Ok(run.finish())
+    Ok(run)
 }

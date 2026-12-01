@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT cancel_requested AS \"cancel_requested!: bool\" FROM jobs WHERE id = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "cancel_requested!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "cancel_requested"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "74a7dc878f22c7e548b37c78a144d75f95d46b97c61dabfebc00f0abd5816a4b"
+}

@@ -38,6 +38,7 @@
 pub mod metrics;
 mod payload;
 
+pub use metrics::*;
 pub use payload::*;
 
 use std::fmt;
@@ -68,7 +69,11 @@ pub enum StreamKind {
 
 impl StreamKind {
     /// All stream kinds in declaration (and sort) order.
-    pub const ALL: [StreamKind; 3] = [StreamKind::Metrics, StreamKind::Hardware, StreamKind::Samples];
+    pub const ALL: [StreamKind; 3] = [
+        StreamKind::Metrics,
+        StreamKind::Hardware,
+        StreamKind::Samples,
+    ];
 
     /// Serde name of the stream (`metrics`, `hardware`, `samples`).
     pub const fn as_str(self) -> &'static str {
@@ -109,7 +114,11 @@ pub struct StreamId {
 impl StreamId {
     /// Builds a stream identifier.
     pub fn new(run_id: Uuid, attempt_id: Uuid, stream: StreamKind) -> Self {
-        Self { run_id, attempt_id, stream }
+        Self {
+            run_id,
+            attempt_id,
+            stream,
+        }
     }
 
     /// Path of this stream's log file inside `dir`.
@@ -141,11 +150,9 @@ pub enum EventKind {
     Checkpoint,
     /// Failure of a run, job or component ([`FailurePayload`]).
     Failure,
-    /// Hardware telemetry sample (`HardwareSample`, owned by the energy
-    /// module). Any finite JSON object.
+    /// Hardware telemetry sample ([`crate::nvml::HardwareSample`]).
     Hardware,
-    /// Energy reference/estimate (`EnergyReferenceEvent`, owned by the energy
-    /// module). Any finite JSON object.
+    /// Energy reference/estimate ([`crate::energy::EnergyReferenceEvent`]).
     EnergyReference,
     /// Post-training rollout statistics ([`RolloutSummaryPayload`]).
     RolloutSummary,
@@ -268,7 +275,8 @@ impl<P> EventEnvelope<P> {
 impl<P: Serialize> EventEnvelope<P> {
     /// Converts a typed envelope into its raw (JSON) form.
     pub fn into_raw(self) -> Result<RawEvent, EventError> {
-        let payload = serde_json::to_value(&self.payload).map_err(|source| EventError::Serialize { source })?;
+        let payload = serde_json::to_value(&self.payload)
+            .map_err(|source| EventError::Serialize { source })?;
         Ok(RawEvent {
             schema_version: self.schema_version,
             run_id: self.run_id,
@@ -324,7 +332,7 @@ pub enum EventError {
         found: String,
     },
     /// Serde could not serialise a value.
-    #[error("cannot serialise event: {0}")]
+    #[error("cannot serialise event: {source}")]
     Serialize {
         /// Underlying serde error.
         #[source]
@@ -334,11 +342,10 @@ pub enum EventError {
 
 /// Checks that `payload` satisfies the contract of `kind`.
 ///
-/// * The payload must be a JSON object (also for the kinds without a typed
-///   contract: `activation_summary`, `hardware`, `energy_reference`).
+/// * The payload must be a JSON object, including `activation_summary`,
+///   whose inner shape is free-form.
 /// * Every number anywhere in the payload must be finite. `serde_json` cannot
-///   hold NaN/Inf, so this mainly rejects text such as `"NaN"` through the
-///   required-field type check.
+///   hold NaN/Inf, and typed numeric fields reject strings such as `"NaN"`.
 /// * For the typed kinds every required field must be present with the right
 ///   JSON type; optional fields may be absent or `null`. Unknown fields are
 ///   accepted so that newer producers can add fields (schema evolution).
@@ -365,9 +372,16 @@ pub fn validate_payload(kind: EventKind, payload: &serde_json::Value) -> Result<
         EventKind::Resume => ResumePayload::deserialize(payload).map(|_| ()),
         EventKind::JobProgress => JobProgressPayload::deserialize(payload).map(|_| ()),
         EventKind::Inspect => InspectPayload::deserialize(payload).map(|_| ()),
-        EventKind::ActivationSummary | EventKind::Hardware | EventKind::EnergyReference => Ok(()),
+        EventKind::Hardware => crate::nvml::HardwareSample::deserialize(payload).map(|_| ()),
+        EventKind::EnergyReference => {
+            crate::energy::EnergyReferenceEvent::deserialize(payload).map(|_| ())
+        }
+        EventKind::ActivationSummary => Ok(()),
     };
-    check.map_err(|source: serde_json::Error| EventError::InvalidPayload { kind, reason: source.to_string() })
+    check.map_err(|source: serde_json::Error| EventError::InvalidPayload {
+        kind,
+        reason: source.to_string(),
+    })
 }
 
 /// Recursive finiteness check of a JSON value.
@@ -375,11 +389,15 @@ fn ensure_finite(value: &serde_json::Value, path: &str) -> Result<(), EventError
     match value {
         serde_json::Value::Number(n) => match n.as_f64() {
             Some(v) if v.is_finite() => Ok(()),
-            Some(_) => Err(EventError::NonFinite { path: path.to_owned() }),
+            Some(_) => Err(EventError::NonFinite {
+                path: path.to_owned(),
+            }),
             // Integers beyond 2^64 do not exist in serde_json without
             // `arbitrary_precision`; there `as_f64` is `None` only for text
             // that is not a finite number.
-            None => Err(EventError::NonFinite { path: path.to_owned() }),
+            None => Err(EventError::NonFinite {
+                path: path.to_owned(),
+            }),
         },
         serde_json::Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
@@ -399,15 +417,21 @@ fn ensure_finite(value: &serde_json::Value, path: &str) -> Result<(), EventError
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
     use serde_json::json;
 
     fn all_kinds_typed() -> Vec<(EventKind, serde_json::Value)> {
         vec![
-            (EventKind::Lifecycle, serde_json::to_value(LifecyclePayload::new("started")).unwrap()),
-            (EventKind::TrainStep, serde_json::to_value(train_step_fixture(1)).unwrap()),
+            (
+                EventKind::Lifecycle,
+                serde_json::to_value(LifecyclePayload::new("started")).unwrap(),
+            ),
+            (
+                EventKind::TrainStep,
+                serde_json::to_value(train_step_fixture(1)).unwrap(),
+            ),
             (
                 EventKind::TrainAggregate,
                 serde_json::to_value(TrainAggregatePayload {
@@ -529,7 +553,10 @@ mod tests {
                 serde_json::to_value(PostTrainMetricsPayload {
                     method: "sft".into(),
                     optimizer_step: 1,
-                    metrics: vec![GroupValue { group: "accuracy".into(), value: 0.9 }],
+                    metrics: vec![GroupValue {
+                        group: "accuracy".into(),
+                        value: 0.9,
+                    }],
                 })
                 .unwrap(),
             ),
@@ -539,8 +566,16 @@ mod tests {
                     optimizer_step: 1,
                     loop_count: 2,
                     iterations: vec![
-                        IterationDelta { iteration: 1, rel_l2_delta: 0.5, cosine: 0.9 },
-                        IterationDelta { iteration: 2, rel_l2_delta: 0.1, cosine: 0.99 },
+                        IterationDelta {
+                            iteration: 1,
+                            rel_l2_delta: 0.5,
+                            cosine: 0.9,
+                        },
+                        IterationDelta {
+                            iteration: 2,
+                            rel_l2_delta: 0.1,
+                            cosine: 0.99,
+                        },
                     ],
                 })
                 .unwrap(),
@@ -587,7 +622,7 @@ mod tests {
         let envelope = EventEnvelope::new(
             stream,
             7,
-            jiff::Timestamp::parse_rfc3339("2026-11-30T19:20:00.123456789Z").unwrap(),
+            "2026-11-30T19:20:00.123456789Z".parse().unwrap(),
             4520,
             EventKind::TrainStep,
             payload.clone(),
@@ -600,7 +635,10 @@ mod tests {
         let raw: RawEvent = serde_json::from_str(&line).unwrap();
         assert_eq!(raw.sequence, 7);
         assert_eq!(raw.kind, EventKind::TrainStep);
-        assert_eq!(raw.timestamp.as_nanosecond(), envelope.timestamp.as_nanosecond());
+        assert_eq!(
+            raw.timestamp.as_nanosecond(),
+            envelope.timestamp.as_nanosecond()
+        );
         assert_eq!(serde_json::to_value(&payload).unwrap(), raw.payload);
 
         let typed: EventEnvelope<TrainStepPayload> = serde_json::from_str(&line).unwrap();
@@ -625,7 +663,10 @@ mod tests {
             let mut payload = base.clone();
             payload["train_ce_nats"] = json!(bad);
             let err = validate_payload(EventKind::TrainStep, &payload).unwrap_err();
-            assert!(matches!(err, EventError::InvalidPayload { .. }), "{bad}: {err}");
+            assert!(
+                matches!(err, EventError::InvalidPayload { .. }),
+                "{bad}: {err}"
+            );
         }
         let mut payload = base.clone();
         payload["grad_norm_before_clip"] = json!("NaN");
@@ -638,10 +679,13 @@ mod tests {
         let value = serde_json::to_value(&payload).unwrap();
         assert!(validate_payload(EventKind::TrainStep, &value).is_err());
 
-        // Non-finite numbers hidden in free-form fields are rejected too.
-        let mut inspect = json!({"kind": "attention", "summary": {"x": 1.0}});
-        inspect["summary"]["y"] = json!("NaN");
-        assert!(validate_payload(EventKind::Inspect, &inspect).is_err());
+        // A string in free-form data is not a numeric reading.
+        let inspect = json!({"kind": "attention", "summary": {"status": "NaN"}});
+        validate_payload(EventKind::Inspect, &inspect).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(r#"{"summary":{"x":1e999}}"#).is_err(),
+            "out-of-range JSON numbers must fail parsing"
+        );
     }
 
     #[test]
@@ -650,25 +694,104 @@ mod tests {
             validate_payload(kind, &payload)
                 .unwrap_or_else(|e| panic!("{kind} fixture must validate: {e}"));
             let object = payload.as_object().unwrap();
-            for (field, value) in object {
-                if value.is_null() {
-                    continue;
-                }
+            let required: &[&str] = match kind {
+                EventKind::Lifecycle => &["phase"],
+                EventKind::TrainStep => &[
+                    "optimizer_step",
+                    "valid_tokens",
+                    "padded_tokens",
+                    "processed_tokens",
+                    "total_tokens",
+                    "train_ce_nats",
+                    "lr",
+                    "weight_decay",
+                ],
+                EventKind::TrainAggregate => &[
+                    "window_steps",
+                    "mean_ce_nats",
+                    "nonfinite_steps",
+                    "clipped_steps",
+                ],
+                EventKind::Validation => &["optimizer_step", "split", "ce_nats", "n_valid_tokens"],
+                EventKind::Sample => &[
+                    "optimizer_step",
+                    "prompt",
+                    "prompt_token_ids",
+                    "generated",
+                    "generated_token_ids",
+                    "seed",
+                    "temperature",
+                    "stop_reason",
+                ],
+                EventKind::GradientSummary => &["optimizer_step", "group", "nonfinite_count"],
+                EventKind::Checkpoint => &[
+                    "checkpoint_id",
+                    "optimizer_step",
+                    "kind",
+                    "path_digest",
+                    "bytes",
+                    "duration_ms",
+                    "resume_verified",
+                ],
+                EventKind::Failure => &["fatal", "code", "message"],
+                EventKind::RolloutSummary => &[
+                    "method",
+                    "prompt_id",
+                    "group_size",
+                    "reward_mean",
+                    "reward_std",
+                    "success_rate",
+                    "mean_length_tokens",
+                    "zero_variance",
+                    "invalid_completions",
+                ],
+                EventKind::Benchmark => &[
+                    "name",
+                    "tokens_per_s",
+                    "step_ms",
+                    "micro_batch",
+                    "seq_len",
+                    "device",
+                    "precision",
+                ],
+                EventKind::PostTrainMetrics => &["method", "optimizer_step", "metrics"],
+                EventKind::RecurrenceDiagnostics => &["optimizer_step", "loop_count", "iterations"],
+                EventKind::Resume => &[
+                    "from_checkpoint_id",
+                    "optimizer_step",
+                    "last_logged_sequence",
+                    "segments_superseded",
+                    "reason",
+                ],
+                EventKind::JobProgress => &["job_id", "phase"],
+                EventKind::Inspect => &["kind", "summary"],
+                _ => unreachable!("fixture must list its required fields"),
+            };
+            for &field in required {
                 let mut missing = object.clone();
                 missing.remove(field);
                 let err = validate_payload(kind, &serde_json::Value::Object(missing))
                     .expect_err("required field must be rejected when missing");
-                assert!(err.to_string().contains(field.as_str()), "{kind}.{field}: {err}");
+                assert!(err.to_string().contains(field), "{kind}.{field}: {err}");
             }
             let mut wrong_type = object.clone();
-            let first_field = object.keys().next().cloned().expect("fixture is non-empty");
-            wrong_type.insert(first_field, json!(false));
-            assert!(validate_payload(kind, &serde_json::Value::Object(wrong_type)).is_err());
-            assert!(validate_payload(kind, &json!("text")).is_err());
+            let first_field = required[0];
+            wrong_type.insert(first_field.to_owned(), json!([]));
+            assert!(
+                validate_payload(kind, &serde_json::Value::Object(wrong_type)).is_err(),
+                "{kind}.{first_field} must reject the wrong type"
+            );
+            assert!(
+                validate_payload(kind, &json!("text")).is_err(),
+                "{kind} must require an object"
+            );
         }
-        for kind in [EventKind::ActivationSummary, EventKind::Hardware, EventKind::EnergyReference] {
-            validate_payload(kind, &json!({"anything": [1, 2.5]})).unwrap();
-            assert!(validate_payload(kind, &json!([])).is_err());
+        validate_payload(EventKind::ActivationSummary, &json!({"anything": [1, 2.5]})).unwrap();
+        for kind in [EventKind::Hardware, EventKind::EnergyReference] {
+            assert!(
+                validate_payload(kind, &json!({})).is_err(),
+                "{kind} must have provenance"
+            );
         }
     }
 
@@ -682,7 +805,10 @@ mod tests {
         null["micro_step"] = serde_json::Value::Null;
         let typed: TrainStepPayload = serde_json::from_value(null).unwrap();
         assert_eq!(typed.micro_step, None);
-        assert_eq!(serde_json::to_value(&typed).unwrap()["micro_step"], serde_json::Value::Null);
+        assert_eq!(
+            serde_json::to_value(&typed).unwrap()["micro_step"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]
@@ -690,7 +816,10 @@ mod tests {
         assert_eq!(StreamKind::Metrics.file_name(), "metrics.jsonl");
         assert_eq!(StreamKind::Hardware.file_name(), "hardware.jsonl");
         assert_eq!(StreamKind::Samples.file_name(), "samples.jsonl");
-        assert_eq!(serde_json::to_value(StreamKind::Samples).unwrap(), json!("samples"));
+        assert_eq!(
+            serde_json::to_value(StreamKind::Samples).unwrap(),
+            json!("samples")
+        );
         assert_eq!(EventKind::ALL.len(), 18);
         for kind in EventKind::ALL {
             let text = serde_json::to_string(&kind).unwrap();

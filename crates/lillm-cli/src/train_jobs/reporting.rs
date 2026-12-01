@@ -1,0 +1,341 @@
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use jiff::Timestamp;
+use lillm_registry::{CheckpointRecord, Db, Registry, RunRecord};
+use lillm_telemetry::events::{
+    CheckpointPayload, EventKind, GroupValue, IterationDelta, LifecyclePayload,
+    RecurrenceDiagnosticsPayload, StreamId, StreamKind, TrainStepPayload, ValidationPayload,
+};
+use lillm_telemetry::jsonl::{EventClock, JsonlLog};
+use lillm_train::checkpoint::{self, Published};
+use lillm_train::evaluation::EvaluationReport;
+use lillm_train::optim::Group;
+use lillm_train::pretrain::{Control, Event, Hooks, Operation, Progress, StepReport, StopReason};
+use lillm_train::worker::{ChildContext, WorkerError};
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::inputs::{checkpoint_bytes, checkpoint_kind, require_checkpoint_dir};
+use super::{Result, invalid};
+
+pub(super) fn attempt_dir(
+    home: &Path,
+    run_id: Option<Uuid>,
+    job_id: Uuid,
+    attempt_id: Uuid,
+) -> PathBuf {
+    let (parent, id) = run_id.map_or(("jobs", job_id), |id| ("runs", id));
+    home.join(parent)
+        .join(id.to_string())
+        .join("attempts")
+        .join(attempt_id.to_string())
+}
+
+pub(super) struct Attempt {
+    pub ctx: ChildContext,
+    pub db: Db,
+    pub reactor: tokio::runtime::Handle,
+    dir: PathBuf,
+    clock: EventClock,
+    metrics: JsonlLog,
+    samples: Option<JsonlLog>,
+    first: bool,
+    head: Option<Uuid>,
+    run: Option<Uuid>,
+    checkpoint_started: Option<Instant>,
+    latest_metrics: Option<TrainStepPayload>,
+}
+
+impl Attempt {
+    pub(super) fn new(ctx: ChildContext, db: Db) -> Result<Self> {
+        let dir = attempt_dir(ctx.home(), ctx.run_id(), ctx.job_id(), ctx.attempt_id());
+        let stream = StreamId::new(
+            ctx.run_id().unwrap_or(ctx.job_id()),
+            ctx.attempt_id(),
+            StreamKind::Metrics,
+        );
+        let metrics = JsonlLog::open(&dir, &stream)?.0;
+        let mut this = Self {
+            ctx,
+            db,
+            reactor: tokio::runtime::Handle::current(),
+            dir,
+            clock: EventClock::new(Timestamp::now()),
+            metrics,
+            samples: None,
+            first: true,
+            head: None,
+            run: None,
+            checkpoint_started: None,
+            latest_metrics: None,
+        };
+        this.event(EventKind::Lifecycle, &LifecyclePayload::new("started"))?;
+        Ok(this)
+    }
+
+    pub(super) fn begin_publication(&mut self, run: &RunRecord) {
+        self.run = Some(run.id);
+        self.head = run.last_checkpoint_id;
+    }
+
+    pub(super) fn registry(&self) -> Registry<'_> {
+        Registry::new(&self.db)
+    }
+
+    pub(super) fn check_scope(&self, run: Option<Uuid>) -> Result<()> {
+        if self.ctx.run_id() != run {
+            return Err(invalid("payload run ID disagrees with durable job scope"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn event(&mut self, kind: EventKind, payload: &impl Serialize) -> Result<()> {
+        if kind == EventKind::Sample {
+            if self.samples.is_none() {
+                let stream = StreamId::new(
+                    self.ctx.run_id().unwrap_or(self.ctx.job_id()),
+                    self.ctx.attempt_id(),
+                    StreamKind::Samples,
+                );
+                self.samples = Some(JsonlLog::open(&self.dir, &stream)?.0);
+            }
+            if let Some(log) = self.samples.as_mut() {
+                log.append(kind, payload, &self.clock)?;
+            }
+        } else {
+            self.metrics.append(kind, payload, &self.clock)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize_work(&mut self) -> Result<Control> {
+        if self.ctx.cancellation_token().is_cancelled() {
+            return Ok(Control::Stop(StopReason::Cancelled));
+        }
+        if std::mem::take(&mut self.first) {
+            return Ok(Control::Continue);
+        }
+        match self.ctx.authorize_step() {
+            Ok(()) => Ok(Control::Continue),
+            // STOP may mean cancellation or budget denial. Only the supervisor
+            // knows which and it owns the durable terminal state.
+            Err(WorkerError::Stopped) => Ok(Control::Stop(StopReason::Cancelled)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn permit(&mut self) -> Result<()> {
+        match self.authorize_work()? {
+            Control::Continue => Ok(()),
+            Control::Stop(_) => Err(WorkerError::Stopped.into()),
+        }
+    }
+
+    pub(super) fn checkpoint_root(&self) -> Result<PathBuf> {
+        let root = self.ctx.home().join("checkpoints");
+        std::fs::create_dir_all(&root)?;
+        require_checkpoint_dir(&root)?;
+        Ok(root)
+    }
+
+    pub(super) fn record_checkpoint(&mut self, published: &Published) -> Result<()> {
+        let meta = &published.manifest.metadata;
+        if self.run != Some(meta.lineage.run_id) || self.ctx.job_id() != meta.lineage.job_id {
+            return Err(invalid(
+                "checkpoint does not belong to this training attempt",
+            ));
+        }
+        let digest = published.digest;
+        if published.path != self.ctx.home().join("checkpoints").join(digest.to_string())
+            || checkpoint::verify(&published.path)? != published.manifest
+        {
+            return Err(invalid(
+                "published checkpoint failed independent verification",
+            ));
+        }
+        let record = CheckpointRecord {
+            id: published.manifest.checkpoint_id,
+            run_id: meta.lineage.run_id,
+            attempt_id: self.ctx.attempt_id(),
+            job_id: meta.lineage.job_id,
+            optimizer_step: meta.step.get(),
+            kind: checkpoint_kind(meta.kind).into(),
+            path_digest: digest.to_string(),
+            bytes: checkpoint_bytes(&published.path, &published.manifest)?,
+            metrics_json: json!({"metrics_sequence": self.metrics.last_sequence(), "latest_train_step": &self.latest_metrics}),
+            parent_checkpoint_id: self.head,
+            created_at: Timestamp::now(),
+            verified: true,
+        };
+        let registry = self.registry().for_attempt(self.ctx.claim());
+        if !self
+            .reactor
+            .block_on(registry.publish_run_checkpoint(&record, self.head))?
+        {
+            return Err(invalid(
+                "checkpoint publication rejected by the current run head or attempt fence",
+            ));
+        }
+        self.head = Some(record.id);
+        let started = self
+            .checkpoint_started
+            .take()
+            .ok_or_else(|| invalid("checkpoint publication lacked a timing boundary"))?;
+        self.event(
+            EventKind::Checkpoint,
+            &CheckpointPayload {
+                checkpoint_id: record.id,
+                optimizer_step: record.optimizer_step,
+                kind: record.kind,
+                path_digest: record.path_digest,
+                bytes: record.bytes,
+                duration_ms: u64::try_from(started.elapsed().as_millis())?,
+                resume_verified: false,
+            },
+        )
+    }
+
+    pub(super) fn summary(&mut self, value: Value) -> Result<()> {
+        let run = self
+            .run
+            .ok_or_else(|| invalid("summary publication requires a primary training run"))?;
+        let registry = self.registry().for_attempt(self.ctx.claim());
+        if !self
+            .reactor
+            .block_on(registry.update_run_summary(run, value))?
+        {
+            return Err(invalid("run summary rejected by the current attempt fence"));
+        }
+        Ok(())
+    }
+}
+
+impl Hooks for Attempt {
+    fn authorize(&mut self, operation: Operation, _: &Progress) -> Result<Control> {
+        let permit = self.authorize_work()?;
+        if permit == Control::Continue && matches!(operation, Operation::Checkpoint(_)) {
+            self.checkpoint_started = Some(Instant::now());
+        }
+        Ok(permit)
+    }
+
+    fn report(&mut self, event: Event<'_>) -> Result<()> {
+        match event {
+            Event::Step { progress, report } => {
+                let payload = train_step(progress, report)?;
+                self.event(EventKind::TrainStep, &payload)?;
+                self.latest_metrics = Some(payload);
+                if let Some(d) = &report.diagnostics {
+                    self.event(
+                        EventKind::ActivationSummary,
+                        &json!({"optimizer_step": progress.step.get(), "logit_rms": d.logit_rms}),
+                    )?;
+                    if let Some(loop_count) = report.loop_count {
+                        self.event(
+                            EventKind::RecurrenceDiagnostics,
+                            &RecurrenceDiagnosticsPayload {
+                                optimizer_step: progress.step.get(),
+                                loop_count,
+                                iterations: d
+                                    .loop_deltas
+                                    .iter()
+                                    .map(|&(iteration, delta, cosine)| IterationDelta {
+                                        iteration,
+                                        rel_l2_delta: f64::from(delta),
+                                        cosine: f64::from(cosine),
+                                    })
+                                    .collect(),
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Event::Validation { progress, report } => self.event(
+                EventKind::Validation,
+                &validation_payload(progress.step.get(), "validation", report),
+            ),
+            Event::Checkpoint(published) => self.record_checkpoint(published),
+        }
+    }
+}
+
+fn group_name(group: Group) -> &'static str {
+    match group {
+        Group::Matrix => "matrix",
+        Group::Embedding => "embedding",
+        Group::Scale => "scale",
+        Group::Adapter => "adapter",
+        Group::Frozen => "frozen",
+    }
+}
+
+fn train_step(progress: &Progress, report: &StepReport) -> Result<TrainStepPayload> {
+    let groups = &report.optimizer.group_rates;
+    let valid = report.valid_tokens.get();
+    let processed = report.processed_tokens.get();
+    Ok(TrainStepPayload {
+        optimizer_step: progress.step.get(),
+        micro_step: Some(report.micro_batches),
+        loop_count: report.loop_count,
+        valid_tokens: valid,
+        padded_tokens: processed
+            .checked_sub(valid)
+            .ok_or_else(|| invalid("step has more valid targets than processed slots"))?,
+        processed_tokens: processed,
+        total_tokens: progress.processed_tokens.get(),
+        train_ce_nats: report.cross_entropy,
+        lr: groups
+            .iter()
+            .map(|(&group, rate)| GroupValue {
+                group: group_name(group).into(),
+                value: rate.lr,
+            })
+            .collect(),
+        weight_decay: groups
+            .iter()
+            .map(|(&group, rate)| GroupValue {
+                group: group_name(group).into(),
+                value: rate.weight_decay,
+            })
+            .collect(),
+        grad_norm_before_clip: Some(report.optimizer.gradients.norm_before_clip),
+        grad_norm_after_clip: Some(
+            report.optimizer.gradients.norm_before_clip * report.optimizer.gradients.clip_factor,
+        ),
+        update_norm: Some(report.optimizer.update_l2),
+        param_norm: Some(report.optimizer.parameter_l2),
+        tokens_per_s: Some(report.tokens_per_second),
+        step_wall_ms: Some(u64::try_from(report.update_elapsed.as_millis())?),
+        compute_ms: None,
+        optimizer_ms: Some(u64::try_from(report.optimizer_elapsed.as_millis())?),
+        data_ms: None,
+        wall_joules: None,
+        gpu_joules: None,
+        cost_micro_eur: None,
+        estimated_flops: Some(report.estimated_flops),
+        peak_vram_bytes: None,
+        elapsed_energy_source: None,
+    })
+}
+
+pub(super) fn validation_payload(
+    step: u64,
+    split: &str,
+    report: &EvaluationReport,
+) -> ValidationPayload {
+    ValidationPayload {
+        optimizer_step: step,
+        split: split.into(),
+        ce_nats: report.cross_entropy,
+        perplexity: report.perplexity,
+        bpb: report.bits_per_byte,
+        n_valid_tokens: report.valid_tokens.get(),
+        raw_bytes: report.raw_bytes,
+        documents: None,
+        coverage_pct: report.exhausted.then_some(100.0),
+        samples_per_second: None,
+    }
+}

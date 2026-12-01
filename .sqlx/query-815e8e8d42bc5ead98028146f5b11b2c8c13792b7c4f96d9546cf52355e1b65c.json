@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE energy_reservations SET remaining_micro_eur = ?2, unbooked_micro_eur = ?3 WHERE id = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "815e8e8d42bc5ead98028146f5b11b2c8c13792b7c4f96d9546cf52355e1b65c"
+}

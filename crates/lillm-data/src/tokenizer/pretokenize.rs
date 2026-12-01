@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use fancy_regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
-use super::{specials::SpecialTokens, TokenizerError};
+use super::{TokenizerError, specials::SpecialTokens};
 
 /// GPT-2 pre-tokenisation pattern (the `LillmDefault` profile).
 pub const LILLM_DEFAULT_PATTERN: &str =
@@ -54,8 +54,10 @@ pub enum PretokenizerProfile {
 
 impl PretokenizerProfile {
     /// Both profiles.
-    pub const ALL: [PretokenizerProfile; 2] =
-        [PretokenizerProfile::LillmDefault, PretokenizerProfile::Qwen2];
+    pub const ALL: [PretokenizerProfile; 2] = [
+        PretokenizerProfile::LillmDefault,
+        PretokenizerProfile::Qwen2,
+    ];
 
     /// The regular expression, in the syntax of `fancy-regex` (identical to
     /// the string stored in `tokenizer.json` for Hugging Face `tokenizers`).

@@ -1,0 +1,26 @@
+schema_version = 1
+family = "dense"
+
+[shape]
+vocab_size = 512
+d_model = 48
+n_layers = 2
+n_q_heads = 4
+n_kv_heads = 2
+d_head = 12
+context_length = 64
+
+[shape.mlp]
+activation = "relu2"
+hidden = 128
+
+[shape.attention]
+rope_base = 10000.0
+rope_layout = "adjacent"
+qk_norm = true
+
+[norm]
+epsilon = 1e-5
+
+[embeddings]
+tied = true

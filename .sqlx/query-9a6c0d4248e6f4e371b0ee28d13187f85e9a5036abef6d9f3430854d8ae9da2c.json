@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO energy_reservations (id, job_id, run_id, approval_id, reserved_at,\n             max_micro_eur, remaining_micro_eur, shutdown_margin_micro_eur, status, fixture)\n             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, 'held', ?8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "9a6c0d4248e6f4e371b0ee28d13187f85e9a5036abef6d9f3430854d8ae9da2c"
+}

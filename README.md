@@ -66,13 +66,34 @@ The scaling ladder uses tiny engineering fixtures, then roughly 4M, 8M and 14M m
 
 ## Getting started
 
-Extract the archive, enter `lillm/` and initialise Git if desired:
+Use `nix develop` for CPU development and `nix develop .#cuda` for the CUDA toolchain.
+The [ADR register](docs/adr/README.md) records the design. The
+[implementation status](docs/implementation-status.md) records tested commands
+and remaining acceptance gates.
+
+### Reproduce the CPU worker fixture
 
 ```sh
-git init
+SQLX_OFFLINE=true cargo nextest run --locked -p lillm-cli --test cpu_fixture --no-capture
 ```
 
-Read the [ADR register](docs/adr/README.md) and [research bibliography](docs/research/README.md). Use `nix develop` for CPU development and `nix develop .#cuda` for the CUDA toolchain.
+The fixture starts the real `lillm worker` in a temporary state directory.
+It imports the committed corpus, trains its tokenizer, prepares token shards,
+trains a random-init dense model with AdamW, checks held-out metrics against
+an independent calculation, and generates text from the saved checkpoint.
+Its ledger exercises admission and settlement under test terms; the charges
+are not a physical electricity measurement.
+
+For regular runs, initialise an absolute `LILLM_HOME` with `lillm init`, activate
+the project ledger with `lillm-activate-energy-ledger`, and configure an
+approved energy source before submitting compute. Start `lillm worker` in a
+separate terminal. After the dataset and tokenizer jobs finish,
+`lillm data inspect <dataset-id> --tokenizer <tokenizer-id>` prints the frozen
+split digests, vocabulary size and context length for the training TOML.
+Register the recipe with `lillm run create --config run.toml --dataset <dataset-id>
+--tokenizer <tokenizer-id>`, then pass its run ID to `lillm train pretrain
+--config run.toml --run <run-id>`. Use `lillm job logs <job-id>` for metrics and
+`lillm job logs <job-id> --stream samples` for generated text.
 
 ### GPU development on Zeus
 

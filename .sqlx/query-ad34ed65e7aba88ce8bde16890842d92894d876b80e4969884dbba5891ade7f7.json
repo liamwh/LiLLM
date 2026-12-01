@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO energy_approvals (id, source_kind, tariff_micro_eur_per_kwh,\n             bound_watts_milli, approved_by, provenance, valid_from, valid_until, allow_reserve, fixture)\n             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 10
+    },
+    "nullable": []
+  },
+  "hash": "ad34ed65e7aba88ce8bde16890842d92894d876b80e4969884dbba5891ade7f7"
+}

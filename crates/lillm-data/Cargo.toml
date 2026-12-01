@@ -13,22 +13,28 @@ toml.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 hex.workspace = true
-base64.workspace = true
 memmap2.workspace = true
 tokenizers.workspace = true
 regex.workspace = true
 fancy-regex.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
-ureq.workspace = true
 jiff.workspace = true
 tracing.workspace = true
+bytemuck.workspace = true
+hf-hub.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 proptest.workspace = true
 approx.workspace = true
 rand_distr.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

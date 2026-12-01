@@ -1,0 +1,26 @@
+{
+  "format": "lillm.fixture-corpus.v1",
+  "licence": "Apache-2.0",
+  "origin": "original, hand-written for LiLLM",
+  "files": [
+    {
+      "path": "train.jsonl",
+      "documents": 44,
+      "bytes": 17007,
+      "sha256": "862afed4f972490b3d134cb70c9193cd9ecb070ed4fa0b4f895a07ea0d8a0f4c"
+    },
+    {
+      "path": "valid.jsonl",
+      "documents": 10,
+      "bytes": 3676,
+      "sha256": "e79e5df12fb4478b5c5431bc18f296dc460a15479aa91e0e9398d1ac76233d8c"
+    },
+    {
+      "path": "test.jsonl",
+      "documents": 10,
+      "bytes": 3679,
+      "sha256": "9dc5f489c8e6465a82f4fb927c0e68061bb4928c11857c67ec34687e10153643"
+    }
+  ],
+  "documents": 64
+}

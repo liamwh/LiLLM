@@ -53,11 +53,6 @@ impl MergeTable {
         self.rules.push((left, right, new_id));
     }
 
-    /// Number of rules.
-    pub(crate) fn len(&self) -> usize {
-        self.rules.len()
-    }
-
     /// Whether there are no rules.
     pub(crate) fn is_empty(&self) -> bool {
         self.rules.is_empty()
@@ -101,11 +96,13 @@ impl WordEncoder {
             return;
         }
         self.symbols.clear();
-        self.symbols.extend(bytes.iter().map(|&byte| u16::from(byte)));
+        self.symbols
+            .extend(bytes.iter().map(|&byte| u16::from(byte)));
         self.prev.clear();
         self.prev.extend((0..n).map(|i| i.wrapping_sub(1)));
         self.next.clear();
-        self.next.extend(0..n);
+        // Doubly linked list over positions: `next[i] = i + 1`, `prev[i + 1] = i`.
+        self.next.extend(1..=n);
         self.next[n - 1] = NONE;
         self.alive.clear();
         self.alive.resize(n, true);
@@ -132,15 +129,15 @@ impl WordEncoder {
                 self.prev[after] = pos;
             }
             let before = self.prev[pos];
-            if before != NONE {
-                if let Some(rank) = table.rank((self.symbols[before], self.symbols[pos])) {
-                    self.heap.push(Reverse((rank, before)));
-                }
+            if before != NONE
+                && let Some(rank) = table.rank((self.symbols[before], self.symbols[pos]))
+            {
+                self.heap.push(Reverse((rank, before)));
             }
-            if after != NONE {
-                if let Some(rank) = table.rank((self.symbols[pos], self.symbols[after])) {
-                    self.heap.push(Reverse((rank, pos)));
-                }
+            if after != NONE
+                && let Some(rank) = table.rank((self.symbols[pos], self.symbols[after]))
+            {
+                self.heap.push(Reverse((rank, pos)));
             }
         }
         let mut i = 0;

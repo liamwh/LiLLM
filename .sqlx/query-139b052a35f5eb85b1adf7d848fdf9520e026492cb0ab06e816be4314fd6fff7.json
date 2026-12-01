@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE checkpoints SET verified = 0 WHERE id = ?1 AND path_digest = ?2 AND verified = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "139b052a35f5eb85b1adf7d848fdf9520e026492cb0ab06e816be4314fd6fff7"
+}
