@@ -15,14 +15,17 @@ Total project electricity expenditure must not exceed **EUR 15.00**: EUR 12.00 p
 
 Agents work with bounded autonomy; they do not check in for individual GPU runs inside this envelope.
 
-- **No approval needed:** CUDA-enabled compilation (`--features cuda` build, check, clippy, `nextest --no-run`) and read-only GPU capability inspection (`nvidia-smi` queries, NVML probes). These consume no GPU compute.
+- CUDA-enabled compilation and read-only GPU capability inspection need no per-run approval or GPU lease. Their electricity still counts towards the project total.
 - **Allowance:** EUR 1.50 of the existing EUR 12.00 planned amount (not additional) funds autonomous development and verification: bounded CUDA correctness tests, CPU/GPU parity tests, smoke tests and microbenchmarks.
 - **Duration:** at most five minutes per autonomous GPU invocation (default and hard limit).
-- **Every GPU compute operation** takes the shared GPU lease (ADR-004) and is charged conservatively (full-host wall bound x elapsed time plus a shutdown margin; no baseline subtraction).
-- **Cumulative enforcement** across agents, invocations and restarts. A reservation that is never settled (killed process, power loss) stays held at its full reserved cost and is never released.
-- **Bootstrap accounting** until the production ledger is operational: `scripts/gpu-run.sh` with `configs/bootstrap-energy.env` (persistent append-only ledger under `$LILLM_HOME`, 1000 W wall bound, 0.60 EUR/kWh tariff). These values are deliberately conservative upper bounds, not an approved tariff or measurement for research runs. When the production ledger is operational its history is imported as owner external entries; nothing is reset.
+- All GPU compute uses the same configured, canonical `$LILLM_HOME` for agents and workers, irrespective of checkout. Acquire the exclusive lock on `locks/gpu.lock` before admission. Do not replace its inode. Timeouts and cancellation stop the entire managed computation before releasing the lease.
+- Charge full-host electricity conservatively and include startup, shutdown and accounting gaps. Enforce the development and project caps cumulatively across agents, invocations and restarts. Persist reservations before execution; keep an unresolved reservation at full value until it can be reconciled.
+- Until production cutover, use `scripts/gpu-run.sh` and `$LILLM_HOME/bootstrap-energy.ledger`. The configurable defaults in `configs/bootstrap-energy.env` are **unverified conservative estimates**: 1000 W wall power and EUR 0.60/kWh. They are neither measurements nor a validated upper bound or tariff for research. Do not substitute GPU board power for wall power.
+- The bootstrap wrapper requires Linux cgroup v2 and the host's systemd user manager. If cleanup cannot prove the managed cgroup is empty or Strata restoration fails, the durable recovery gate blocks further GPU admission. Run `scripts/gpu-run.sh --recover` against the same `LILLM_HOME` after correcting the reported problem.
+- Cutover takes the same lease and freezes bootstrap writes before importing settled charges and unresolved reservations into `$LILLM_HOME/registry.sqlite3`. Retries must not double-book any entry or reopen bootstrap accounting. Once imported, only the SQLx ledger admits and accounts for new work; retain the bootstrap file as audit evidence.
+- Run `cargo run -p lillm-cli --bin lillm-activate-energy-ledger` with the worker's `LILLM_HOME` when the production path is ready. If cutover fails, fix the error and retry against the same state. Do not remove the retirement marker to resume bootstrap.
 - **Owner approval still required for:** substantial training runs, spend beyond the allowance, GPU power-limit or clock changes, and any release of the contingency reserve.
-- **Unrelated GPU workloads** are never interrupted, with one exception: the owner permits stopping the Strata workload (`strata.service`, `strata-abliterated.service`, defined in the owner's infra repository, `hosts/zeus/strata.nix`) for LiLLM training. Nothing else on the GPU may be stopped or reconfigured.
+- Never interfere with other GPU workloads. On Zeus, the owner permits a graceful pause of `strata.service` and `strata-abliterated.service` for authorised LiLLM GPU work. Record which units were running before stopping them. Restore only those units after the managed compute has stopped, including on failure or cancellation. Leave the recovery record intact if restoration fails. The units are configured in `~/git/infra/hosts/zeus/strata.nix`.
 - The EUR 15 global ceiling and the EUR 3 locked reserve are unchanged.
 
 ## Revision history
@@ -49,18 +52,23 @@ Do not start paid GPU experiments without an approved budget and verified energy
 
 </details>
 
-
 ## Alternatives considered
 
 NVML alone undercounts system power; runtime-only estimate without validated bound cannot guarantee cap.
 
 ## Consequences and trade-offs
 
-Define attribution on shared machine before execution; fail closed if measurement unavailable and no verified bound. Only the autonomous development allowance is pre-authorised; every other expenditure needs owner approval.
+Define shared-host attribution before execution. If accounting, the lease or managed execution is unavailable, do not start GPU compute. The autonomous allowance authorises only the development runs listed above.
 
 ## Validation / evidence still needed
 
-Test ledger across restarts, counter resets, concurrent reservations, missing telemetry and emergency stop.
+Verified on Zeus without GPU compute, with isolated temporary state:
+
+- `python3 scripts/test-gpu-run.py`: ledger validation (torn, duplicate, out-of-order and over-limit rows fail closed), cumulative cap, retirement gate, symlinked-home lease aliasing, containment refusal, real systemd user scope timeout, nested `setsid` teardown, cancellation, wrapper `SIGKILL`, and an unrelated process left untouched.
+- `python3 scripts/test-gpu-run-strata.py`: `--pause-strata` against a fake `systemctl` on `PATH`. Covers success, partial (only previously running units restored), command failure, cancellation, restore failure (recovery record kept, admission blocked until `--recover` succeeds), and a refused stop (command never started). The real Strata units were `active` before and after.
+- `cargo nextest run --locked -p lillm-telemetry --test bootstrap_cutover -p lillm-registry --test gpu_lease_interop --run-ignored all`: idempotent SQLx import and both lease directions (Rust excludes the wrapper; a live wrapper excludes Rust) on the real user manager.
+
+Hardware qualification still requires separately recorded GPU execution evidence.
 
 ## References
 

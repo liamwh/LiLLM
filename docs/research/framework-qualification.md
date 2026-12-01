@@ -5,8 +5,8 @@ Status: **CPU gates executed on the development machine; CUDA gates not executed
 command that produced it. No GPU job was run during implementation: the project
 tariff, wall measurement/bound and run budget were not approved, and the RTX 3090 on
 the host was occupied by unrelated inference workloads that must not be disturbed.
-That approval requirement has since been replaced by the autonomous development
-allowance (ADR-028 owner amendment, 2026-11-30); see the next actions below.
+ADR-028 now permits bounded qualification without prior approval for each
+invocation. The results below are unchanged.
 
 ## Environment (gate: Environment)
 
@@ -77,15 +77,17 @@ parity numbers: `lillm-inference` tests and `docs/implementation-status.md`.
 
 ## Blockers and next actions
 
-1. Run the CUDA gates through the bootstrap GPU lease and ledger, within the
-   EUR 1.50 development allowance and the five-minute per-invocation limit. Compile
-   first (compilation needs no approval and no allowance):
-   `nix develop .#cuda -c cargo nextest run -p lillm-core --features cuda --no-run`,
-   then run:
+1. Use the worker's configured `LILLM_HOME`. Compile first, without GPU
+   execution: `nix develop .#cuda -c cargo nextest run -p lillm-core --features cuda --no-run`.
+2. Before SQLx cutover, run a bounded CUDA gate under the shared lease:
    `nix develop .#cuda -c scripts/gpu-run.sh --label qualify -- cargo nextest run -p lillm-core --features cuda`.
-2. GPU occupancy: the 3090 currently holds ~21 GB for the Strata workload. The
-   owner permits stopping it for LiLLM training (ADR-028); anything else on the GPU
-   must not be disturbed, so smoke tests otherwise need to fit alongside it.
-3. Research-scale runs and spend beyond the allowance still need an owner-approved
-   tariff, wall measurement/bound, attribution policy and run budget
-   (`lillm energy approve ...`, `lillm qualify --device cuda --max-cost-eur <approved-cap>`).
+   Check the remaining allowance first. The bootstrap power and tariff inputs
+   are unverified estimates, not measured evidence. After cutover, use
+   production accounting rather than the bootstrap ledger.
+3. If Strata occupies the device, pass `--pause-strata` to the bootstrap
+   wrapper on Zeus. It pauses only previously running Strata units and
+   restores them when the managed computation ends. Do not disturb other
+   GPU workloads.
+4. Research-scale runs and spend beyond the allowance still need an
+   owner-approved tariff, wall measurement or bound, attribution policy and
+   run budget.
