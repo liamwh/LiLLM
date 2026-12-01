@@ -60,6 +60,9 @@ runs/
 experiments/results/
 **/shards/
 **/checkpoints/
+# ...but never Rust source modules that happen to carry those names.
+!crates/**/src/shards/
+!crates/**/src/checkpoints/
 /artifacts/
 /models/
 /cache/
