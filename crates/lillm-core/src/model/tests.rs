@@ -464,6 +464,37 @@ fn causal_and_segment_isolation_with_capture() {
     ));
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "CUDA execution requires the shared GPU lease and electricity accounting"]
+fn cuda_fp32_dense_forward_and_backward_parity() {
+    let cpu = Device::flex().autodiff();
+    let gpu = Device::cuda(0).autodiff();
+    let cfg = micro();
+    let cpu_model = Model::new(&cfg, &init(27), &cpu).unwrap();
+    let weights = Weights::new(&cpu_model);
+    let gpu_model = weights.transplant(Model::new(&cfg, &init(27), &gpu).unwrap(), str::to_owned);
+    let cpu_logits = cpu_model.forward(basic_input(&cpu, None)).unwrap().logits;
+    let gpu_logits = gpu_model.forward(basic_input(&gpu, None)).unwrap().logits;
+    parity(
+        &read_floats(gpu_logits.clone()),
+        &reference_logits(&cfg, &weights, 0),
+    );
+    let cpu_grad = gradient_map(&cpu_model, cpu_logits);
+    let gpu_grad = gradient_map(&gpu_model, gpu_logits);
+    assert_eq!(
+        cpu_grad.keys().collect::<Vec<_>>(),
+        gpu_grad.keys().collect::<Vec<_>>()
+    );
+    for (name, expected) in &cpu_grad {
+        let actual = &gpu_grad[name];
+        assert_eq!(actual.len(), expected.len(), "gradient shape: {name}");
+        for (&actual, &expected) in actual.iter().zip(expected) {
+            assert_relative_eq!(actual, expected, epsilon = 2e-5, max_relative = 2e-3);
+        }
+    }
+}
+
 #[test]
 fn micro_all_parameter_gradients_and_central_differences() {
     let dev = Device::flex().autodiff();

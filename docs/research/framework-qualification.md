@@ -31,9 +31,10 @@ Spike (`/tmp/spike`, Rust 1.99.1, Burn 0.22.1, flex): tied-parameter module with
 `softmax`, `loss.backward()`, `GradientsParams::from_grads`, custom `Optimizer`
 (`RecordState` implemented by hand) through `ModuleOptimizer::with_group`, burnpack
 save/load restoring `ParamId`s, optimiser record round trip, BF16 cast + matmul,
-`jiff` timestamps, `rusqlite` 0.43 (SQLite 3.54.1). Observed: embedding gradient
-non-zero and finite; AdamW first step moved a parameter by ≈ lr; record reload kept
-the parameter id (`loaded emb id equal? true`).
+`jiff` timestamps. The embedding gradient was nonzero and finite; the first
+AdamW step moved a parameter by about the learning rate; reloading retained
+the parameter ID (`loaded emb id equal? true`). This scratch program does not
+qualify the project optimiser or full resume.
 
 ## Forward (gate: Forward)
 
@@ -46,10 +47,9 @@ Finite differences and tied-weight gradient tests: see `lillm-core` tests. CUDA:
 
 ## Optimisation (gate: Optimisation)
 
-Reference AdamW/Muon versus f64 independent implementations and Burn native
-`AdamWConfig`/`MuonConfig`: see `lillm-train` tests. "Small updates persist under
-BF16 compute": **not verified** (requires CUDA BF16 kernels; the CPU flex backend
-upcasts, so the test would not measure the kernel behaviour of interest).
+The CPU AdamW vector and Muon matrix tests compare against independent f64
+oracles. The CPU CLI fixture trains AdamW under a supervised worker. The scratch
+CPU BF16 matmul does not qualify CUDA BF16 kernels or FP32 master updates.
 
 ## Stability (gate: Stability)
 
@@ -57,33 +57,47 @@ Finite checks, masked reductions, extreme logits, fully masked rows: `lillm-core
 
 ## Checkpoint (gate: Checkpoint)
 
-CPU exact resume parity: `lillm-train` tests (interrupted vs uninterrupted).
-CUDA bounded resume parity: **not run**.
+CPU dense AdamW and variable-depth Muon engine tests reproduce every recorded
+loss, final weight and optimiser state across an interrupted accumulation.
+The CLI/worker fixture loads its persisted initial and terminal checkpoints.
+CUDA resume and interrupted CLI parity are not verified.
 
 ## Throughput (gate: Throughput)
 
-CPU: `lillm benchmark --device cpu` on the Micro/Tiny profiles (see status matrix).
-CUDA tokens/s, joules/token, VRAM and step-time decomposition: **not run**. Projected
-cost with uncertainty is therefore not available for the GPU; no number here is a
-prediction.
+No verified project benchmark on CPU or CUDA. No tokens/s, joules/token,
+peak VRAM, step-time breakdown or projected physical cost is reported.
 
 ## Export qualification (§1.4.1)
 
-ONNX: explicit Rust graph builder validated in ONNX Runtime 1.27.1 (`ort`
-2.0.0-rc.15, CPU execution provider, `-ngl`-free). `burn-onnx` 0.22.0 capture
-attempt: recorded in `lillm-inference` docs/tests. GGUF: validated with nixpkgs
-`llama-cpp` 1.1.0 (build 12359, commit `b1b770d`) on CPU (`-ngl 0`). Details and
-parity numbers: `lillm-inference` tests and `docs/implementation-status.md`.
+The pinned CPU shell passed all four `lillm-inference --test portable_exports`
+tests using ONNX Runtime 1.27.1 and llama.cpp 1.1.0, build 12359, commit `b1b770d`.
+See the [evidence matrix](../implementation-status.md) for graph coverage,
+native/independent parity and GGUF results. This does not qualify Burn ONNX capture
+or establish GPU throughput.
 
 ## Blockers and next actions
 
-1. Use the worker's configured `LILLM_HOME`. Compile first, without GPU
-   execution: `nix develop .#cuda -c cargo nextest run -p lillm-core --features cuda --no-run`.
-2. Before SQLx cutover, run a bounded CUDA gate under the shared lease:
-   `nix develop .#cuda -c scripts/gpu-run.sh --label qualify -- cargo nextest run -p lillm-core --features cuda`.
-   Check the remaining allowance first. The bootstrap power and tariff inputs
-   are unverified estimates, not measured evidence. After cutover, use
-   production accounting rather than the bootstrap ledger.
+1. `scripts/gpu-run.sh --status` refused admission: `LILLM_HOME` is unset, and
+   neither the system nor user worker unit is registered. No ledger was created
+   and no GPU compute started. A read-only probe identified the RTX 3090,
+   driver 595.99.02, compute capability 8.6 and 2530 MiB of free VRAM.
+2. The opt-in smoke test compiled without running:
+
+   ```sh
+   SQLX_OFFLINE=true cargo nextest run --locked --offline --no-run \
+     -p lillm-core --features cuda -E 'test(cuda_fp32_dense_forward_and_backward_parity)'
+   ```
+
+   Before SQLx cutover, after verifying the shared state and remaining allowance,
+   run that test under `scripts/gpu-run.sh`:
+
+   ```sh
+   scripts/gpu-run.sh --label cuda-fp32 -- \
+     cargo nextest run --locked -p lillm-core --features cuda --run-ignored only \
+     -E 'test(cuda_fp32_dense_forward_and_backward_parity)'
+   ```
+
+   After cutover, use the production accounting path, not bootstrap.
 3. If Strata occupies the device, pass `--pause-strata` to the bootstrap
    wrapper on Zeus. It pauses only previously running Strata units and
    restores them when the managed computation ends. Do not disturb other
