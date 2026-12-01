@@ -90,6 +90,23 @@ pub enum Activation {
     Swiglu,
 }
 
+/// Normalisation at the input of both attention and the MLP.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PreNorm {
+    /// Standard pre-RMSNorm, also used by legacy configs that omit this field.
+    #[default]
+    Rms,
+    /// Low-rank self-gating after pre-RMSNorm.
+    Gated,
+}
+
+impl PreNorm {
+    fn is_rms(&self) -> bool {
+        *self == Self::Rms
+    }
+}
+
 /// Rotary pair convention for the final tensor axis.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -244,12 +261,17 @@ impl LoopConfig {
     }
 }
 
-/// An immutable, validated architecture. Serialization always emits resolved values.
+/// An immutable, validated architecture. The legacy wire form omits `pre_norm`
+/// for RMS, preserving the original architecture digest and checkpoint identity.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(try_from = "RawConfig")]
 pub struct ModelConfig {
     schema_version: u32,
     family: Family,
+    #[serde(skip_serializing_if = "PreNorm::is_rms")]
+    pre_norm: PreNorm,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_rank: Option<usize>,
     shape: ShapeConfig,
     norm: NormConfig,
     embeddings: EmbeddingsConfig,
@@ -298,6 +320,8 @@ impl ModelConfig {
         Self {
             schema_version: 1,
             family: Family::Dense,
+            pre_norm: PreNorm::Rms,
+            gate_rank: None,
             shape: ShapeConfig {
                 vocab_size,
                 d_model,
@@ -329,6 +353,14 @@ impl ModelConfig {
     /// Selected model family.
     pub fn family(&self) -> Family {
         self.family
+    }
+    /// Resolved input normalisation shared by attention and the MLP.
+    pub fn pre_norm(&self) -> PreNorm {
+        self.pre_norm
+    }
+    /// Resolved rank of each GatedNorm bottleneck, absent for RMS.
+    pub fn gate_rank(&self) -> Option<usize> {
+        self.gate_rank
     }
     /// Resolved model dimensions and block options.
     pub fn shape(&self) -> &ShapeConfig {
@@ -494,6 +526,8 @@ section! {
         required schema_version: u32,
         required family: Family,
         optional profile: Option<Profile>,
+        optional pre_norm: Option<PreNorm>,
+        optional gate_rank: Option<usize>,
         #[serde(default)]
         defaulted_section shape: RawShape,
         #[serde(default)]
@@ -831,9 +865,34 @@ impl TryFrom<RawConfig> for ModelConfig {
                 return Err(invalid(path, message));
             }
         }
+        let pre_norm = raw.pre_norm.unwrap_or_default();
+        let gate_rank = match (pre_norm, raw.gate_rank) {
+            (PreNorm::Rms, None) => None,
+            (PreNorm::Rms, Some(_)) => {
+                return Err(invalid("gate_rank", "requires pre_norm = gated"));
+            }
+            (PreNorm::Gated, _) if qwen => {
+                return Err(invalid("pre_norm", "qwen-compatible requires rms"));
+            }
+            (PreNorm::Gated, rank) => {
+                let rank = rank.unwrap_or_else(|| (shape.d_model / 8).max(1));
+                if rank == 0 {
+                    return Err(invalid("gate_rank", "must be positive"));
+                }
+                if rank.checked_mul(shape.d_model).is_none() {
+                    return Err(invalid(
+                        "gate_rank",
+                        "parameter matrix size overflows usize",
+                    ));
+                }
+                Some(rank)
+            }
+        };
         Ok(Self {
             schema_version: 1,
             family: raw.family,
+            pre_norm,
+            gate_rank,
             shape,
             norm,
             embeddings: EmbeddingsConfig {

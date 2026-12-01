@@ -36,6 +36,56 @@ pub struct IterationDelta {
     pub cosine: f64,
 }
 
+/// Logical placement of one inspected block. A repeated block retains its
+/// physical index but receives a distinct iteration number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticLayer {
+    /// Index in the shared parameter stack.
+    pub physical_block: usize,
+    /// Logical application of a recurrent block; zero outside the core.
+    pub iteration: u32,
+}
+
+/// Distribution of sampled sigmoid gate values, not the full gate tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GateStatistics {
+    /// Number of sampled entries.
+    pub samples: usize,
+    /// Empirical fifth percentile.
+    pub p05: f64,
+    /// Empirical median.
+    pub p50: f64,
+    /// Empirical 95th percentile.
+    pub p95: f64,
+    /// Fraction of samples at or below 0.01 or at or above 0.99.
+    pub saturation_fraction: f64,
+    /// RMS of the sampled gated activation.
+    pub activation_rms: f64,
+}
+
+/// Attention and MLP pre-normalisation gate statistics for one application.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GateLayerDiagnostics {
+    /// Shared parameter and logical iteration indices.
+    pub layer: DiagnosticLayer,
+    /// Gate immediately upstream of attention.
+    pub attention: GateStatistics,
+    /// Gate immediately upstream of the MLP.
+    pub mlp: GateStatistics,
+}
+
+/// Sampled activation telemetry. Legacy writers may omit these fields and
+/// keep any other diagnostics in the event's lossless payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivationSummaryPayload {
+    /// Update on which activations were sampled.
+    pub optimizer_step: Option<u64>,
+    /// RMS of the complete logits tensor before loss masking.
+    pub logit_rms: Option<f64>,
+    /// Per-logical-block statistics, absent for standard RMSNorm or old runs.
+    pub gate_summaries: Option<Vec<GateLayerDiagnostics>>,
+}
+
 /// Checkpoint lineage of a resumed attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lineage {

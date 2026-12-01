@@ -12,6 +12,8 @@ pub enum ParamKind {
     AttentionMatrix,
     /// Feed-forward projection weight.
     MlpMatrix,
+    /// Low-rank GatedNorm down or up projection.
+    NormGateMatrix,
     /// RMSNorm multiplicative weight.
     NormScale,
     /// A learned scalar.
@@ -21,7 +23,7 @@ pub enum ParamKind {
 /// Default hybrid optimizer group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimGroup {
-    /// Embeddings, normalisation weights, scalars.
+    /// Embeddings, layer gains, GatedNorm projections and scalars.
     AdamW,
     /// Attention and MLP matrices.
     Muon,
@@ -47,14 +49,16 @@ pub struct ParamSpec {
 /// List the distinct live tensors without allocating a model.
 ///
 /// Each ReLU² block has `2*d*d + 2*d*Hkv*Dh + 2*d*f` matrix elements;
-/// SwiGLU adds `d*f`. Add `2*d` block norm elements and, if enabled,
-/// `2*Dh` QK elements. Shared blocks appear once irrespective of loop depth.
+/// SwiGLU adds `d*f`. Add `2*d` block norm elements, `2*Dh` if QK-Norm
+/// is enabled, and `4*d*r` if both pre-norms are gated. Shared blocks
+/// appear once irrespective of loop depth.
 pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError> {
-    use ParamKind::{AttentionMatrix, Embedding, MlpMatrix, NormScale, Scalar};
+    use ParamKind::{AttentionMatrix, Embedding, MlpMatrix, NormGateMatrix, NormScale, Scalar};
     let s = cfg.shape();
     let d = s.d_model;
     let kv = s.n_kv_heads * s.d_head;
     let f = s.mlp.hidden;
+    let gate_rank = cfg.gate_rank();
     let mut layout = Vec::new();
     let mut add = |name: String, kind, shape: &[usize], alias: Option<&str>| {
         let count = shape
@@ -68,7 +72,7 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
             count: ParamCount::new(count),
             optimizer_group: match kind {
                 AttentionMatrix | MlpMatrix => OptimGroup::Muon,
-                Embedding | NormScale | Scalar => OptimGroup::AdamW,
+                Embedding | NormScale | NormGateMatrix | Scalar => OptimGroup::AdamW,
             },
             aliases: alias.into_iter().map(str::to_owned).collect(),
         });
@@ -98,6 +102,12 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
         }
         block("ffn_up", MlpMatrix, &[f, d])?;
         block("ffn_down", MlpMatrix, &[d, f])?;
+        if let Some(r) = gate_rank {
+            block("attn_norm_gate.down", NormGateMatrix, &[r, d])?;
+            block("attn_norm_gate.up", NormGateMatrix, &[d, r])?;
+            block("ffn_norm_gate.down", NormGateMatrix, &[r, d])?;
+            block("ffn_norm_gate.up", NormGateMatrix, &[d, r])?;
+        }
     }
     add("final_norm".into(), NormScale, &[d], None)?;
     if !cfg.embeddings().tied {
@@ -120,7 +130,8 @@ pub fn count_unique_parameters(cfg: &ModelConfig) -> Result<ParamCount, ConfigEr
     } else {
         3
     };
-    let matrices = 2 * d * d + 2 * d * kv + n_mlp * d * f;
+    let gate = 4 * d * cfg.gate_rank().unwrap_or(0) as u128;
+    let matrices = 2 * d * d + 2 * d * kv + n_mlp * d * f + gate;
     let norm = 2 * d
         + if s.attention.qk_norm {
             2 * s.d_head as u128
@@ -177,10 +188,12 @@ pub fn flops_estimate(cfg: &ModelConfig, tokens: u64) -> FlopsEstimate {
     } else {
         3.0
     };
+    let gate = 4.0 * d * cfg.gate_rank().unwrap_or(0) as f64;
+    let block_weights = 2.0 * d * (d + kv) + n_mlp * d * f + gate;
     let depth = f64::from(logical_depth(cfg));
     let n = tokens as f64;
     FlopsEstimate {
-        matmul: 6.0 * n * (depth * (2.0 * d * (d + kv) + n_mlp * d * f) + s.vocab_size as f64 * d),
+        matmul: 6.0 * n * (depth * block_weights + s.vocab_size as f64 * d),
         attention: 12.0 * n * s.context_length as f64 * d * depth,
         assumptions: format!(
             "Training estimate (forward + backward), context {}, logical depth {depth} (maximum for variable training); square attention, ignores lookup, norms, activations and masking overhead",

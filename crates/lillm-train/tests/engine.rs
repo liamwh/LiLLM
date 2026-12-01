@@ -16,7 +16,7 @@ use lillm_train::config::{
     DataIdentity, DeviceConfig, Limits, Precision, Seeds, Sha256Digest, TrainConfig,
     ValidationConfig,
 };
-use lillm_train::optim::{MatrixOptimizer, Muon, MuonScaling, OptimizerConfig};
+use lillm_train::optim::{Group, MatrixOptimizer, Muon, MuonScaling, OptimizerConfig};
 use lillm_train::pretrain::{
     Batch, BatchSource, CallbackError, Control, Event, Hooks, NoValidation, Operation, Progress,
     SourceError, StopReason, Trainer, Validation,
@@ -324,6 +324,19 @@ fn variable_depth_resume_replays_uncommitted_microbatch_exactly() {
     assert_resume_parity(cfg);
 }
 
+#[test]
+fn gated_norm_native_checkpoint_updates_both_projections_and_resumes_exactly() {
+    for recurrent in [false, true] {
+        let mut cfg = config(recurrent, 5);
+        let mut architecture = serde_json::to_value(&cfg.model).unwrap();
+        architecture["pre_norm"] = "gated".into();
+        architecture["gate_rank"] = 2.into();
+        cfg.model = ModelConfig::from_json_value(architecture).unwrap();
+        cfg.optimizer.matrix = MatrixOptimizer::Muon(Muon::default());
+        assert_resume_parity(cfg);
+    }
+}
+
 fn assert_resume_parity(mut cfg: TrainConfig) {
     cfg.accumulate_batches = n(2);
     cfg.schedule = Schedule::Wsd {
@@ -340,12 +353,37 @@ fn assert_resume_parity(mut cfg: TrainConfig) {
     let mut uninterrupted = Log::default();
     let mut trainer =
         Trainer::new(cfg.clone(), lineage(), &fixture, 0, &mut uninterrupted).unwrap();
+    let gate_initial = cfg.model.gate_rank().map(|_| weights(trainer.model()));
     let complete = run_plain(
         &mut trainer,
         &mut fixture.clone(),
         root.path(),
         &mut uninterrupted,
     );
+    if let Some(initial) = gate_initial {
+        let model = trainer.model();
+        let trained = weights(model);
+        let mut start = 0;
+        for param in model.parameter_paths() {
+            let end = start + param.numel.get() as usize;
+            if param.path.contains("_norm_gate.") {
+                assert_ne!(initial[start..end], trained[start..end], "{}", param.path);
+                let member = complete
+                    .checkpoint
+                    .manifest
+                    .parameters
+                    .iter()
+                    .find(|member| member.assignment.name == param.path)
+                    .unwrap();
+                assert_eq!(member.assignment.group, Group::Scale);
+            }
+            start = end;
+        }
+        let (inference, _) =
+            checkpoint::load_model(&complete.checkpoint.path, &Device::flex()).unwrap();
+        assert_eq!(inference.config(), &cfg.model);
+        assert_eq!(weights(&inference), trained);
+    }
     let mut interrupted = Log {
         stop_at_batch: Some(6),
         ..Log::default()

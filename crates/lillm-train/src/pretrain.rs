@@ -12,7 +12,7 @@ use burn::prelude::{Bool, Device, Int, Tensor};
 use burn::tensor::TensorData;
 use lillm_core::config::{Activation, ModelConfig};
 use lillm_core::loss::{LossError, masked_cross_entropy};
-use lillm_core::model::{ForwardInput, ForwardOutput, Model, ModelError};
+use lillm_core::model::{ForwardInput, ForwardOutput, LayerGateSummary, Model, ModelError};
 use lillm_core::units::OptimizerStep;
 use lillm_data::batching::{BatchConfig, BatchCursor, Batcher};
 use lillm_data::shards::ShardSet;
@@ -369,6 +369,8 @@ pub struct Diagnostics {
     pub logit_rms: f64,
     /// `(iteration, relative L2 change, cosine similarity)` in logical order.
     pub loop_deltas: Vec<(u32, f32, f32)>,
+    /// Sampled attention and MLP gate statistics per logical block.
+    pub gate_summaries: Vec<LayerGateSummary>,
 }
 
 /// Actual metrics of one committed optimiser update.
@@ -980,14 +982,14 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             );
             let tensors = batch.into_tensors(&self.device, loop_count);
             let capture = want_diagnostics && i == 0;
-            let output = if capture {
+            let mut output = if capture {
                 self.model.forward_with_diagnostics(tensors.input)?
             } else {
                 self.model.forward(tensors.input)?
             };
             let finite = output.logits.clone().inner().is_finite().all().float();
             if capture {
-                pending.diagnostics = Some(diagnostics(&output)?);
+                pending.diagnostics = Some(diagnostics(&mut output)?);
             }
             let loss = masked_cross_entropy(output.logits, tensors.targets, tensors.mask)?;
             if loss.n_valid != counts.valid.get() {
@@ -1317,8 +1319,9 @@ fn merged_bytes(
         .transpose()
 }
 
-/// Nominal `6 * tokens * (logical weights + output head)` plus both
-/// quadratic attention matmuls. Ignores norms, masking and hardware padding.
+/// Nominal `6 * tokens * (logical matmul weights + output head)` plus both
+/// quadratic attention matmuls. Includes bottleneck gate projections but
+/// omits pointwise gates, norms, masking and hardware padding.
 fn nominal_flops(
     cfg: &ModelConfig,
     positions: usize,
@@ -1339,14 +1342,18 @@ fn nominal_flops(
         Activation::Relu2 => 2.0,
         Activation::Swiglu => 3.0,
     };
+    let gate_weights = cfg
+        .gate_rank()
+        .map_or(0.0, |rank| 4.0 * width * rank as f64);
     let block_weights = 2.0 * width * width
         + 2.0 * width * s.n_kv_heads as f64 * s.d_head as f64
-        + ffn * width * s.mlp.hidden as f64;
+        + ffn * width * s.mlp.hidden as f64
+        + gate_weights;
     let head = width * s.vocab_size as f64;
     6.0 * tokens.get() as f64 * (head + depth * (block_weights + 2.0 * positions as f64 * width))
 }
 
-fn diagnostics(output: &ForwardOutput) -> Result<Diagnostics, TrainError> {
+fn diagnostics(output: &mut ForwardOutput) -> Result<Diagnostics, TrainError> {
     let mut values = Vec::with_capacity(1 + 2 * output.loop_deltas.len());
     values.push(output.logits.clone().inner().square().mean().sqrt());
     for delta in &output.loop_deltas {
@@ -1369,5 +1376,6 @@ fn diagnostics(output: &ForwardOutput) -> Result<Diagnostics, TrainError> {
     Ok(Diagnostics {
         logit_rms: f64::from(values[0]),
         loop_deltas,
+        gate_summaries: std::mem::take(&mut output.gate_summaries),
     })
 }

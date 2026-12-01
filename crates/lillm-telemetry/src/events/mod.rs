@@ -143,8 +143,7 @@ pub enum EventKind {
     Sample,
     /// Per-group gradient statistics ([`GradientSummaryPayload`]).
     GradientSummary,
-    /// Per-layer activation statistics. No typed contract yet: the payload is
-    /// any finite JSON object.
+    /// Sampled activation statistics ([`ActivationSummaryPayload`]).
     ActivationSummary,
     /// Checkpoint written ([`CheckpointPayload`]).
     Checkpoint,
@@ -342,8 +341,7 @@ pub enum EventError {
 
 /// Checks that `payload` satisfies the contract of `kind`.
 ///
-/// * The payload must be a JSON object, including `activation_summary`,
-///   whose inner shape is free-form.
+/// * The payload must be a JSON object.
 /// * Every number anywhere in the payload must be finite. `serde_json` cannot
 ///   hold NaN/Inf, and typed numeric fields reject strings such as `"NaN"`.
 /// * For the typed kinds every required field must be present with the right
@@ -376,7 +374,7 @@ pub fn validate_payload(kind: EventKind, payload: &serde_json::Value) -> Result<
         EventKind::EnergyReference => {
             crate::energy::EnergyReferenceEvent::deserialize(payload).map(|_| ())
         }
-        EventKind::ActivationSummary => Ok(()),
+        EventKind::ActivationSummary => ActivationSummaryPayload::deserialize(payload).map(|_| ()),
     };
     check.map_err(|source: serde_json::Error| EventError::InvalidPayload {
         kind,
@@ -793,6 +791,24 @@ mod tests {
                 "{kind} must have provenance"
             );
         }
+    }
+
+    #[test]
+    fn gate_summary_rejects_malformed_nested_statistics() {
+        let stats = json!({"samples":4,"p05":0.1,"p50":0.5,"p95":0.9,
+            "saturation_fraction":0.0,"activation_rms":0.35});
+        let mut payload = json!({"optimizer_step":9,"logit_rms":0.2,"gate_summaries":[{
+            "layer":{"physical_block":1,"iteration":2},"attention":stats,"mlp":stats
+        }]});
+        assert!(
+            validate_payload(EventKind::ActivationSummary, &payload).is_ok(),
+            "a sampled logical-layer gate report follows the typed contract"
+        );
+        payload["gate_summaries"][0]["mlp"]["saturation_fraction"] = json!("99%");
+        assert!(
+            validate_payload(EventKind::ActivationSummary, &payload).is_err(),
+            "the nullable field is optional but each present gate record is typed"
+        );
     }
 
     #[test]

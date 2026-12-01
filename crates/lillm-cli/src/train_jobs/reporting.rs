@@ -230,7 +230,10 @@ impl Hooks for Attempt {
                 if let Some(d) = &report.diagnostics {
                     self.event(
                         EventKind::ActivationSummary,
-                        &json!({"optimizer_step": progress.step.get(), "logit_rms": d.logit_rms}),
+                        &json!({
+                            "optimizer_step": progress.step.get(), "logit_rms": d.logit_rms,
+                            "gate_summaries": (!d.gate_summaries.is_empty()).then_some(&d.gate_summaries),
+                        }),
                     )?;
                     if let Some(loop_count) = report.loop_count {
                         self.event(

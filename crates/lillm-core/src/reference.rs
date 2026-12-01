@@ -97,6 +97,36 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
+/// LiLLM's standalone GatedNorm scalar oracle. Matrices are `[out,in]`.
+pub fn gated_norm(
+    input: &[f64],
+    gamma: &[f64],
+    epsilon: f64,
+    down: &[f64],
+    up: &[f64],
+    rank: usize,
+) -> Result<Vec<f64>, ReferenceError> {
+    let width = gamma.len();
+    let mut z = rms_norm(input, gamma, epsilon)?;
+    let mut hidden = linear(&z, down, width, rank)?;
+    for x in &mut hidden {
+        *x *= sigmoid(*x);
+    }
+    for (z, logit) in z.iter_mut().zip(linear(&hidden, up, rank, width)?) {
+        *z *= sigmoid(logit);
+    }
+    Ok(z)
+}
+
+fn sigmoid(x: f64) -> f64 {
+    let exp = (-x.abs()).exp();
+    if x < 0.0 {
+        exp / (1.0 + exp)
+    } else {
+        1.0 / (1.0 + exp)
+    }
+}
+
 /// ReLU² MLP, with `[hidden,width]` up and `[width,hidden]` down matrices [R03].
 pub fn relu2(
     input: &[f64],
@@ -123,13 +153,7 @@ pub fn swiglu(
 ) -> Result<Vec<f64>, ReferenceError> {
     let mut activation = linear(input, gate, width, hidden)?;
     for (g, u) in activation.iter_mut().zip(linear(input, up, width, hidden)?) {
-        let z = (-g.abs()).exp();
-        let sigmoid = if *g < 0.0 {
-            z / (1.0 + z)
-        } else {
-            1.0 / (1.0 + z)
-        };
-        *g *= sigmoid * u;
+        *g *= sigmoid(*g) * u;
     }
     linear(&activation, down, hidden, width)
 }

@@ -6,6 +6,7 @@ use rand_chacha::ChaCha20Rng;
 use crate::config::{Activation, ModelConfig};
 
 use super::attention::attention;
+use super::gated_norm::{BottleneckGate, GateSample, pre_norm};
 use super::lora::{BlockAdapters, Projection};
 use super::rms_norm::rms_norm;
 use super::rope::{RopeAngles, rope};
@@ -25,12 +26,26 @@ pub(super) struct TransformerBlock {
     ffn_gate: Option<Param<Tensor<2>>>,
     ffn_up: Param<Tensor<2>>,
     ffn_down: Param<Tensor<2>>,
+    attn_norm_gate: Option<BottleneckGate>,
+    ffn_norm_gate: Option<BottleneckGate>,
 }
 
 pub(super) struct Qkv {
     pub q: Tensor<4>,
     pub k: Tensor<4>,
     pub v: Tensor<4>,
+}
+
+#[derive(Default)]
+pub(super) struct BlockCapture {
+    pub attention: bool,
+    pub gate: bool,
+}
+
+pub(super) struct BlockOutput {
+    pub state: Tensor<3>,
+    pub attention: Option<Tensor<4>>,
+    pub gate: Option<GateSample>,
 }
 
 impl TransformerBlock {
@@ -70,6 +85,12 @@ impl TransformerBlock {
             ffn_gate: (s.mlp.activation == Activation::Swiglu).then(|| matrix(f, d, false)),
             ffn_up: matrix(f, d, false),
             ffn_down: matrix(d, f, true),
+            attn_norm_gate: cfg
+                .gate_rank()
+                .map(|rank| BottleneckGate::new(d, rank, rng, dev)),
+            ffn_norm_gate: cfg
+                .gate_rank()
+                .map(|rank| BottleneckGate::new(d, rank, rng, dev)),
         }
     }
 
@@ -98,18 +119,26 @@ impl TransformerBlock {
         }
     }
 
-    /// Project `[B,T,d_model]` into `[B,H,T,Dh]`; scale Q/K before RoPE.
+    /// Read the residual, project `[B,T,d_model]` into `[B,H,T,Dh]`,
+    /// and scale Q/K before RoPE. Full-prefix and cached attention share this read.
     pub(super) fn project(
         &self,
         x: Tensor<3>,
         cfg: &ModelConfig,
         angles: &RopeAngles,
         adapter: Option<&BlockAdapters>,
-    ) -> Qkv {
+        sample_gate: bool,
+    ) -> (Qkv, Option<GateSample>) {
         let s = cfg.shape();
         let [b, t, _] = x.dims();
         let eps = cfg.norm().epsilon;
-        let x = rms_norm(x, self.attn_norm.val(), eps);
+        let (x, gate) = pre_norm(
+            x,
+            &self.attn_norm,
+            eps,
+            self.attn_norm_gate.as_ref(),
+            sample_gate,
+        );
         let project = |target, x, w, heads| {
             BlockAdapters::project(adapter, target, x, w)
                 .reshape([b, t, heads, s.d_head])
@@ -123,17 +152,20 @@ impl TransformerBlock {
             };
             rope(x, angles, s.attention.rope_layout)
         };
-        Qkv {
-            q: rotate(
-                project(Projection::Q, x.clone(), &self.attn_q, s.n_q_heads),
-                &self.attn_q_norm,
-            ),
-            k: rotate(
-                project(Projection::K, x.clone(), &self.attn_k, s.n_kv_heads),
-                &self.attn_k_norm,
-            ),
-            v: project(Projection::V, x, &self.attn_v, s.n_kv_heads),
-        }
+        (
+            Qkv {
+                q: rotate(
+                    project(Projection::Q, x.clone(), &self.attn_q, s.n_q_heads),
+                    &self.attn_q_norm,
+                ),
+                k: rotate(
+                    project(Projection::K, x.clone(), &self.attn_k, s.n_kv_heads),
+                    &self.attn_k_norm,
+                ),
+                v: project(Projection::V, x, &self.attn_v, s.n_kv_heads),
+            },
+            gate,
+        )
     }
 
     /// Pre-norm residual attention and MLP [R03, R04]. Cache callers supply
@@ -144,12 +176,26 @@ impl TransformerBlock {
         cfg: &ModelConfig,
         qkv: Qkv,
         mask: Tensor<4, Bool>,
-        capture: bool,
+        capture: BlockCapture,
         adapter: Option<&BlockAdapters>,
-    ) -> (Tensor<3>, Option<Tensor<4>>) {
-        let (attended, probs) = attention(qkv.q, qkv.k, qkv.v, mask, capture);
+    ) -> BlockOutput {
+        let (attended, attention) = attention(qkv.q, qkv.k, qkv.v, mask, capture.attention);
         let x = x + BlockAdapters::project(adapter, Projection::O, attended, &self.attn_output);
-        let normed = rms_norm(x.clone(), self.ffn_norm.val(), cfg.norm().epsilon);
+        let (normed, gate) = pre_norm(
+            x.clone(),
+            &self.ffn_norm,
+            cfg.norm().epsilon,
+            self.ffn_norm_gate.as_ref(),
+            capture.gate,
+        );
+        BlockOutput {
+            state: x + self.mlp(normed, adapter),
+            attention,
+            gate,
+        }
+    }
+
+    fn mlp(&self, normed: Tensor<3>, adapter: Option<&BlockAdapters>) -> Tensor<3> {
         // [R03/R04]: ReLU² or SiLU(gate) times the FFN up projection.
         let active = match &self.ffn_gate {
             Some(gate) => {
@@ -165,7 +211,6 @@ impl TransformerBlock {
             ))
             .square(),
         };
-        let ff = BlockAdapters::project(adapter, Projection::Down, active, &self.ffn_down);
-        (x + ff, probs)
+        BlockAdapters::project(adapter, Projection::Down, active, &self.ffn_down)
     }
 }

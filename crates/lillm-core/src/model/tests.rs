@@ -83,6 +83,13 @@ fn init(seed: u64) -> InitConfig {
     }
 }
 
+fn gated(cfg: &ModelConfig) -> ModelConfig {
+    let mut value = serde_json::to_value(cfg).unwrap();
+    value["pre_norm"] = "gated".into();
+    value["gate_rank"] = 3.into();
+    ModelConfig::from_json_value(value).unwrap()
+}
+
 fn mask_values() -> Vec<bool> {
     (0..2)
         .flat_map(|b| {
@@ -187,7 +194,15 @@ fn reference_logits(cfg: &ModelConfig, weights: &Weights, loops: u32) -> Vec<f64
         .collect();
     let block = |layer, x: &mut [f64]| {
         let weight = |name| w[&format!("blocks.{layer}.{name}")].as_slice();
-        let norm = reference::rms_norm(x, weight("attn_norm"), eps).unwrap();
+        let pre_norm = |x: &[f64], gain, down, up| {
+            if let Some(rank) = cfg.gate_rank() {
+                reference::gated_norm(x, weight(gain), eps, weight(down), weight(up), rank)
+            } else {
+                reference::rms_norm(x, weight(gain), eps)
+            }
+            .unwrap()
+        };
+        let norm = pre_norm(x, "attn_norm", "attn_norm_gate.down", "attn_norm_gate.up");
         let projection = |heads, name, qk: Option<&str>| {
             let raw = reference::linear(&norm, weight(name), d, heads * dh).unwrap();
             let mut split = Vec::with_capacity(raw.len());
@@ -233,7 +248,7 @@ fn reference_logits(cfg: &ModelConfig, weights: &Weights, loops: u32) -> Vec<f64
         for (x, a) in x.iter_mut().zip(projected) {
             *x += a;
         }
-        let norm = reference::rms_norm(x, weight("ffn_norm"), eps).unwrap();
+        let norm = pre_norm(x, "ffn_norm", "ffn_norm_gate.down", "ffn_norm_gate.up");
         let up = weight("ffn_up");
         let down = weight("ffn_down");
         let f = s.mlp.hidden;
@@ -399,6 +414,70 @@ fn cpu_logits_embeddings_and_both_mlps_match_f64() {
             &read_floats(actual.logits),
             &reference_logits(&cfg, &w, loops.unwrap_or(0)),
         );
+    }
+}
+
+#[test]
+fn gated_norm_full_model_matches_f64_and_captures_both_reads_by_logical_layer() {
+    let dev = Device::flex();
+    for base in [micro(), loop_config(true)] {
+        let cfg = gated(&base);
+        let loops = cfg.recurrence().map(|_| 3);
+        let model = Model::new(&cfg, &init(91), &dev).unwrap();
+        let plain = model.forward(basic_input(&dev, loops)).unwrap();
+        assert!(plain.gate_summaries.is_empty());
+        let got = read_floats(plain.logits);
+        parity(
+            &got,
+            &reference_logits(&cfg, &Weights::new(&model), loops.unwrap_or(0)),
+        );
+        let input = basic_input(&dev, loops);
+        let output = model.forward_with_diagnostics(input.clone()).unwrap();
+        assert_eq!(read_floats(output.logits), got);
+        let expected = if loops.is_some() {
+            vec![
+                (0, 0),
+                (1, 1),
+                (2, 1),
+                (1, 2),
+                (2, 2),
+                (1, 3),
+                (2, 3),
+                (3, 0),
+            ]
+        } else {
+            vec![(0, 0), (1, 0)]
+        };
+        assert_eq!(
+            output
+                .gate_summaries
+                .iter()
+                .map(|report| (report.layer.physical_block, report.layer.iteration))
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        for layer in &output.gate_summaries {
+            for summary in [&layer.attention, &layer.mlp] {
+                assert_eq!(summary.samples, 2 * 4 * 16);
+                assert!((0.4..0.6).contains(&summary.p50));
+                assert!(summary.p05 <= summary.p50 && summary.p50 <= summary.p95);
+                assert_eq!(summary.saturation_fraction, 0.0);
+                assert!(summary.activation_rms > 0.0);
+            }
+        }
+        let chosen = output.gate_summaries.last().unwrap();
+        let captured = model
+            .forward_with_capture(
+                input,
+                &CaptureRequest {
+                    layers: vec![chosen.layer],
+                    ..CaptureRequest::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(captured.gate_summaries.len(), 1);
+        assert_eq!(captured.gate_summaries[0].layer, chosen.layer);
+        assert_eq!(captured.gate_summaries[0].mlp.p95, chosen.mlp.p95);
     }
 }
 
@@ -724,15 +803,36 @@ fn learned_injection_gradient_matches_f64_and_tensor_difference() {
 
 #[test]
 fn cache_parity_batched_prefill_and_incremental() {
+    cache_parity_batched(
+        [
+            (micro(), None),
+            (loop_config(false), Some(1)),
+            (loop_config(true), Some(3)),
+        ],
+        &[1, 5, 17],
+    );
+}
+
+#[test]
+fn gated_norm_cache_parity_batched_prefill_and_incremental() {
+    cache_parity_batched(
+        [
+            (gated(&micro()), None),
+            (gated(&loop_config(true)), Some(3)),
+        ],
+        &[3],
+    );
+}
+
+fn cache_parity_batched(
+    configs: impl IntoIterator<Item = (ModelConfig, Option<u32>)>,
+    prompts: &[usize],
+) {
     let dev = Device::flex();
-    for (cfg, r) in [
-        (micro(), None),
-        (loop_config(false), Some(1)),
-        (loop_config(true), Some(3)),
-    ] {
+    for (cfg, r) in configs {
         let model = Model::new(&cfg, &init(55), &dev).unwrap();
         let v = cfg.shape().vocab_size;
-        for prompt in [1, 5, 17] {
+        for &prompt in prompts {
             let mut cache = KvCache::new(&cfg, 2, r, DType::F32, &dev).unwrap();
             for t in [prompt, prompt + 1, prompt + 2] {
                 let start = cache.cache_len();

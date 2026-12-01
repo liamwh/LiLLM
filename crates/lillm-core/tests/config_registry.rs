@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use burn::prelude::Device;
 use lillm_core::{
-    config::{Activation, ConfigError, Family, ModelConfig, RopeLayout, TrainingLoops},
+    config::{Activation, ConfigError, Family, ModelConfig, PreNorm, RopeLayout, TrainingLoops},
     model::{InitConfig, Model},
     registry::{
         OptimGroup, ParamKind, count_unique_parameters, flops_estimate, logical_depth,
@@ -30,6 +30,106 @@ injection = "none"
 train_loops = 3
 "#;
 const QWEN: &str = "schema_version = 1\nfamily = \"qwen-compatible\"\nprofile = \"micro\"";
+
+#[test]
+fn gated_norm_resolution_preserves_legacy_rms_identity_and_rejects_strict_qwen() {
+    let dense = "schema_version = 1\nfamily = \"dense\"\nprofile = \"micro\"\n";
+    let legacy = ModelConfig::from_toml_str(dense).unwrap();
+    let rms = ModelConfig::from_toml_str(&format!("{dense}pre_norm = \"rms\"")).unwrap();
+    assert_eq!(legacy.pre_norm(), PreNorm::Rms);
+    assert_eq!(legacy.digest(), rms.digest());
+    let wire = serde_json::to_value(&legacy).unwrap();
+    assert!(wire.get("pre_norm").is_none() && wire.get("gate_rank").is_none());
+    let gated = ModelConfig::from_toml_str(&format!("{dense}pre_norm = \"gated\"")).unwrap();
+    assert_eq!(gated.pre_norm(), PreNorm::Gated);
+    assert_eq!(gated.gate_rank(), Some(6));
+    assert_eq!(
+        gated,
+        ModelConfig::from_toml_str(&gated.to_toml_string().unwrap()).unwrap()
+    );
+    assert_eq!(
+        gated.digest(),
+        ModelConfig::from_toml_str(&format!("{dense}pre_norm = \"gated\"\ngate_rank = 6"))
+            .unwrap()
+            .digest(),
+    );
+    assert_ne!(gated.digest(), rms.digest());
+    assert_ne!(
+        gated.digest(),
+        ModelConfig::from_toml_str(&format!("{dense}pre_norm = \"gated\"\ngate_rank = 5"))
+            .unwrap()
+            .digest(),
+    );
+    for (text, expected) in [
+        (
+            format!("{dense}pre_norm = \"gated\"\ngate_rank = 0"),
+            "gate_rank",
+        ),
+        (
+            format!("{dense}pre_norm = \"rms\"\ngate_rank = 3"),
+            "gate_rank",
+        ),
+        (format!("{QWEN}\npre_norm = \"gated\""), "pre_norm"),
+    ] {
+        assert!(matches!(
+            ModelConfig::from_toml_str(&text),
+            Err(ConfigError::Invalid { path, .. }) if path == expected
+        ));
+    }
+}
+
+#[test]
+fn gated_norm_layout_counts_physical_weights_and_logical_flops() {
+    let dev = Device::flex();
+    for baseline in [
+        ModelConfig::profile_preset("micro").unwrap(),
+        ModelConfig::from_toml_str(&LOOP.replace("base", "micro")).unwrap(),
+    ] {
+        let mut wire = serde_json::to_value(&baseline).unwrap();
+        wire["pre_norm"] = json!("gated");
+        wire["gate_rank"] = json!(3);
+        let cfg = ModelConfig::from_json_value(wire).unwrap();
+        let d = cfg.shape().d_model;
+        let layout = parameter_layout(&cfg).unwrap();
+        let live = Model::new(&cfg, &InitConfig::default(), &dev)
+            .unwrap()
+            .parameter_paths();
+        let gates: Vec<_> = layout
+            .iter()
+            .filter(|p| p.kind == ParamKind::NormGateMatrix)
+            .collect();
+        assert_eq!(gates.len(), 4 * cfg.shape().n_layers as usize);
+        for (spec, param) in layout.iter().zip(&live) {
+            assert_eq!(spec.name, param.path);
+            assert_eq!(spec.shape, param.shape);
+        }
+        assert_eq!(layout.len(), live.len());
+        assert_eq!(
+            live.iter().map(|p| p.id).collect::<HashSet<_>>().len(),
+            live.len()
+        );
+        for gate in gates {
+            assert_eq!(gate.optimizer_group, OptimGroup::AdamW);
+            assert_eq!(
+                gate.shape,
+                if gate.name.ends_with(".down") {
+                    [3, d]
+                } else {
+                    [d, 3]
+                }
+            );
+        }
+        assert_eq!(
+            count_unique_parameters(&cfg).unwrap().get()
+                - count_unique_parameters(&baseline).unwrap().get(),
+            4 * d as u64 * 3 * u64::from(cfg.shape().n_layers),
+        );
+        assert_eq!(
+            flops_estimate(&cfg, 1).matmul - flops_estimate(&baseline, 1).matmul,
+            6.0 * 4.0 * d as f64 * 3.0 * f64::from(logical_depth(&cfg)),
+        );
+    }
+}
 
 #[test]
 fn materialised_profiles_and_exact_counts() {

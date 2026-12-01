@@ -62,6 +62,14 @@ pub enum Unsupported {
     /// A valid model can still exceed the bounded export implementation.
     #[error("{0}")]
     Bounds(&'static str),
+    /// GatedNorm is supported only by native execution and the canonical bundle.
+    #[error(
+        "GatedNorm is not supported in {format}; use the canonical SafeTensors bundle with native LiLLM inference"
+    )]
+    GatedNorm {
+        /// Rejected graph format.
+        format: &'static str,
+    },
     /// Non-Qwen models are not relabelled to satisfy llama.cpp.
     #[error("GGUF requires the Qwen-compatible architecture, not {0:?}")]
     GgufArchitecture(Family),
@@ -98,6 +106,16 @@ pub fn preflight(
             actual: tokenizer.vocab_size(),
             expected: s.vocab_size,
         });
+    }
+    if cfg.gate_rank().is_some() {
+        let format = match target {
+            ExportTarget::SafeTensors => None,
+            ExportTarget::Onnx { .. } => Some("ONNX"),
+            ExportTarget::Gguf(_) => Some("GGUF"),
+        };
+        if let Some(format) = format {
+            return Err(Unsupported::GatedNorm { format });
+        }
     }
     if s.n_layers > 128
         || count_unique_parameters(cfg).map_or(true, |n| n.get() > MAX_WEIGHTS as u64 / 4)

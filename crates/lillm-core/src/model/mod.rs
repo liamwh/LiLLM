@@ -2,6 +2,7 @@
 
 mod attention;
 mod block;
+mod gated_norm;
 pub mod kv;
 pub mod lora;
 mod mlp;
@@ -16,6 +17,7 @@ use burn::tensor::{DType, TensorData};
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rand_distr::{Distribution, StandardNormal};
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::config::{ConfigError, Injection, ModelConfig};
@@ -23,12 +25,13 @@ use crate::registry::{count_unique_parameters, logical_depth};
 use crate::units::ParamCount;
 
 use self::attention::causal_mask;
-use self::block::TransformerBlock;
+use self::block::{BlockCapture, BlockOutput, TransformerBlock};
 use self::lora::{LoraAdapters, LoraError};
 use self::mlp::linear;
 use self::rms_norm::rms_norm;
 use self::rope::RopeAngles;
 
+pub use gated_norm::{GateSummary, LayerGateSummary};
 pub use kv::{CacheKey, KvCache, KvCacheError, LayerPhase};
 
 /// Gaussian scale for non-embedding matrices.
@@ -120,6 +123,9 @@ pub enum ModelError {
     /// Requested a nonexistent block occurrence or requested the same occurrence twice.
     #[error("invalid or repeated logical layer: {0:?}")]
     CaptureLayer(LogicalLayer),
+    /// A sampled gate or its activation is nonfinite, or could not be read as F32.
+    #[error("invalid GatedNorm diagnostics; expected finite FP32 samples")]
+    GateDiagnostics,
     /// Invalid cache construction or reuse.
     #[error(transparent)]
     Cache(#[from] KvCacheError),
@@ -147,6 +153,8 @@ pub struct ForwardOutput {
     pub loop_deltas: Vec<LoopDelta>,
     /// Captured layers in execution order, if requested.
     pub captures: Vec<LayerCapture>,
+    /// Bounded GatedNorm summaries in execution order; empty for RMS or ordinary forwards.
+    pub gate_summaries: Vec<LayerGateSummary>,
 }
 
 /// Whole-batch diagnostics for one core iteration, before coda.
@@ -161,7 +169,7 @@ pub struct LoopDelta {
 }
 
 /// Address of a block application (core repeats the same physical block ID).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct LogicalLayer {
     /// Zero-based index of the unique parameter-owning block.
     pub physical_block: usize,
@@ -351,7 +359,7 @@ impl Model {
         Ok(self)
     }
 
-    /// Compute full-prefix logits and recurrence deltas, without capturing layers.
+    /// Compute full-prefix logits, recurrence deltas and bounded gate summaries.
     pub fn forward_with_diagnostics(
         &self,
         input: ForwardInput,
@@ -359,7 +367,8 @@ impl Model {
         self.forward_full(input, None, true, None)
     }
 
-    /// Capture selected logical layer activations on a non-autodiff model.
+    /// Capture selected logical layer activations and gate summaries on a
+    /// non-autodiff model.
     pub fn forward_with_capture(
         &self,
         input: ForwardInput,
@@ -451,11 +460,18 @@ impl Model {
         let causal = causal_mask(mask, cache.cache_len(), total - cache.cache_len());
         let h = self.run(x, r, None, |index, layer, x| {
             let block = &self.blocks[layer.physical_block];
-            let mut qkv = block.project(x.clone(), &self.cfg, &angles, None);
+            let (mut qkv, _) = block.project(x.clone(), &self.cfg, &angles, None, false);
             (qkv.k, qkv.v) = cache.append(index, qkv.k, qkv.v, total);
             block
-                .finish(x, &self.cfg, qkv, causal.clone(), false, None)
-                .0
+                .finish(
+                    x,
+                    &self.cfg,
+                    qkv,
+                    causal.clone(),
+                    BlockCapture::default(),
+                    None,
+                )
+                .state
         });
         let logits = self.head(h);
         cache.commit(total, self.token_embd.id);
@@ -498,6 +514,7 @@ impl Model {
         let x = self.embed(token_ids);
         let mut captures = Vec::with_capacity(requested.len());
         let mut deltas = Vec::with_capacity(if diagnostics { r as usize } else { 0 });
+        let mut gate_samples = Vec::new();
         let y = self.run(
             x,
             r,
@@ -505,16 +522,21 @@ impl Model {
             |_, layer, state| {
                 let block = &self.blocks[layer.physical_block];
                 let adapter = adapters.map(|adapters| &adapters.blocks[layer.physical_block]);
-                let qkv = block.project(state.clone(), &self.cfg, &angles, adapter);
                 let selected = request.filter(|_| requested.contains(&layer));
-                let (state, attention) = block.finish(
+                let capture = BlockCapture {
+                    attention: selected.is_some_and(|r| r.want_attention),
+                    gate: diagnostics || selected.is_some(),
+                };
+                let (qkv, attention_gate) =
+                    block.project(state.clone(), &self.cfg, &angles, adapter, capture.gate);
+                let BlockOutput {
                     state,
-                    &self.cfg,
-                    qkv,
-                    mask.clone(),
-                    selected.is_some_and(|r| r.want_attention),
-                    adapter,
-                );
+                    attention,
+                    gate,
+                } = block.finish(state, &self.cfg, qkv, mask.clone(), capture, adapter);
+                if let (Some(attention), Some(mlp)) = (attention_gate, gate) {
+                    gate_samples.push((layer, attention, mlp));
+                }
                 if let Some(request) = selected {
                     captures.push(LayerCapture {
                         layer,
@@ -529,6 +551,7 @@ impl Model {
             logits: self.head(y),
             loop_deltas: deltas,
             captures,
+            gate_summaries: gated_norm::summarize(gate_samples)?,
         })
     }
 

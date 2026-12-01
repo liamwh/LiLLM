@@ -180,7 +180,7 @@ pub enum Group {
     Matrix,
     /// Token embedding and untied output, or the single tied tensor.
     Embedding,
-    /// Norm, bias and scalar parameters.
+    /// Norm gains, low-rank GatedNorm projections, bias and scalar parameters.
     Scale,
     /// Explicit post-training adapter parameters, always AdamW.
     Adapter,
@@ -196,7 +196,7 @@ pub struct OptimizerConfig {
     pub matrix: MatrixOptimizer,
     /// Embedding and output head hyperparameters.
     pub embedding: AdamW,
-    /// Norm, bias and scalar hyperparameters.
+    /// Norm, gate, bias and scalar hyperparameters.
     pub scale: AdamW,
     /// Adapter hyperparameters.
     pub adapter: AdamW,
@@ -360,7 +360,9 @@ impl GroupedOptimizer {
                 group: match spec.kind {
                     ParamKind::AttentionMatrix | ParamKind::MlpMatrix => Group::Matrix,
                     ParamKind::Embedding => Group::Embedding,
-                    ParamKind::NormScale | ParamKind::Scalar => Group::Scale,
+                    ParamKind::NormScale | ParamKind::NormGateMatrix | ParamKind::Scalar => {
+                        Group::Scale
+                    }
                 },
             });
         Self::new(model, config, assignments)
