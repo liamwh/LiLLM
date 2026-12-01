@@ -243,7 +243,7 @@ pub struct TrainStepPayload {
     pub update_norm: Option<f64>,
     /// Global L2 norm of all parameters.
     pub param_norm: Option<f64>,
-    /// Throughput, `processed_tokens / step_wall_s`.
+    /// Valid loss-bearing tokens divided by full step wall seconds.
     pub tokens_per_s: Option<f64>,
     /// Wall-clock duration of the step.
     pub step_wall_ms: Option<u64>,
@@ -251,8 +251,14 @@ pub struct TrainStepPayload {
     pub compute_ms: Option<u64>,
     /// Time spent in the optimiser update.
     pub optimizer_ms: Option<u64>,
-    /// Time spent waiting for data (tokenisation, batching, host-to-device).
+    /// Host time inside Muon orthogonalisation, a subset of optimiser time.
+    pub muon_orthogonalization_ms: Option<u64>,
+    /// Host critical-path data fetch, excluding the budget grant wait.
     pub data_ms: Option<u64>,
+    /// Host critical-path forward/backward interval, not GPU kernel time.
+    pub forward_backward_host_ms: Option<u64>,
+    /// Remainder of step wall after data, forward/backward and optimiser host intervals.
+    pub unclassified_step_ms: Option<u64>,
     /// Wall (whole-machine) electrical energy of the step.
     pub wall_joules: Option<u64>,
     /// Board (GPU) electrical energy of the step.
@@ -261,10 +267,82 @@ pub struct TrainStepPayload {
     pub cost_micro_eur: Option<u64>,
     /// Estimated FLOPs of the step under the documented assumptions.
     pub estimated_flops: Option<f64>,
+    /// Fraction of dense peak FLOPs/s, absent without qualified device and precision.
+    pub estimated_mfu: Option<f64>,
+    /// Why an MFU estimate could not be calculated, absent for legacy steps.
+    pub mfu_unavailable: Option<MfuUnavailableReason>,
+    /// Dense reference peak in FLOPs/s used for the estimate.
+    pub mfu_peak_flops_per_second: Option<u64>,
+    /// Primary source for the precision-specific dense peak.
+    pub mfu_peak_source: Option<String>,
+    /// Whether the estimate exceeded the documented peak, not clamped.
+    pub mfu_exceeds_peak: Option<bool>,
     /// Peak device memory allocated during the step.
     pub peak_vram_bytes: Option<u64>,
     /// Energy source used for this step (`measured`, `estimate`, …).
     pub elapsed_energy_source: Option<String>,
+    /// Exact committed source exposure, absent for legacy or unattested sources.
+    pub exposure: Option<TrainingExposure>,
+}
+
+/// Why a step lacks a model FLOP utilisation estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MfuUnavailableReason {
+    /// No independently qualified dense hardware/precision peak.
+    UnqualifiedPeak,
+    /// No positive elapsed window.
+    EmptyWindow,
+    /// Invalid or absent model FLOP numerator.
+    InvalidFlops,
+}
+
+/// Cumulative training source exposure. Raw positions exclude BOS and EOS.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainingExposure {
+    /// Digest of the eligible training shards.
+    pub shards_sha256: String,
+    /// Eligible source documents.
+    pub eligible_documents: u64,
+    /// Eligible raw next-token positions.
+    pub eligible_raw_targets: u64,
+    /// Eligible original UTF-8 bytes.
+    pub eligible_raw_bytes: u64,
+    /// Source documents entered at least once.
+    pub distinct_documents: u64,
+    /// Raw next-token positions counted once.
+    pub unique_raw_targets: u64,
+    /// Original bytes counted once.
+    pub unique_raw_bytes: Option<u64>,
+    /// Raw next-token positions counted across all passes.
+    pub raw_target_exposures: u64,
+    /// Original bytes counted across all passes.
+    pub raw_byte_exposures: Option<u64>,
+    /// Positions from passes after the first.
+    pub repeated_raw_targets: u64,
+    /// Raw target exposures divided by eligible raw targets.
+    pub effective_token_epochs: f64,
+    /// Zero-based epoch at the next cursor.
+    pub epoch: usize,
+    /// Raw positions already consumed in that epoch.
+    pub epoch_raw_targets: u64,
+    /// Documents entered so far in that epoch.
+    pub epoch_documents: u64,
+    /// Realised counts in train-only bucket order.
+    pub buckets: Vec<ExposureBucket>,
+    /// Number of curriculum buckets open at the next selection.
+    pub open_buckets: Option<u8>,
+    /// Whether curriculum selects uniformly from remaining documents.
+    pub curriculum_uniform: Option<bool>,
+}
+
+/// Committed source coverage in one frozen difficulty bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposureBucket {
+    /// Document starts across counted passes.
+    pub documents_started: u64,
+    /// Raw next-token positions across counted passes.
+    pub raw_targets: u64,
 }
 
 /// Aggregate over a window of consecutive optimiser steps.
@@ -335,6 +413,8 @@ pub struct ValidationPayload {
     pub raw_coverage: Option<RawEvaluationCoverage>,
     /// Committed training work at the evaluation, absent on standalone eval jobs.
     pub training_progress: Option<EvaluationTrainingProgress>,
+    /// Committed training source exposure at this evaluation boundary.
+    pub exposure: Option<TrainingExposure>,
     /// Number of evaluated documents.
     pub documents: Option<u64>,
     /// Share of the split that was evaluated, in percent.
@@ -576,12 +656,21 @@ pub(crate) fn train_step_fixture(optimizer_step: u64) -> TrainStepPayload {
         step_wall_ms: None,
         compute_ms: None,
         optimizer_ms: None,
+        muon_orthogonalization_ms: None,
         data_ms: None,
+        forward_backward_host_ms: None,
+        unclassified_step_ms: None,
         wall_joules: None,
         gpu_joules: None,
         cost_micro_eur: None,
         estimated_flops: None,
+        estimated_mfu: None,
+        mfu_unavailable: None,
+        mfu_peak_flops_per_second: None,
+        mfu_peak_source: None,
+        mfu_exceeds_peak: None,
         peak_vram_bytes: None,
         elapsed_energy_source: None,
+        exposure: None,
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
 use burn::optim::GradientsParams;
@@ -14,6 +15,9 @@ use lillm_core::units::OptimizerStep;
 use serde::{Deserialize, Serialize};
 
 use crate::stability::{self, GradientStats};
+
+mod muon;
+pub use muon::{MuonParent, MuonSlice};
 
 /// Group rate and shrinkage at peak LR. Weight decay is fixed at `peak_decay / peak_lr`.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -97,12 +101,35 @@ pub enum MuonScaling {
     RmsMatched,
 }
 
-/// Versioned Newton–Schulz recipe. The two scaling variants share this polynomial.
+/// Each serialized name identifies a pinned polynomial and normalisation recipe.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Orthogonalization {
-    /// Quintic with coefficients `(3.4445, -4.7750, 2.0315)` [R33].
+    /// Historical serialized name for [`Self::NewtonSchulzFixedV1`].
     QuinticV1,
+    /// Jordan's fixed quintic `(3.4445, -4.7750, 2.0315)` [R33], in FP32.
+    #[serde(rename = "newton_schulz_fixed")]
+    NewtonSchulzFixedV1,
+    /// Amsel et al. [R48] v2 Algorithm 1, using FP32 and an epsilon floor.
+    #[serde(rename = "polar_express")]
+    PolarExpressV1,
+}
+
+/// Logical operator granularity. Only Q, K and V are eligible for head splitting.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MuonSplit {
+    /// Orthogonalise and scale each projection independently.
+    #[default]
+    Projection,
+    /// Orthogonalise and scale each actual Q, K and V head independently.
+    Head,
+}
+
+impl MuonSplit {
+    fn is_projection(&self) -> bool {
+        *self == Self::Projection
+    }
 }
 
 /// Muon with FP32 momentum and a smaller-side Gram matrix.
@@ -117,26 +144,49 @@ pub struct Muon {
     pub nesterov: bool,
     /// Lower bound on the Frobenius normaliser.
     pub epsilon: f64,
-    /// Number of quintic iterations, in `1..=16`.
+    /// Fixed quintic: `1..=16`. Polar Express: prefixes `1..=8` of the v1 table.
     pub iterations: u8,
     /// Polynomial recipe.
     pub orthogonalization: Orthogonalization,
     /// Scaling applied after restoring the storage orientation.
     pub scaling: MuonScaling,
+    /// Logical matrix split, defaulting to one matrix per projection.
+    #[serde(default, skip_serializing_if = "MuonSplit::is_projection")]
+    pub split: MuonSplit,
 }
 
 impl Muon {
     fn validate(self) -> Result<(), OptimError> {
         self.rate.validate()?;
-        if !(0.0..1.0).contains(&self.momentum)
-            || !positive_normal(self.epsilon)
-            || !(1..=16).contains(&self.iterations)
+        if !(0.0..1.0).contains(&self.momentum) || !positive_normal(self.epsilon) {
+            return Err(OptimError::Config("invalid Muon momentum or epsilon"));
+        }
+        if !(1..=muon::coefficients(self.orthogonalization).len())
+            .contains(&usize::from(self.iterations))
         {
-            return Err(OptimError::Config(
-                "invalid Muon momentum, epsilon or iteration count",
-            ));
+            return Err(OptimError::Config(match self.orthogonalization {
+                Orthogonalization::PolarExpressV1 => "Polar Express v1 needs 1..=8 iterations",
+                Orthogonalization::QuinticV1 | Orthogonalization::NewtonSchulzFixedV1 => {
+                    "fixed Newton–Schulz needs 1..=16 iterations"
+                }
+            }));
         }
         Ok(())
+    }
+
+    /// Qwen3.8-Next [R47] §3.1 starting candidate, with caller-selected rate
+    /// and decay. Uses LiLLM's FP32 momentum convention and Polar Express v1.
+    pub fn qwen_style(rate: Rate) -> Self {
+        Self {
+            rate,
+            momentum: 0.95,
+            nesterov: true,
+            epsilon: 1e-14,
+            iterations: 8,
+            orthogonalization: Orthogonalization::PolarExpressV1,
+            scaling: MuonScaling::RmsMatched,
+            split: MuonSplit::Projection,
+        }
     }
 }
 
@@ -153,6 +203,7 @@ impl Default for Muon {
             iterations: 5,
             orthogonalization: Orthogonalization::QuinticV1,
             scaling: MuonScaling::Standard,
+            split: MuonSplit::Projection,
         }
     }
 }
@@ -252,6 +303,20 @@ impl MatrixOptimizer {
     }
 }
 
+impl OptimizerConfig {
+    /// Only the historical projection recipe had no explicit logical plan.
+    fn implicit_muon_layout(self) -> bool {
+        matches!(
+            self.matrix,
+            MatrixOptimizer::Muon(Muon {
+                orthogonalization: Orthogonalization::QuinticV1,
+                split: MuonSplit::Projection,
+                ..
+            })
+        )
+    }
+}
+
 /// An assignment references one unique live parameter by its Burn module path.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -304,6 +369,9 @@ pub struct UpdateStats {
     pub update_rms: f64,
     /// Rate and decay by active group.
     pub group_rates: BTreeMap<Group, GroupRate>,
+    /// Host wall time in Muon orthogonalisation, excluding any added device
+    /// wait. Asynchronous backends report submission, not GPU kernel time.
+    pub muon_orthogonalization: Duration,
 }
 
 /// A configuration, gradient, weight or state cannot be used safely.
@@ -345,6 +413,8 @@ pub struct GroupedOptimizer {
     config: OptimizerConfig,
     membership: Vec<Membership>,
     index: HashMap<ParamId, usize>,
+    muon_layout: Vec<MuonParent>,
+    muon_by_member: Vec<Option<usize>>,
     slots: HashMap<ParamId, Slot>,
 }
 
@@ -358,24 +428,33 @@ struct LiveParam {
 impl GroupedOptimizer {
     /// Assign all unique dense or Loop parameters by their architectural roles.
     pub fn for_model(model: &Model, config: OptimizerConfig) -> Result<Self, OptimError> {
-        let assignments = parameter_layout(model.config())
-            .map_err(|error| OptimError::Membership(error.to_string()))?
-            .into_iter()
-            .map(|spec| Assignment {
+        let parameters = parameter_layout(model.config())
+            .map_err(|error| OptimError::Membership(error.to_string()))?;
+        let mut assignments = Vec::with_capacity(parameters.len());
+        let mut layout = Vec::new();
+        for spec in parameters {
+            let group = match spec.kind {
+                ParamKind::AttentionMatrix | ParamKind::MlpMatrix | ParamKind::NgramProjection => {
+                    Group::Matrix
+                }
+                ParamKind::Embedding => Group::Embedding,
+                ParamKind::NgramTable => Group::NgramTable,
+                ParamKind::NormScale | ParamKind::NormGateMatrix | ParamKind::Scalar => {
+                    Group::Scale
+                }
+            };
+            if group == Group::Matrix
+                && let MatrixOptimizer::Muon(cfg) = config.matrix
+            {
+                layout.push(MuonParent::for_spec(&spec, cfg.split)?);
+            }
+            assignments.push(Assignment {
                 name: spec.name,
                 aliases: spec.aliases,
-                group: match spec.kind {
-                    ParamKind::AttentionMatrix
-                    | ParamKind::MlpMatrix
-                    | ParamKind::NgramProjection => Group::Matrix,
-                    ParamKind::Embedding => Group::Embedding,
-                    ParamKind::NgramTable => Group::NgramTable,
-                    ParamKind::NormScale | ParamKind::NormGateMatrix | ParamKind::Scalar => {
-                        Group::Scale
-                    }
-                },
+                group,
             });
-        Self::new(model, config, assignments)
+        }
+        Self::new_with_muon_layout(model, config, assignments, layout)
     }
 
     /// Assign every unique floating parameter explicitly. Frozen entries must
@@ -384,6 +463,27 @@ impl GroupedOptimizer {
         model: &M,
         config: OptimizerConfig,
         assignments: impl IntoIterator<Item = Assignment>,
+    ) -> Result<Self, OptimError> {
+        Self::build(model, config, assignments, None)
+    }
+
+    /// Assign every parameter and explicitly partition every Muon parent.
+    /// Use this for fused storage or for a custom module with Q/K/V head metadata.
+    /// The caller defines logical IDs; parents are canonicalised by storage path.
+    pub fn new_with_muon_layout<M: Module>(
+        model: &M,
+        config: OptimizerConfig,
+        assignments: impl IntoIterator<Item = Assignment>,
+        muon_layout: Vec<MuonParent>,
+    ) -> Result<Self, OptimError> {
+        Self::build(model, config, assignments, Some(muon_layout))
+    }
+
+    fn build<M: Module>(
+        model: &M,
+        config: OptimizerConfig,
+        assignments: impl IntoIterator<Item = Assignment>,
+        muon_layout: Option<Vec<MuonParent>>,
     ) -> Result<Self, OptimError> {
         config.validate()?;
         #[derive(Default)]
@@ -460,10 +560,33 @@ impl GroupedOptimizer {
                 "optimiser needs at least one trainable parameter",
             ));
         }
+        let mut muon_layout = match muon_layout {
+            Some(layout) => layout,
+            None => muon::unfused_layout(config, &membership)?,
+        };
+        muon_layout.sort_unstable_by(|a, b| a.parameter.cmp(&b.parameter));
+        muon::validate_layout(config, &membership, &muon_layout)?;
+        let mut muon_index = 0;
+        let muon_by_member = if muon_layout.is_empty() {
+            Vec::new()
+        } else {
+            membership
+                .iter()
+                .map(|member| {
+                    (member.assignment.group == Group::Matrix).then(|| {
+                        let index = muon_index;
+                        muon_index += 1;
+                        index
+                    })
+                })
+                .collect()
+        };
         Ok(Self {
             config,
             membership,
             index,
+            muon_layout,
+            muon_by_member,
             slots: HashMap::new(),
         })
     }
@@ -471,6 +594,30 @@ impl GroupedOptimizer {
     /// Canonical path-sorted membership; aliases do not allocate slots.
     pub fn membership(&self) -> &[Membership] {
         &self.membership
+    }
+
+    /// Path-sorted Muon parents, with logical slices in output-axis order.
+    pub fn muon_layout(&self) -> &[MuonParent] {
+        &self.muon_layout
+    }
+
+    pub(crate) fn validate_checkpoint_layout(
+        config: OptimizerConfig,
+        membership: &[Membership],
+        layout: &[MuonParent],
+    ) -> Result<(), OptimError> {
+        config.validate()?;
+        if layout.is_empty() && config.implicit_muon_layout() {
+            return Ok(());
+        }
+        muon::validate_layout(config, membership, layout)
+    }
+
+    pub(crate) fn matches_checkpoint_layout(&self, layout: &[MuonParent]) -> bool {
+        self.muon_layout.as_slice() == layout
+            || (layout.is_empty()
+                && self.config.implicit_muon_layout()
+                && self.muon_layout.iter().all(MuonParent::is_whole_projection))
     }
 
     /// The recipe used for all updates and state restoration.
@@ -507,6 +654,7 @@ impl GroupedOptimizer {
             checks: None,
             elements: 0,
             group_rates: BTreeMap::new(),
+            muon_orthogonalization: Duration::ZERO,
             error: None,
         };
         let next_model = model.clone().map(&mut update);
@@ -528,6 +676,7 @@ impl GroupedOptimizer {
         };
         let update_rms = update_l2 / (update.elements as f64).sqrt();
         let group_rates = update.group_rates;
+        let muon_orthogonalization = update.muon_orthogonalization;
         self.slots.extend(update.slots);
         Ok((
             next_model,
@@ -537,6 +686,7 @@ impl GroupedOptimizer {
                 update_l2,
                 update_rms,
                 group_rates,
+                muon_orthogonalization,
             },
         ))
     }
@@ -669,6 +819,7 @@ struct Update<'a> {
     checks: Option<UpdateChecks>,
     elements: usize,
     group_rates: BTreeMap<Group, GroupRate>,
+    muon_orthogonalization: Duration,
     error: Option<OptimError>,
 }
 
@@ -704,15 +855,20 @@ impl Update<'_> {
         let rate = algorithm.rate();
         let lr = self.multiplier * rate.peak_lr;
         let delta = self.multiplier * rate.peak_decay;
-        let (updated, slot) = update_parameter(
+        let (updated, slot, orthogonalization) = update_parameter(
             algorithm,
             weights.clone(),
             gradient.reshape(weights.dims()),
             self.optim.slots.get(&id),
-            &member.shape,
-            lr,
-            delta,
+            self.optim
+                .muon_by_member
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|i| &self.optim.muon_layout[i]),
+            (lr, delta),
         )?;
+        self.muon_orthogonalization += orthogonalization;
         self.elements = self
             .elements
             .checked_add(weights.dims()[0])
@@ -823,22 +979,21 @@ impl UpdateChecks {
 }
 
 /// AdamW: corrected first and second EMA with bias correction outside state;
-/// Muon: `M = mu*M + g`, optionally `U = g + mu*M`, then quintic NS.
+/// Muon: `M = mu*M + g`, optionally `U = g + mu*M`, then project each logical slice.
 /// Both apply decoupled shrinkage to the old weights, never to the gradient.
 fn update_parameter(
     algorithm: MatrixOptimizer,
     weights: Tensor<1>,
     gradient: Tensor<1>,
     old: Option<&Slot>,
-    shape: &[usize],
-    lr: f64,
-    delta: f64,
-) -> Result<(Tensor<1>, Slot), OptimError> {
+    parent: Option<&MuonParent>,
+    (lr, delta): (f64, f64),
+) -> Result<(Tensor<1>, Slot, Duration), OptimError> {
     let step = old
         .map_or(OptimizerStep::ZERO, |s| s.step)
         .checked_next()
         .ok_or(OptimError::StepOverflow)?;
-    let (direction, first, second) = match algorithm {
+    let (direction, first, second, orthogonalization) = match algorithm {
         MatrixOptimizer::AdamW(cfg) => {
             let first = gradient.clone() * (1.0 - cfg.beta1);
             let first = match old {
@@ -853,12 +1008,10 @@ fn update_parameter(
             let mh = first.clone() / (1.0 - cfg.beta1.powf(step.get() as f64));
             let vh = second.clone() / (1.0 - cfg.beta2.powf(step.get() as f64));
             let direction = mh / (vh.sqrt() + cfg.epsilon);
-            (direction, first, Some(second))
+            (direction, first, Some(second), Duration::ZERO)
         }
         MatrixOptimizer::Muon(cfg) => {
-            let [rows, cols] = *shape else {
-                return Err(OptimError::Config("Muon requires [out,in] matrices"));
-            };
+            let parent = parent.ok_or(OptimError::Config("Muon matrix has no logical layout"))?;
             let first = match old {
                 Some(old) => old.first.clone() * cfg.momentum + gradient.clone(),
                 None => gradient.clone(),
@@ -868,13 +1021,8 @@ fn update_parameter(
             } else {
                 first.clone()
             };
-            let scale = match cfg.scaling {
-                MuonScaling::Standard => (rows as f64 / cols as f64).max(1.0).sqrt(),
-                MuonScaling::RmsMatched => 0.2 * (rows.max(cols) as f64).sqrt(),
-            };
-            let direction =
-                orthogonalize(direction.reshape([rows, cols]), cfg).reshape(first.dims()) * scale;
-            (direction, first, None)
+            let (direction, elapsed) = parent.direction(direction, cfg);
+            (direction, first, None, elapsed)
         }
     };
     Ok((
@@ -884,36 +1032,8 @@ fn update_parameter(
             first,
             second,
         },
+        orthogonalization,
     ))
-}
-
-/// Approximate polar factor by `X <- aX + (bA+cA²)X`, `A = XXᵀ` [R33].
-/// Normalise using max-absolute prescaling to avoid squaring extreme inputs;
-/// zeros stay zero without a branch/readback. Transpose tall inputs so the
-/// Gram matrix is formed over the smaller axis. All matrix ops stay on device.
-fn orthogonalize(mut x: Tensor<2>, cfg: Muon) -> Tensor<2> {
-    let [rows, cols] = x.dims();
-    let transposed = rows > cols;
-    if transposed {
-        x = x.transpose();
-    }
-    let scale = x.clone().abs().max().clamp_min(cfg.epsilon);
-    x = x / scale.clone().reshape([1, 1]);
-    let norm = x.clone().square().sum().sqrt();
-    let lower = scale.recip() * cfg.epsilon;
-    let norm = norm
-        .clone()
-        .mask_where(norm.clone().lower(lower.clone()), lower);
-    x = x / norm.reshape([1, 1]);
-    let (a, b, c) = match cfg.orthogonalization {
-        Orthogonalization::QuinticV1 => (3.4445, -4.7750, 2.0315),
-    };
-    for _ in 0..cfg.iterations {
-        let gram = x.clone().matmul(x.clone().transpose());
-        let polynomial = gram.clone() * b + gram.clone().matmul(gram) * c;
-        x = x.clone() * a + polynomial.matmul(x);
-    }
-    if transposed { x.transpose() } else { x }
 }
 
 #[cfg(test)]

@@ -226,15 +226,25 @@ async fn run(cli: Cli) -> Result<()> {
             &db.jobs().request_cancel(id, "cancelled from CLI").await?,
             compact,
         ),
-        Command::Data(Data::Inspect { id, tokenizer }) => {
+        Command::Data(Data::Inspect {
+            id,
+            tokenizer,
+            difficulty_buckets,
+        }) => {
             let record = registry
                 .get_dataset(id)
                 .await?
                 .ok_or_else(|| eyre!("dataset {id} not found"))?;
             if let Some(tokenizer) = tokenizer {
-                let prepared = train_jobs::inspect_prepared(&home, &registry, id, tokenizer)
-                    .await
-                    .map_err(|error| eyre!("inspect prepared dataset: {error}"))?;
+                let prepared = train_jobs::inspect_prepared(
+                    &home,
+                    &registry,
+                    id,
+                    tokenizer,
+                    difficulty_buckets,
+                )
+                .await
+                .map_err(|error| eyre!("inspect prepared dataset: {error}"))?;
                 print(&json!({"dataset": record, "prepared": prepared}), compact)
             } else {
                 print(&record, compact)
@@ -272,6 +282,7 @@ async fn run(cli: Cli) -> Result<()> {
             seq_len,
             max_doc_tokens,
             max_documents,
+            difficulty_buckets,
             submission,
         }) => {
             submit(
@@ -283,6 +294,7 @@ async fn run(cli: Cli) -> Result<()> {
                     seq_len,
                     max_doc_tokens,
                     max_documents,
+                    difficulty_buckets,
                 },
                 submission,
                 compact,

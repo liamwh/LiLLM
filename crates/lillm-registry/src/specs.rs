@@ -107,6 +107,9 @@ pub enum JobSpec {
         max_doc_tokens: u32,
         /// Budget-limited subset (document count from the training split).
         max_documents: Option<u64>,
+        /// Fit these many immutable difficulty buckets on the eligible training prefix.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        difficulty_buckets: Option<std::num::NonZeroU8>,
     },
     /// Train a byte-level BPE tokenizer on the training split only.
     TrainTokenizer {
@@ -453,6 +456,7 @@ mod tests {
                 seq_len: 8,
                 max_doc_tokens: 8,
                 max_documents: None,
+                difficulty_buckets: std::num::NonZeroU8::new(4),
             },
             JobSpec::TrainTokenizer {
                 dataset_id: "d".into(),

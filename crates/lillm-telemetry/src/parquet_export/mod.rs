@@ -2,7 +2,7 @@
 //! row A22).
 //!
 //! JSONL is canonical; the Parquet file is a regenerable derived artefact
-//! with the current typed schema `lillm.events.v2` ([`arrow_schema`]).
+//! with the current typed schema `lillm.events.v3` ([`arrow_schema`]).
 //! Nothing here writes to the source logs.
 //!
 //! # Behaviour
@@ -68,10 +68,10 @@ use crate::jsonl::{ExportSnapshot, JsonlError};
 pub use schema::{Row, arrow_schema, arrow_schema_json, row_at};
 
 /// Schema version of the export (manifest layout and Arrow schema).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Revision of the exporter logic, recorded in the manifest and footer.
-pub const EXPORTER_REVISION: &str = "3";
+pub const EXPORTER_REVISION: &str = "4";
 
 /// Batch/row-group bound used when a request leaves `max_batch_rows` at `0`.
 pub const DEFAULT_MAX_BATCH_ROWS: usize = 8192;
@@ -1015,6 +1015,9 @@ mod tests {
                 payload.micro_step = Some(step % 4);
                 payload.cost_micro_eur = Some(1_234_567 + step);
                 payload.wall_joules = Some(step * 7);
+                payload.forward_backward_host_ms = Some(8 + step);
+                payload.mfu_unavailable =
+                    Some(crate::events::MfuUnavailableReason::UnqualifiedPeak);
             }
             log.append(EventKind::TrainStep, &payload, &clock).unwrap();
             clock.advance_ms(10);
@@ -1057,7 +1060,7 @@ mod tests {
             std::fs::metadata(&outcome.parquet_path).unwrap().len()
         );
         assert_eq!(manifest.arrow_schema_json, arrow_schema_json());
-        assert_eq!(manifest.arrow_schema_json["name"], "lillm.events.v2");
+        assert_eq!(manifest.arrow_schema_json["name"], "lillm.events.v3");
         let src = &manifest.sources[0];
         assert_eq!(
             (src.inclusive_watermark, src.records, src.is_active_snapshot),
@@ -1178,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_snapshot_remains_readable_without_new_evidence_columns() {
+    fn older_snapshots_remain_readable_without_new_timing_columns() {
         use parquet::basic::ZstdLevel;
         use parquet::file::{metadata::KeyValue, properties::WriterProperties};
 
@@ -1195,42 +1198,48 @@ mod tests {
         rows.push(Row::from_event(StreamKind::Metrics, &event, 0).unwrap());
         let batch = rows.take_batch(arrow_schema()).unwrap();
 
-        let name = "lillm.events.v1";
-        let legacy = schema::schema_by_name(name).unwrap();
-        let payload = batch.num_columns() - 1;
-        let keep = legacy.fields().len() - 1;
-        let columns = batch.columns()[..keep]
-            .iter()
-            .chain([batch.column(payload)])
-            .cloned()
-            .collect();
-        let batch = RecordBatch::try_new(legacy.clone(), columns).unwrap();
-        let parquet = dir.path().join("legacy.parquet");
-        let properties = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
-            .set_key_value_metadata(Some(vec![KeyValue::new(
-                "lillm.schema".into(),
-                name.to_owned(),
-            )]))
-            .build();
-        let mut writer =
-            ArrowWriter::try_new(File::create(&parquet).unwrap(), legacy, Some(properties))
-                .unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
+        for name in ["lillm.events.v1", "lillm.events.v2"] {
+            let legacy = schema::schema_by_name(name).unwrap();
+            let payload = batch.num_columns() - 1;
+            let keep = legacy.fields().len() - 1;
+            let columns = batch.columns()[..keep]
+                .iter()
+                .chain([batch.column(payload)])
+                .cloned()
+                .collect();
+            let legacy_batch = RecordBatch::try_new(legacy.clone(), columns).unwrap();
+            let parquet = dir.path().join(format!("{name}.parquet"));
+            let properties = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    "lillm.schema".into(),
+                    name.to_owned(),
+                )]))
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(File::create(&parquet).unwrap(), legacy, Some(properties))
+                    .unwrap();
+            writer.write(&legacy_batch).unwrap();
+            writer.close().unwrap();
 
-        let report = read_back(&parquet).unwrap();
-        assert_eq!(report.rows, 1);
-        assert!(
-            report.first_rows_check,
-            "legacy identity and tagged payload remain valid"
-        );
-        let decoded = read_rows(&parquet);
-        assert_eq!(
-            decoded[0].metric("cost_micro_eur"),
-            Some(&MetricValue::UInt64(1_234_567))
-        );
-        assert_eq!(decoded[0].metric("raw_coverage_sha256"), None);
+            let report = read_back(&parquet).unwrap();
+            assert_eq!(report.rows, 1, "{name} retains its single event");
+            assert!(
+                report.first_rows_check,
+                "{name} retains identity and payload"
+            );
+            let decoded = read_rows(&parquet);
+            assert_eq!(
+                decoded[0].metric("cost_micro_eur"),
+                Some(&MetricValue::UInt64(1_234_567)),
+                "{name} preserves the original exact cost",
+            );
+            assert_eq!(
+                decoded[0].metric("forward_backward_host_ms"),
+                None,
+                "{name} must not invent timing"
+            );
+        }
     }
 
     #[test]
@@ -1283,17 +1292,38 @@ mod tests {
         assert_eq!(keys[5].0, run_b.run_id.to_string());
         assert_eq!(keys[10].3, 6);
         // Schema evolution: older records lack the newer optional fields.
-        for row in &rows[..5] {
+        for (i, row) in rows[..5].iter().enumerate() {
             assert!(row.metric("micro_step").is_some());
             assert!(
                 matches!(row.metric("cost_micro_eur"), Some(MetricValue::UInt64(v)) if *v >= 1_234_567)
             );
             assert!(row.metric("wall_joules").is_some());
+            assert_eq!(
+                row.metric("forward_backward_host_ms"),
+                Some(&MetricValue::UInt64(8 + i as u64)),
+                "host timing must round-trip as an integer, not kernel time"
+            );
+            assert_eq!(
+                row.metric("mfu_unavailable"),
+                Some(&MetricValue::Utf8("unqualified_peak".into())),
+                "unqualified hardware must have an explicit reason"
+            );
+            assert_eq!(
+                row.metric("estimated_mfu"),
+                None,
+                "no estimate without a peak"
+            );
         }
         for row in &rows[5..] {
             assert_eq!(row.metric("micro_step"), None);
             assert_eq!(row.metric("cost_micro_eur"), None);
             assert_eq!(row.metric("wall_joules"), None);
+            assert_eq!(
+                row.metric("forward_backward_host_ms"),
+                None,
+                "legacy field is null"
+            );
+            assert_eq!(row.metric("mfu_unavailable"), None, "legacy reason is null");
             assert!(row.metric("optimizer_step").is_some());
         }
         let labels: Vec<&str> = outcome
@@ -1341,6 +1371,7 @@ mod tests {
                         valid_tokens: 9_007_199_254_740_993,
                         estimated_model_flops: 123.5,
                     }),
+                    exposure: None,
                     documents: Some(4),
                     coverage_pct: None,
                     samples_per_second: None,

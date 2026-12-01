@@ -180,6 +180,9 @@ enum JobInputSpec {
         seq_len: u32,
         max_doc_tokens: u32,
         max_documents: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schema(value_type = Option<u8>, minimum = 1)]
+        difficulty_buckets: Option<std::num::NonZeroU8>,
     },
     TrainTokenizer {
         dataset_id: String,
@@ -299,6 +302,7 @@ mod tests {
                 seq_len: 8,
                 max_doc_tokens: 8,
                 max_documents: None,
+                difficulty_buckets: std::num::NonZeroU8::new(4),
             },
             JobSpec::TrainTokenizer {
                 dataset_id: "d".into(),

@@ -1,11 +1,11 @@
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU8, NonZeroUsize};
 use std::path::Path;
 
 use lillm_core::{config::ModelConfig, registry::count_unique_parameters};
 use lillm_data::dataset::Split;
 use lillm_registry::specs::DeviceSelection;
 use lillm_registry::{JobKind, JobStatus, ModelConfigRecord, Registry, RunRecord};
-use lillm_train::config::DataIdentity;
+use lillm_train::config::{DataIdentity, Sha256Digest};
 use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -20,6 +20,15 @@ pub(crate) struct PreparedInputs {
     train: DataIdentity,
     validation: DataIdentity,
     test: DataIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    difficulty: Option<DifficultyPreview>,
+}
+
+#[derive(Serialize)]
+struct DifficultyPreview {
+    sha256: Sha256Digest,
+    #[serde(flatten)]
+    metadata: lillm_data::curriculum::DifficultyMetadata,
 }
 
 /// Resolve the exact digests a recipe must bind, without running a job.
@@ -28,6 +37,7 @@ pub(crate) async fn inspect_prepared(
     registry: &Registry<'_>,
     dataset: Uuid,
     tokenizer: Uuid,
+    difficulty_buckets: Option<NonZeroU8>,
 ) -> Result<PreparedInputs> {
     let prepared = Prepared::open(home, registry, dataset, tokenizer).await?;
     Ok(PreparedInputs {
@@ -36,6 +46,15 @@ pub(crate) async fn inspect_prepared(
         train: prepared.identity(Split::Train)?,
         validation: prepared.identity(Split::Validation)?,
         test: prepared.identity(Split::Test)?,
+        difficulty: difficulty_buckets
+            .map(|buckets| -> Result<_> {
+                let scores = prepared.difficulty(buckets)?;
+                Ok(DifficultyPreview {
+                    sha256: scores.digest().into(),
+                    metadata: scores.metadata().clone(),
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -50,15 +69,8 @@ pub(crate) async fn create_pretrain_run(
 ) -> Result<RunRecord> {
     let config = inputs::training_recipe(&config_toml, DeviceSelection::Cpu)?;
     let prepared = Prepared::open(home, registry, dataset_id, tokenizer_id).await?;
+    prepared.training_source(&config, NonZeroUsize::MIN)?;
     let model = config.model;
-    prepared.source(
-        &model,
-        config.data,
-        Split::Train,
-        config.micro_batch_rows,
-        config.seeds.weights,
-        NonZeroUsize::MIN,
-    )?;
     if let Some(validation) = config.validation {
         prepared.source(
             &model,

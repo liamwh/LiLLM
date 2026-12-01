@@ -146,6 +146,7 @@ fn recipe(prepared: &Value) -> TrainConfig {
     TrainConfig {
         model,
         data: serde_json::from_value(prepared["train"].clone()).unwrap(),
+        sampling: None,
         seeds: Seeds {
             weights: 9,
             depth: 42,
@@ -318,6 +319,11 @@ async fn ngram_memory_resumes_with_exact_table_and_optimizer_state() {
 }
 
 #[tokio::test]
+async fn curriculum_worker_counts_two_complete_epochs() {
+    exercise_training(Fixture::Curriculum).await;
+}
+
+#[tokio::test]
 async fn metrics_snapshot_preserves_single_and_multi_run_jsonl() {
     exercise_training(Fixture::Metrics).await;
 }
@@ -341,6 +347,7 @@ enum Fixture {
     WidenedResidualResume,
     Ngram,
     NgramResume,
+    Curriculum,
     Metrics,
     Resume,
     PostTraining,
@@ -361,6 +368,7 @@ async fn exercise_training(fixture: Fixture) {
     );
     let qwen = matches!(fixture, Fixture::ExternalExports);
     let post_training = matches!(fixture, Fixture::PostTraining);
+    let curriculum = matches!(fixture, Fixture::Curriculum);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let _: Value = cli(home, &["init"]);
@@ -452,14 +460,69 @@ async fn exercise_training(fixture: Fixture) {
             "--max-doc-tokens",
             "1024",
             "--max-documents",
-            "1",
+            if curriculum { "3" } else { "1" },
         ],
     );
+    if curriculum {
+        job(
+            home,
+            &[
+                "data",
+                "prepare",
+                "--dataset",
+                &dataset,
+                "--tokenizer",
+                &tokenizer,
+                "--seq-len",
+                "16",
+                "--max-doc-tokens",
+                "1024",
+                "--max-documents",
+                "3",
+                "--difficulty-buckets",
+                "4",
+            ],
+        );
+    }
     let data: Value = cli(
         home,
         &["data", "inspect", &dataset, "--tokenizer", &tokenizer],
     );
     let mut recipe = recipe(&data["prepared"]);
+    if curriculum {
+        let data: Value = cli(
+            home,
+            &[
+                "data",
+                "inspect",
+                &dataset,
+                "--tokenizer",
+                &tokenizer,
+                "--difficulty-buckets",
+                "4",
+            ],
+        );
+        let fit = &data["prepared"]["difficulty"];
+        assert_eq!(
+            fit["documents"], 3,
+            "difficulty must only fit the eligible training prefix"
+        );
+        assert_eq!(
+            fit["split"], "train",
+            "held-out documents cannot enter difficulty fitting"
+        );
+        recipe.sampling = Some(lillm_train::config::SamplingConfig {
+            max_epochs: NonZeroUsize::new(2),
+            fixed_windows: true,
+            curriculum: Some(lillm_train::config::CurriculumConfig {
+                buckets: std::num::NonZeroU8::new(4).unwrap(),
+                scores_sha256: serde_json::from_value(fit["sha256"].clone()).unwrap(),
+                warmup_raw_targets: NonZeroU64::new(32).unwrap(),
+            }),
+        });
+        recipe.micro_batch_rows = NonZeroU64::new(32).unwrap();
+        recipe.limits.max_steps = OptimizerStep::new(8);
+    }
     if post_training {
         let mut model = serde_json::to_value(&recipe.model).unwrap();
         model["shape"]["context_length"] = json!(192);
@@ -536,6 +599,61 @@ async fn exercise_training(fixture: Fixture) {
     let run: RunRecord = cli(home, &["run", "status", &run_id]);
     assert_eq!(run.status, JobStatus::Completed);
     assert_eq!(run.attempt_count, 1);
+    if curriculum {
+        let summary = run.summary_json.unwrap();
+        let exposure = &summary["exposure"];
+        assert_eq!(
+            summary["stop_reason"], "data_exhausted",
+            "the epoch cap must stop this run"
+        );
+        assert_eq!(
+            exposure["epoch"], 2,
+            "two full epochs, not a fresh pass at transition"
+        );
+        assert_eq!(
+            exposure["distinct_documents"], 3,
+            "no held-out or excluded documents"
+        );
+        assert_eq!(
+            exposure["unique_raw_targets"], exposure["eligible_raw_targets"],
+            "all eligible targets visited"
+        );
+        assert_eq!(
+            exposure["repeated_raw_targets"], exposure["unique_raw_targets"],
+            "every raw target repeats exactly once"
+        );
+        assert_eq!(
+            exposure["unique_raw_bytes"], exposure["eligible_raw_bytes"],
+            "raw byte denominator is exact"
+        );
+        assert_eq!(
+            exposure["raw_byte_exposures"],
+            exposure["eligible_raw_bytes"].as_u64().unwrap() * 2,
+            "two passes over the original bytes"
+        );
+        let observations = attempt_events(home, &training, "metrics");
+        let validation = observations
+            .iter()
+            .rfind(|row| row.kind == EventKind::Validation)
+            .unwrap();
+        let payload: ValidationPayload =
+            serde_json::from_value(validation.payload.clone()).unwrap();
+        let observed = payload.exposure.unwrap();
+        assert_eq!(
+            observed.effective_token_epochs, 2.0,
+            "terminal validation binds final coverage"
+        );
+        assert_eq!(
+            observed
+                .buckets
+                .iter()
+                .map(|bucket| bucket.documents_started)
+                .sum::<u64>(),
+            6,
+            "realised histogram includes both passes"
+        );
+        return;
+    }
     let checkpoint = db
         .registry()
         .get_checkpoint(run.last_checkpoint_id.unwrap())
@@ -568,6 +686,36 @@ async fn exercise_training(fixture: Fixture) {
         "same training inputs at start and finish: {before:?} -> {after:?}"
     );
     let events = attempt_events(home, &training, "metrics");
+    let first_update: TrainStepPayload = serde_json::from_value(
+        events
+            .iter()
+            .find(|row| row.kind == EventKind::TrainStep)
+            .unwrap()
+            .payload
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        first_update.mfu_unavailable,
+        Some(lillm_telemetry::events::MfuUnavailableReason::UnqualifiedPeak)
+    );
+    assert_eq!(
+        first_update.estimated_mfu, None,
+        "CPU must not report a GPU peak"
+    );
+    let measured = first_update.forward_backward_host_ms.unwrap()
+        + first_update.optimizer_ms.unwrap()
+        + first_update.data_ms.unwrap()
+        + first_update.unclassified_step_ms.unwrap();
+    let rounding_gap = first_update
+        .step_wall_ms
+        .unwrap()
+        .checked_sub(measured)
+        .unwrap();
+    assert!(
+        rounding_gap <= 3,
+        "the only step wall gap is millisecond rounding"
+    );
     if matches!(fixture, Fixture::GatedNorm | Fixture::WidenedResidual) {
         check_gates(
             &events,
@@ -706,6 +854,7 @@ async fn exercise_training(fixture: Fixture) {
         | Fixture::Resume
         | Fixture::WidenedResidualResume
         | Fixture::NgramResume
+        | Fixture::Curriculum
         | Fixture::PostTraining => {}
     }
     let status = ledger.status().await.unwrap();

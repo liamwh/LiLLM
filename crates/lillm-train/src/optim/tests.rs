@@ -5,6 +5,8 @@ use proptest::prelude::*;
 
 use super::*;
 
+mod semantic;
+
 fn tensor(values: &[f64]) -> Tensor<1> {
     Tensor::from_data(
         TensorData::new(values.iter().map(|&v| v as f32).collect(), [values.len()]),
@@ -67,11 +69,10 @@ fn adamw_vector_keeps_bias_correction_and_decay_separate() {
             weights,
             tensor(&g),
             slot.as_ref(),
-            &[2, 2],
-            lr,
-            delta,
+            None,
+            (lr, delta),
         )
-        .map(|(weight, slot)| (weight, Some(slot)))
+        .map(|(weight, slot, _)| (weight, Some(slot)))
         .unwrap();
         for j in 0..4 {
             m[j] += (g[j] - m[j]) * (1.0 - cfg.beta1);
@@ -128,6 +129,7 @@ fn muon_parity(rows: usize, cols: usize, initial: Vec<f64>, scaling: MuonScaling
         momentum: 0.6,
         ..Muon::default()
     };
+    let parent = MuonParent::whole("weight", [rows, cols]);
     let mut weight = vec![0.27; rows * cols];
     let mut momentum = vec![0.0; rows * cols];
     let mut actual = tensor(&weight);
@@ -141,11 +143,10 @@ fn muon_parity(rows: usize, cols: usize, initial: Vec<f64>, scaling: MuonScaling
             actual,
             tensor(&grad),
             slot.as_ref(),
-            &[rows, cols],
-            lr,
-            decay,
+            Some(&parent),
+            (lr, decay),
         )
-        .map(|(weight, slot)| (weight, Some(slot)))
+        .map(|(weight, slot, _)| (weight, Some(slot)))
         .unwrap();
         let mut direction = Vec::new();
         for (m, g) in momentum.iter_mut().zip(grad) {

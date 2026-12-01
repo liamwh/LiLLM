@@ -30,9 +30,8 @@ use crate::events::{
 };
 
 /// Name of the Arrow schema, also stored as schema metadata.
-pub const SCHEMA_NAME: &str = "lillm.events.v2";
-const LEGACY_SCHEMA_NAME: &str = "lillm.events.v1";
-const LEGACY_METRIC_COUNT: usize = 34;
+pub const SCHEMA_NAME: &str = "lillm.events.v3";
+const LEGACY_SCHEMAS: [(&str, usize); 2] = [("lillm.events.v1", 34), ("lillm.events.v2", 38)];
 
 /// Identity column names in order.
 pub const IDENTITY_COLUMNS: [&str; 8] = [
@@ -66,14 +65,13 @@ pub fn arrow_schema() -> SchemaRef {
 }
 
 pub(super) fn schema_by_name(name: &str) -> Option<SchemaRef> {
-    match name {
-        SCHEMA_NAME => Some(arrow_schema()),
-        LEGACY_SCHEMA_NAME => Some(event_schema(
-            LEGACY_SCHEMA_NAME,
-            &METRIC_COLUMNS[..LEGACY_METRIC_COUNT],
-        )),
-        _ => None,
+    if name == SCHEMA_NAME {
+        return Some(arrow_schema());
     }
+    LEGACY_SCHEMAS
+        .iter()
+        .find(|(legacy_name, _)| *legacy_name == name)
+        .map(|&(_, count)| event_schema(name, &METRIC_COLUMNS[..count]))
 }
 
 fn event_schema(name: &str, metrics: &[crate::events::MetricColumn]) -> SchemaRef {
@@ -96,7 +94,7 @@ fn event_schema(name: &str, metrics: &[crate::events::MetricColumn]) -> SchemaRe
 }
 
 /// Plain-JSON description of the schema stored in the export manifest:
-/// `{"name": "lillm.events.v2", "fields": [{"name", "type", "nullable"}…]}`.
+/// `{"name": "lillm.events.v3", "fields": [{"name", "type", "nullable"}…]}`.
 pub fn arrow_schema_json() -> serde_json::Value {
     let schema = arrow_schema();
     let fields: Vec<serde_json::Value> = schema
@@ -222,13 +220,15 @@ impl Row {
 pub fn row_at(batch: &RecordBatch, i: usize) -> Result<Row, ParquetError> {
     let decode = |reason: String| ParquetError::Decode { reason };
     let columns = batch.columns();
-    let metric_count = if columns.len() == COLUMN_COUNT {
-        METRIC_COLUMNS.len()
-    } else if columns.len() == IDENTITY_COLUMNS.len() + LEGACY_METRIC_COUNT + 1 {
-        // Arrow record batches need not retain file-level metadata. The
-        // readback path checks the exact version marker and schema first.
-        LEGACY_METRIC_COUNT
-    } else {
+    // Arrow record batches need not retain file-level metadata. The
+    // readback path checks the exact version marker and schema first.
+    let metric_count = columns.len().checked_sub(IDENTITY_COLUMNS.len() + 1);
+    let Some(metric_count) = metric_count.filter(|&count| {
+        count == METRIC_COLUMNS.len()
+            || LEGACY_SCHEMAS
+                .iter()
+                .any(|&(_, legacy_count)| count == legacy_count)
+    }) else {
         return Err(decode(format!(
             "unsupported LiLLM column count {}",
             columns.len()

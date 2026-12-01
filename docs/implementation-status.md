@@ -61,14 +61,14 @@ Defects found and fixed by these tests, each with a regression test:
 | A29 | Partial CPU | Dense and Loop GatedNorm pass an independent f64 oracle, central differences and saturation tests. Both gate projections update with AdamW and survive exact native resume and bundle reload. The worker records bounded statistics per logical block and produces matching cached/full-prefix generation. Mixed precision is unqualified. |
 | A30 | CPU fixture verified | K=2/4 read/write against an independent f64 oracle, central differences, exact counts, shared unroll, cache, branch state size and canonical reload pass. The K=2 Loop worker fixture lowers same-batch CE and reproduces all five updates, final weights and optimiser state across cancellation and restart. |
 | A31 | CPU fixture verified | Dense/Loop hash vectors, segment and future isolation, duplicate gradients, reserved rows, cache reset and native reload pass. The Loop worker learns both tables and the projection, records collisions on training slots, keeps row zero fixed, and resumes weights and optimiser state exactly. |
-| A32 | Open | Logical Muon slices, head splitting, Polar Express and measured timing. Existing Muon tests do not cover these. |
+| A32 | Partial CPU | Q/K/V-head splitting with unequal GQA and gated MLP projections matches an independently sliced fused-matrix reference. Tests pin Polar Express coefficients and check FP32 results, decay ownership and momentum restore, including legacy projection checkpoints. The worker logs host orthogonalisation time inside optimiser time. CUDA overhead and energy comparisons have not run. |
 | A33 | Open | Advanced fixed-batch recipes, stress diagnostics, nullable telemetry and end-to-end workflows. |
 | A34 | Partial CPU | Dense and Loop GatedNorm, widened residual and hashed memory reload from canonical SafeTensors. External graph exports reject these native variants; strict Qwen rejects their configurations. Full variant workflows in Studio remain open. |
-| A35 | Partial CPU | Prepared data permits all training documents by default. Deterministic shard/cursor tests exist; exact epoch and repeat/unique exposure accounting remain open. |
-| A36 | Open | Train-only curriculum scoring, ordering, transition and resume evidence. |
+| A35 | CPU fixture verified | The sampler accounts for unique and repeated raw positions, original bytes and distinct documents without counting EOS as raw text. Two passes and legacy cursor replay pass. The worker stops at an explicit epoch cap and records exact exposure in step, validation and summary records. |
+| A36 | Partial CPU | The metered prepare job fits difficulty on the eligible training prefix. CLI preview supplies the digest for an immutable recipe. Tests cover tied scores, empty buckets, transition, exact cursor replay and equal fixed-window multisets. The worker fixture completes both epochs and reports the observed histogram. HTTP preview and Studio remain open. |
 | A37 | Open | EMA and checkpoint averaging, independent arithmetic, provenance and export/eval parity. |
 | A38 | Partial CPU | CLI and HTTP compare validation on the same proven raw bytes. The two-run fixture independently checks valid tokens and estimated FLOPs at the crossing, verifies the checkpoint watermarks and digests, and replays the same result after a later event is appended. Wall time, energy and cost remain unavailable without aligned accounting evidence; shared-checkpoint adaptation comparisons are not exposed. |
-| A39 | Partial CPU | The worker's FLOP estimate uses actual packed positions and logical depth, with an independent fixture count of read/write projections. Precision-qualified MFU and disjoint goodput accounting remain open. |
+| A39 | Partial CPU | The worker counts FLOPs at actual packed dimensions and logical depth, records disjoint step-level host intervals, and reports MFU as unavailable on CPU. Reference tests cover dense RTX 3090 peak choices, overlap rejection, pause and discarded work accounting. Whole-job goodput and CUDA execution evidence remain open. |
 | A40 | Open | Fixed-TPP and minimum-horizon screening with comparable validation and explicit elimination evidence. |
 | A41 | Open | Persisted statistical unigram, bigram and trigram models with independent probability, held-out metric and generation checks. |
 | A42 | Open | End-to-end CLI, API and Studio contracts and typed telemetry for the revision 4 features. |
@@ -173,6 +173,26 @@ The fixture verifies that training updates both tables and the projection,
 that reserved rows stay zero, and that exact restart restores the tables and
 optimiser state. It does not show improvement over a matched control.
 
+## Curriculum and host timing
+
+Fit the optional score cache with `lillm data prepare --difficulty-buckets 4`.
+Use `lillm data inspect --tokenizer <id> --difficulty-buckets 4 <dataset-id>`
+to read the verified digest. Opt in under `[sampling.curriculum]` with
+`buckets`, `scores_sha256` and `warmup_raw_targets`. `[sampling]` also accepts
+`max_epochs` and `fixed_windows`. Omitted sampling settings preserve the
+legacy recipe digest and data order.
+
+The CPU worker fixture fits four buckets to three eligible training
+documents and completes two passes. Every eligible raw target repeats once;
+the original bytes match the source denominator on each pass. The validation
+event records the realised bucket histogram and two effective token epochs.
+
+Parquet `lillm.events.v3` adds typed step timing, MFU and exposure columns.
+Snapshots marked v1 and v2 still read without the new columns. Hardware
+reference peaks come from [NVIDIA's GA102 whitepaper, table 9, pp. 44–45](https://www.nvidia.com/content/PDF/nvidia-ampere-ga-102-gpu-architecture-whitepaper-v2.1.pdf):
+35.6 TFLOP/s for non-tensor FP32 and 71 TFLOP/s for dense BF16 with FP32
+accumulation. These are not measured performance.
+
 ## TinyStories acquisition
 
 The pinned download needs `1,943,728,838` raw bytes and about 2.2 GB for
@@ -187,6 +207,7 @@ only with approved electricity terms and the reconciled project ledger.
 - `cargo deny check` (2026-11-30): advisories, bans, licences and sources passed; duplicate-version warnings remain.
 - `rustix` 1 is approved in [ADR-032](adr/032-dependency-governance.md) for safe OS interfaces; it introduces no repository `unsafe`.
 - DPO, GRPO, distillation, benchmark and qualification remain unavailable through the worker.
+- The Linux CPU package and both NixOS units evaluated with the default package. The offline dry run needed 2,570 uncached derivations; the package was not built or deployed.
 
 ## Electricity
 

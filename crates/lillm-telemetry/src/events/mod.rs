@@ -455,6 +455,7 @@ mod tests {
                     raw_bytes: None,
                     raw_coverage: None,
                     training_progress: None,
+                    exposure: None,
                     documents: None,
                     coverage_pct: None,
                     samples_per_second: None,

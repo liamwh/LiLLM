@@ -18,7 +18,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::{DataIdentity, Precision, Sha256Digest};
-use crate::optim::{Assignment, Group, GroupedOptimizer, Membership, OptimError, OptimizerConfig};
+use crate::optim::{
+    Assignment, Group, GroupedOptimizer, Membership, MuonParent, OptimError, OptimizerConfig,
+};
 use crate::pretrain::StopReason;
 
 const FORMAT_VERSION: u32 = 1;
@@ -157,6 +159,9 @@ pub struct Manifest {
     pub merged_parameters: Option<Vec<Membership>>,
     /// Exact per-group hyperparameters used for the persisted state.
     pub optimizer: OptimizerConfig,
+    /// Logical Muon slices keyed by their parent momentum/decay owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muon_layout: Vec<MuonParent>,
     /// Integrity checks for all payloads.
     pub files: PayloadFiles,
 }
@@ -357,6 +362,7 @@ fn stage_records<S: Serialize>(
         parameters: optimizer.membership().to_vec(),
         merged_parameters,
         optimizer: optimizer.config(),
+        muon_layout: optimizer.muon_layout().to_vec(),
         files,
     };
     validate_pack(&dir.join(WEIGHTS), decoder_parameters(&manifest))?;
@@ -409,6 +415,11 @@ pub fn verify(path: &Path) -> Result<Manifest, CheckpointError> {
             "manifest version, architecture digest or precision",
         ));
     }
+    GroupedOptimizer::validate_checkpoint_layout(
+        manifest.optimizer,
+        &manifest.parameters,
+        &manifest.muon_layout,
+    )?;
     for (name, expected) in [
         (WEIGHTS, manifest.files.model),
         (OPTIMIZER, manifest.files.optimizer),
@@ -458,7 +469,16 @@ pub fn load_native<M: Module, S: DeserializeOwned>(
     } else {
         restore_model(path, model, &manifest)?
     };
-    let mut optimizer = GroupedOptimizer::new(&model, manifest.optimizer, assignments)?;
+    let mut optimizer = if manifest.muon_layout.is_empty() {
+        GroupedOptimizer::new(&model, manifest.optimizer, assignments)?
+    } else {
+        GroupedOptimizer::new_with_muon_layout(
+            &model,
+            manifest.optimizer,
+            assignments,
+            manifest.muon_layout.clone(),
+        )?
+    };
     restore_optimizer(path, device, &mut optimizer, &manifest)?;
     let state = read_state(path)?;
     Ok((model, optimizer, state, manifest))
@@ -493,9 +513,12 @@ pub(crate) fn restore_optimizer(
     optimizer: &mut GroupedOptimizer,
     manifest: &Manifest,
 ) -> Result<(), CheckpointError> {
-    if optimizer.config() != manifest.optimizer || optimizer.membership() != manifest.parameters {
+    if optimizer.config() != manifest.optimizer
+        || optimizer.membership() != manifest.parameters
+        || !optimizer.matches_checkpoint_layout(&manifest.muon_layout)
+    {
         return Err(CheckpointError::Invalid(
-            "parameter identities, aliases or optimiser recipe mismatch",
+            "parameter identities, aliases, Muon layout or optimiser recipe mismatch",
         ));
     }
     optimizer.load_state(&path.join(OPTIMIZER), device, manifest.metadata.step)?;

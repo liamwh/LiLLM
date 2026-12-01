@@ -53,14 +53,7 @@ pub(super) fn pretrain(
         };
         Ok::<_, super::Error>((run, lineage, prepared, restored))
     })?;
-    let mut source = prepared.source(
-        &config.model,
-        config.data,
-        Split::Train,
-        config.micro_batch_rows,
-        run.seed,
-        training_epochs(&config)?,
-    )?;
+    let mut source = prepared.training_source(&config, training_epochs(&config)?)?;
     let mut validation_source = config
         .validation
         .map(|validation| {
@@ -85,6 +78,7 @@ pub(super) fn pretrain(
     let mut lifecycle = LifecyclePayload::new("training_recipe_verified");
     lifecycle.config_digest = Some(digest.to_string());
     lifecycle.seed = Some(run.seed);
+    let sampling = config.sampling;
     let mut trainer = if let Some(restore) = restored {
         attempt.permit()?;
         let manifest = checkpoint::verify(&restore.path)?;
@@ -128,6 +122,10 @@ pub(super) fn pretrain(
         let start = source.start();
         Trainer::new(config, lineage, &source, start, attempt)?
     };
+    lifecycle.provenance = Some(json!({
+        "sampling": sampling,
+        "muon_layout": trainer.muon_layout(),
+    }));
     attempt.event(EventKind::Lifecycle, &lifecycle)?;
     let outcome = trainer.run(&mut source, validation, &root, attempt)?;
     attempt.summary(json!({
@@ -135,6 +133,7 @@ pub(super) fn pretrain(
         "checkpoint_id": outcome.checkpoint.manifest.checkpoint_id,
         "recipe_digest": digest,
         "progress": trainer.progress(),
+        "exposure": trainer.cursor().exposure(),
         "last_validation": outcome.last_validation,
         "best_validation": outcome.best_validation,
     }))
@@ -150,6 +149,9 @@ fn require_resume_head(head: Option<Uuid>, requested: Option<Uuid>) -> Result<()
 }
 
 fn training_epochs(config: &TrainConfig) -> Result<NonZeroUsize> {
+    if let Some(epochs) = config.sampling.and_then(|sampling| sampling.max_epochs) {
+        return Ok(epochs);
+    }
     // Each nonempty epoch produces at least one batch. This many epochs lets
     // the recipe's step/token/time bounds stop training, not a hidden epoch cap.
     let batches = config

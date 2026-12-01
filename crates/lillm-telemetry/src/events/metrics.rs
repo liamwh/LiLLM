@@ -119,6 +119,31 @@ pub const METRIC_COLUMNS: &[MetricColumn] = &[
     col("byte_coverage_policy", MetricType::Utf8),
     col("cumulative_valid_tokens", MetricType::UInt64),
     col("cumulative_model_flops", MetricType::Float64),
+    col("step_wall_ms", MetricType::UInt64),
+    col("forward_backward_host_ms", MetricType::UInt64),
+    col("optimizer_ms", MetricType::UInt64),
+    col("data_ms", MetricType::UInt64),
+    col("unclassified_step_ms", MetricType::UInt64),
+    col("estimated_flops", MetricType::Float64),
+    col("estimated_mfu", MetricType::Float64),
+    col("mfu_unavailable", MetricType::Utf8),
+    col("mfu_peak_flops_per_second", MetricType::UInt64),
+    col("mfu_peak_source", MetricType::Utf8),
+    col("eligible_raw_targets", MetricType::UInt64),
+    col("eligible_raw_bytes", MetricType::UInt64),
+    col("eligible_documents", MetricType::UInt64),
+    col("unique_raw_targets", MetricType::UInt64),
+    col("unique_raw_bytes", MetricType::UInt64),
+    col("distinct_documents", MetricType::UInt64),
+    col("raw_target_exposures", MetricType::UInt64),
+    col("raw_byte_exposures", MetricType::UInt64),
+    col("repeated_raw_targets", MetricType::UInt64),
+    col("epoch", MetricType::UInt64),
+    col("epoch_raw_targets", MetricType::UInt64),
+    col("epoch_documents", MetricType::UInt64),
+    col("effective_token_epochs", MetricType::Float64),
+    col("open_buckets", MetricType::UInt16),
+    col("muon_orthogonalization_ms", MetricType::UInt64),
 ];
 
 /// Name of the lossless payload column.
@@ -187,10 +212,26 @@ pub fn extract_metric(
         "byte_coverage_policy" => Some(("raw_coverage", "policy")),
         "cumulative_valid_tokens" => Some(("training_progress", "valid_tokens")),
         "cumulative_model_flops" => Some(("training_progress", "estimated_model_flops")),
+        "eligible_raw_targets"
+        | "eligible_raw_bytes"
+        | "eligible_documents"
+        | "unique_raw_targets"
+        | "unique_raw_bytes"
+        | "distinct_documents"
+        | "raw_target_exposures"
+        | "raw_byte_exposures"
+        | "repeated_raw_targets"
+        | "epoch"
+        | "epoch_raw_targets"
+        | "epoch_documents"
+        | "effective_token_epochs"
+        | "open_buckets" => Some(("exposure", spec.name)),
         _ => None,
     };
     if let Some((parent, field)) = nested {
-        let value = if kind == EventKind::Validation {
+        let value = if kind == EventKind::Validation
+            || (parent == "exposure" && kind == EventKind::TrainStep)
+        {
             match payload.get(parent) {
                 Some(Value::Object(fields)) => fields.get(field),
                 None | Some(Value::Null) => None,

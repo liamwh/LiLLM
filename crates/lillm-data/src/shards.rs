@@ -17,6 +17,7 @@ use crate::{
     units::{CountError, TokenCount},
 };
 
+pub(crate) use format::ShardIndex;
 pub use format::{AccessMode, ShardReader};
 
 /// Upper bound for an individual shard's whole encoded footprint.
@@ -224,6 +225,17 @@ impl ShardSet {
             .get(index)
             .ok_or_else(|| ShardError::Invalid(format!("unknown shard {index}")))?;
         ShardReader::open(
+            &self.root.join(&record.file.path),
+            record,
+            self.manifest.split,
+            self.manifest.vocab_size,
+            self.manifest.tokenizer_sha256,
+        )
+    }
+
+    pub(crate) fn index_shard(&self, index: usize) -> Result<ShardIndex, ShardError> {
+        let record = &self.manifest.shards[index];
+        ShardIndex::open(
             &self.root.join(&record.file.path),
             record,
             self.manifest.split,

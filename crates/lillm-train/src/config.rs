@@ -1,7 +1,7 @@
 //! Immutable training recipes, reproducibility identities and execution limits.
 
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
 
 use burn::prelude::Device;
@@ -171,6 +171,32 @@ pub struct ValidationConfig {
     pub loop_count: Option<u32>,
 }
 
+/// Optional sampler overrides. Omitting this section retains the legacy recipe
+/// and its digest, including ordinary packing and shuffled traversal.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SamplingConfig {
+    /// Stop at this many complete passes rather than the automatic epoch bound.
+    pub max_epochs: Option<NonZeroUsize>,
+    /// Give each document its own fixed windows for order-only comparisons.
+    #[serde(default)]
+    pub fixed_windows: bool,
+    /// Open train-only difficulty buckets during the first epoch.
+    pub curriculum: Option<CurriculumConfig>,
+}
+
+/// A precomputed difficulty fit and an independent curriculum warmup horizon.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurriculumConfig {
+    /// Number of score quantile buckets in the immutable fit.
+    pub buckets: NonZeroU8,
+    /// Digest shown by the dataset preview. Must match the frozen fit.
+    pub scores_sha256: Sha256Digest,
+    /// Number of raw next-token targets before switching to uniform remaining data.
+    pub warmup_raw_targets: NonZeroU64,
+}
+
 /// Full materialised pre-training recipe checked before constructing a model.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -179,6 +205,9 @@ pub struct TrainConfig {
     pub model: ModelConfig,
     /// Training split and tokenizer provenance.
     pub data: DataIdentity,
+    /// Optional epoch and curriculum policy, independent of the LR schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<SamplingConfig>,
     /// Independent, reproducible random streams.
     pub seeds: Seeds,
     /// Burn device selection.

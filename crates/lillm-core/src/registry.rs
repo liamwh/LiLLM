@@ -35,6 +35,15 @@ pub enum OptimGroup {
     Muon,
 }
 
+/// Contiguous output rows for the true heads of a Q, K or V projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionHeads {
+    /// Number of stored heads (query or key/value, not broadcast GQA heads).
+    pub count: usize,
+    /// Output rows per head.
+    pub width: usize,
+}
+
 /// One distinct trainable tensor. Aliases do not allocate parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParamSpec {
@@ -44,6 +53,8 @@ pub struct ParamSpec {
     pub shape: Vec<usize>,
     /// Architectural role.
     pub kind: ParamKind,
+    /// Head layout for Q, K and V only. The output projection has no head split.
+    pub attention_heads: Option<AttentionHeads>,
     /// Default hybrid optimizer group.
     pub optimizer_group: OptimGroup,
     /// Number of scalar elements.
@@ -72,7 +83,7 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
     let branches = cfg.branches();
     let width = cfg.residual_width();
     let mut layout = Vec::new();
-    let mut add = |name: String, kind, shape: &[usize], alias: Option<&str>| {
+    let mut add = |name: String, kind, shape: &[usize], alias: Option<&str>, attention_heads| {
         let count = shape
             .iter()
             .try_fold(1u64, |n, &a| n.checked_mul(a as u64))
@@ -80,6 +91,7 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
         layout.push(ParamSpec {
             name,
             kind,
+            attention_heads,
             shape: shape.to_vec(),
             count: ParamCount::new(count),
             optimizer_group: match kind {
@@ -95,14 +107,35 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
         Embedding,
         &[s.vocab_size, d],
         cfg.embeddings().tied.then_some("output"),
+        None,
     )?;
     for i in 0..s.n_layers {
-        let mut block =
-            |path, kind, shape: &[usize]| add(format!("blocks.{i}.{path}"), kind, shape, None);
-        block("attn_norm", NormScale, &[width])?;
-        block("attn_q", AttentionMatrix, &[d, d])?;
-        block("attn_k", AttentionMatrix, &[kv, d])?;
-        block("attn_v", AttentionMatrix, &[kv, d])?;
+        add(
+            format!("blocks.{i}.attn_norm"),
+            NormScale,
+            &[width],
+            None,
+            None,
+        )?;
+        for (path, rows, heads) in [
+            ("attn_q", d, s.n_q_heads),
+            ("attn_k", kv, s.n_kv_heads),
+            ("attn_v", kv, s.n_kv_heads),
+        ] {
+            add(
+                format!("blocks.{i}.{path}"),
+                AttentionMatrix,
+                &[rows, d],
+                None,
+                Some(AttentionHeads {
+                    count: heads,
+                    width: s.d_head,
+                }),
+            )?;
+        }
+        let mut block = |path, kind, shape: &[usize]| {
+            add(format!("blocks.{i}.{path}"), kind, shape, None, None)
+        };
         block("attn_output", AttentionMatrix, &[d, d])?;
         if s.attention.qk_norm {
             block("attn_q_norm", NormScale, &[s.d_head])?;
@@ -142,12 +175,12 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
             (_, None) => {}
         }
     }
-    add("final_norm".into(), NormScale, &[d], None)?;
+    add("final_norm".into(), NormScale, &[d], None, None)?;
     if !cfg.embeddings().tied {
-        add("output".into(), Embedding, &[s.vocab_size, d], None)?;
+        add("output".into(), Embedding, &[s.vocab_size, d], None, None)?;
     }
     if cfg.recurrence().is_some_and(|r| r.injection_learned) {
-        add("loop_injection_alpha".into(), Scalar, &[1], None)?;
+        add("loop_injection_alpha".into(), Scalar, &[1], None, None)?;
     }
     if let Some(memory) = cfg.ngram_memory() {
         for (order, buckets) in memory.tables() {
@@ -161,12 +194,14 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
                 NgramTable,
                 &[buckets as usize + 1, memory.width],
                 None,
+                None,
             )?;
         }
         add(
             "ngram.projection".into(),
             NgramProjection,
             &[d, memory.projection_width()],
+            None,
             None,
         )?;
     }

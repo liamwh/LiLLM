@@ -249,6 +249,9 @@ pub enum Data {
         max_doc_tokens: u32,
         #[arg(long)]
         max_documents: Option<u64>,
+        /// Fit difficulty buckets on the eligible training documents only.
+        #[arg(long)]
+        difficulty_buckets: Option<std::num::NonZeroU8>,
         #[command(flatten)]
         submission: Submission,
     },
@@ -257,6 +260,9 @@ pub enum Data {
         /// Include the prepared splits for this registered tokenizer.
         #[arg(long)]
         tokenizer: Option<Uuid>,
+        /// Read the frozen train-only difficulty fit at this bucket count.
+        #[arg(long, requires = "tokenizer")]
+        difficulty_buckets: Option<std::num::NonZeroU8>,
     },
 }
 

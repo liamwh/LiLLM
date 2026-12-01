@@ -2,14 +2,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use jiff::Timestamp;
+use lillm_data::batching::Exposure;
 use lillm_registry::{CheckpointRecord, Db, Registry, RunRecord};
 use lillm_telemetry::events::{
     ByteCoveragePolicy, CheckpointPayload, ConvergenceState, EvaluationTrainingProgress, EventKind,
-    GroupValue, IterationDelta, LifecyclePayload, RawEvaluationCoverage,
-    RecurrenceDiagnosticsPayload, StreamId, StreamKind, TrainStepPayload, ValidationPayload,
+    ExposureBucket, GroupValue, IterationDelta, LifecyclePayload, MfuUnavailableReason,
+    RawEvaluationCoverage, RecurrenceDiagnosticsPayload, StreamId, StreamKind, TrainStepPayload,
+    TrainingExposure, ValidationPayload,
 };
 use lillm_telemetry::jsonl::{EventClock, JsonlLog};
 use lillm_train::checkpoint::{self, Published};
+use lillm_train::efficiency::{self, ComputeMode, Mfu, MfuUnavailable};
 use lillm_train::evaluation::EvaluationReport;
 use lillm_train::optim::Group;
 use lillm_train::pretrain::{Control, Event, Hooks, Operation, Progress, StepReport, StopReason};
@@ -228,8 +231,13 @@ impl Hooks for Attempt {
 
     fn report(&mut self, event: Event<'_>) -> Result<()> {
         match event {
-            Event::Step { progress, report } => {
-                let payload = train_step(progress, report)?;
+            Event::Step {
+                progress,
+                report,
+                exposure,
+            } => {
+                let mut payload = train_step(progress, report)?;
+                payload.exposure = exposure.map(coverage_payload);
                 self.event(EventKind::TrainStep, &payload)?;
                 self.latest_metrics = Some(payload);
                 if let Some(d) = &report.diagnostics {
@@ -268,8 +276,13 @@ impl Hooks for Attempt {
                 }
                 Ok(())
             }
-            Event::Validation { progress, report } => {
+            Event::Validation {
+                progress,
+                report,
+                exposure,
+            } => {
                 let mut payload = validation_payload(progress.step.get(), "validation", report);
+                payload.exposure = exposure.map(coverage_payload);
                 payload.training_progress = Some(EvaluationTrainingProgress {
                     valid_tokens: progress.valid_tokens.get(),
                     estimated_model_flops: progress.estimated_flops,
@@ -296,6 +309,45 @@ fn train_step(progress: &Progress, report: &StepReport) -> Result<TrainStepPaylo
     let groups = &report.optimizer.group_rates;
     let valid = report.valid_tokens.get();
     let processed = report.processed_tokens.get();
+    let ms = |duration: std::time::Duration| u64::try_from(duration.as_millis());
+    let classified =
+        report.forward_backward_elapsed + report.optimizer_elapsed + report.data_elapsed;
+    let unclassified = report
+        .update_elapsed
+        .checked_sub(classified)
+        .ok_or_else(|| invalid("step wall intervals overlap"))?;
+    // The pretraining worker currently admits CPU only. Do not select a
+    // theoretical GPU peak from the requested recipe dtype.
+    let (fraction, peak, source, exceeds, reason) = match efficiency::mfu(
+        Some(report.estimated_flops),
+        report.update_elapsed,
+        ComputeMode::Cpu,
+    ) {
+        Mfu::Estimated {
+            fraction,
+            peak_flops_per_second,
+            peak_source,
+            exceeds_peak,
+            ..
+        } => (
+            Some(fraction),
+            Some(peak_flops_per_second),
+            Some(peak_source.to_owned()),
+            Some(exceeds_peak),
+            None,
+        ),
+        Mfu::Unavailable { reason } => (
+            None,
+            None,
+            None,
+            None,
+            Some(match reason {
+                MfuUnavailable::UnqualifiedPeak => MfuUnavailableReason::UnqualifiedPeak,
+                MfuUnavailable::EmptyWindow => MfuUnavailableReason::EmptyWindow,
+                MfuUnavailable::InvalidFlops => MfuUnavailableReason::InvalidFlops,
+            }),
+        ),
+    };
     Ok(TrainStepPayload {
         optimizer_step: progress.step.get(),
         micro_step: Some(report.micro_batches),
@@ -331,13 +383,24 @@ fn train_step(progress: &Progress, report: &StepReport) -> Result<TrainStepPaylo
         step_wall_ms: Some(u64::try_from(report.update_elapsed.as_millis())?),
         compute_ms: None,
         optimizer_ms: Some(u64::try_from(report.optimizer_elapsed.as_millis())?),
-        data_ms: None,
+        muon_orthogonalization_ms: (!report.optimizer.muon_orthogonalization.is_zero())
+            .then(|| ms(report.optimizer.muon_orthogonalization))
+            .transpose()?,
+        data_ms: Some(ms(report.data_elapsed)?),
+        forward_backward_host_ms: Some(ms(report.forward_backward_elapsed)?),
+        unclassified_step_ms: Some(ms(unclassified)?),
         wall_joules: None,
         gpu_joules: None,
         cost_micro_eur: None,
         estimated_flops: Some(report.estimated_flops),
+        estimated_mfu: fraction,
+        mfu_unavailable: reason,
+        mfu_peak_flops_per_second: peak,
+        mfu_peak_source: source,
+        mfu_exceeds_peak: exceeds,
         peak_vram_bytes: None,
         elapsed_energy_source: None,
+        exposure: None,
     })
 }
 
@@ -359,8 +422,38 @@ pub(super) fn validation_payload(
             policy: ByteCoveragePolicy::ScoredNaturalTargetsV1,
         }),
         training_progress: None,
+        exposure: None,
         documents: None,
         coverage_pct: report.exhausted.then_some(100.0),
         samples_per_second: None,
+    }
+}
+
+fn coverage_payload(source: &Exposure) -> TrainingExposure {
+    TrainingExposure {
+        shards_sha256: hex::encode(source.shards_sha256),
+        eligible_documents: source.eligible_documents,
+        eligible_raw_targets: source.eligible_raw_targets.get(),
+        eligible_raw_bytes: source.eligible_raw_bytes,
+        distinct_documents: source.distinct_documents,
+        unique_raw_targets: source.unique_raw_targets.get(),
+        unique_raw_bytes: source.unique_raw_bytes,
+        raw_target_exposures: source.raw_target_exposures.get(),
+        raw_byte_exposures: source.raw_byte_exposures,
+        repeated_raw_targets: source.repeated_raw_targets.get(),
+        effective_token_epochs: source.effective_token_epochs(),
+        epoch: source.epoch,
+        epoch_raw_targets: source.epoch_raw_targets.get(),
+        epoch_documents: source.epoch_documents,
+        buckets: source
+            .buckets
+            .iter()
+            .map(|bucket| ExposureBucket {
+                documents_started: bucket.documents_started,
+                raw_targets: bucket.raw_targets.get(),
+            })
+            .collect(),
+        open_buckets: source.curriculum.map(|phase| phase.open_buckets),
+        curriculum_uniform: source.curriculum.map(|phase| phase.uniform),
     }
 }

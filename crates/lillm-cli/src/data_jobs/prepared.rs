@@ -1,7 +1,9 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write};
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
+use lillm_data::curriculum::{DifficultyError, load_difficulty, prepare_difficulty};
 use lillm_data::dataset::{CorpusManifest, Split};
 use lillm_data::shards::{BuildOptions, ShardError, ShardSet, build_shards_with_permit};
 use lillm_registry::specs::JobSpec;
@@ -116,6 +118,10 @@ impl PreparedManifest {
         Ok(set)
     }
 
+    pub(crate) fn difficulty_cache(&self, buckets: NonZeroU8) -> PathBuf {
+        difficulty_cache(&self.root, buckets)
+    }
+
     fn verify_replay(&self, expected: &Self, mut permit: impl FnMut() -> JobResult) -> JobResult {
         if self.seq_len != expected.seq_len
             || self.max_doc_tokens != expected.max_doc_tokens
@@ -137,6 +143,10 @@ impl PreparedManifest {
         }
         Ok(())
     }
+}
+
+fn difficulty_cache(root: &Path, buckets: NonZeroU8) -> PathBuf {
+    root.join("difficulty").join(buckets.to_string())
 }
 
 fn train_limit(split: Split, limit: Option<u64>) -> Option<u64> {
@@ -167,11 +177,13 @@ pub(crate) async fn prepare_dataset(context: ChildContext) -> JobResult {
         seq_len,
         max_doc_tokens,
         max_documents,
+        difficulty_buckets,
     } = &context.envelope().spec
     else {
         return Err(invalid("prepare_dataset received a different job kind").into());
     };
     let (dataset_id, tokenizer_id) = (dataset_id.parse::<Uuid>()?, tokenizer_id.parse::<Uuid>()?);
+    let difficulty_buckets = *difficulty_buckets;
     let (seq_len, max_doc_tokens, max_documents) = (*seq_len, *max_doc_tokens, *max_documents);
     validate_options(seq_len, max_doc_tokens, max_documents)?;
     let db = open_registry(&context).await?;
@@ -206,8 +218,9 @@ pub(crate) async fn prepare_dataset(context: ChildContext) -> JobResult {
             splits: SplitDigests::default(),
             root: target.clone(),
         };
-        // One nonblocking advisory lock per pair avoids duplicate builds. The
-        // registry fence below still decides who may publish the directory.
+        let attempt_id = context.attempt_id();
+        // One nonblocking advisory lock per pair protects the immutable publication.
+        // Only a live claim can make staged files visible to readers.
         let lock_path = parent.join(format!(".{tokenizer_id}.lock"));
         if present(&lock_path)? {
             require_file(&lock_path)?;
@@ -222,17 +235,35 @@ pub(crate) async fn prepare_dataset(context: ChildContext) -> JobResult {
         if present(&target)? {
             let existing = PreparedManifest::open(context.home(), dataset_id, tokenizer_id)?;
             let mut gate = Gate::new(context);
-            let result =
-                existing.verify_replay(&manifest, || Ok(gate.boundary(ShardError::Cancelled)?));
-            // Preserve a permission protocol failure over the library's cancellation sentinel.
+            let result = (|| -> JobResult<_> {
+                existing.verify_replay(&manifest, || Ok(gate.boundary(ShardError::Cancelled)?))?;
+                let Some(buckets) = difficulty_buckets else {
+                    sync_dir(&parent)?;
+                    return Ok(None);
+                };
+                let cache = existing.difficulty_cache(buckets);
+                let difficulty = target.join("difficulty");
+                ensure_dir(&difficulty)?;
+                let train = existing.open_split(Split::Train)?;
+                if present(&cache)? {
+                    require_dir(&cache)?;
+                    gate.boundary(DifficultyError::Cancelled)?;
+                    load_difficulty(&cache, &train, buckets)?;
+                    return Ok(None);
+                }
+                let scratch = Scratch::new(&difficulty, attempt_id)?;
+                prepare_difficulty(scratch.path(), &corpus, &train, buckets, &mut || {
+                    gate.boundary(DifficultyError::Cancelled)
+                })?;
+                sync_dir(scratch.path())?;
+                Ok(Some((lock, scratch, cache)))
+            })();
             gate.finish()?;
-            result?;
-            sync_dir(&parent)?;
-            return Ok(None);
+            return result;
         }
-        let scratch = Scratch::new(&parent, context.attempt_id())?;
+        let scratch = Scratch::new(&parent, attempt_id)?;
         let mut gate = Gate::new(context);
-        let result = (|| {
+        let result = (|| -> JobResult {
             for split in Split::ALL {
                 let options = BuildOptions {
                     max_documents: train_limit(split, max_documents),
@@ -249,8 +280,17 @@ pub(crate) async fn prepare_dataset(context: ChildContext) -> JobResult {
                     &mut || gate.boundary(ShardError::Cancelled),
                 )?;
                 manifest.splits.set(split, hex_digest(set.digest()));
+                if split == Split::Train
+                    && let Some(buckets) = difficulty_buckets
+                {
+                    let cache = difficulty_cache(scratch.path(), buckets);
+                    prepare_difficulty(&cache, &corpus, &set, buckets, &mut || {
+                        gate.boundary(DifficultyError::Cancelled)
+                    })?;
+                    sync_dir(&scratch.path().join("difficulty"))?;
+                }
             }
-            Ok::<_, ShardError>(())
+            Ok(())
         })();
         gate.finish()?;
         result?;

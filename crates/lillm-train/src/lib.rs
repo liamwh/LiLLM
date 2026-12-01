@@ -4,6 +4,7 @@
 
 pub mod checkpoint;
 pub mod config;
+pub mod efficiency;
 pub mod evaluation;
 pub mod matched_quality;
 pub mod optim;

@@ -316,21 +316,92 @@ impl ShardReader {
                 ))
             }
             Backing::Buffered(source) => {
-                // Read into the output allocation, then byte-swap in place when needed.
-                let mut ids = vec![0u16; (end - start) / 2];
-                let bytes = bytemuck::cast_slice_mut(&mut ids);
-                fsutil::read_exact_at(source, start as u64, bytes).map_err(io_error(&self.path))?;
-                if <[u8; 32]>::from(Sha256::digest(bytes)) != entry.hash {
-                    return Err(invalid());
-                }
-                #[cfg(target_endian = "big")]
-                for id in &mut ids {
-                    *id = u16::from_le(*id);
-                }
-                Ok(Cow::Owned(ids))
+                read_token_document(source, start, end, entry.hash, &self.path).map(Cow::Owned)
             }
         }
     }
+}
+
+/// Validated document table without retaining a mapping or file descriptor.
+/// Random document order needs this to avoid verifying a whole shard at every
+/// switch. Subsequent reads verify the individual pinned document digest.
+pub(crate) struct ShardIndex {
+    entries: Vec<Entry>,
+    data_offset: usize,
+    path: PathBuf,
+}
+
+impl ShardIndex {
+    pub(super) fn open(
+        path: &Path,
+        record: &ShardRecord,
+        split: Split,
+        vocab_size: usize,
+        tokenizer: [u8; 32],
+    ) -> Result<Self, ShardError> {
+        let file = fsutil::open_regular(path).map_err(io_error(path))?;
+        check_len(path, &file, record)?;
+        let (entries, data_offset) = validate(path, &file, record, split, vocab_size, tokenizer)?;
+        Ok(Self {
+            entries,
+            data_offset,
+            path: path.into(),
+        })
+    }
+
+    pub(crate) fn document_lengths(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut previous = 0;
+        self.entries.iter().map(move |entry| {
+            let len = entry.end - previous;
+            previous = entry.end;
+            len
+        })
+    }
+
+    pub(crate) fn document_len(&self, document: usize) -> usize {
+        let previous = document.checked_sub(1).map_or(0, |i| self.entries[i].end);
+        self.entries[document].end - previous
+    }
+
+    pub(crate) fn open_file(&self) -> Result<File, ShardError> {
+        fsutil::open_regular(&self.path).map_err(io_error(&self.path))
+    }
+
+    pub(crate) fn document(&self, file: &File, document: usize) -> Result<Vec<u16>, ShardError> {
+        let end = self.entries[document];
+        let start = document.checked_sub(1).map_or(0, |i| self.entries[i].end);
+        read_token_document(
+            file,
+            self.data_offset + start * 2,
+            self.data_offset + end.end * 2,
+            end.hash,
+            &self.path,
+        )
+    }
+}
+
+fn read_token_document(
+    file: &File,
+    start: usize,
+    end: usize,
+    digest: [u8; 32],
+    path: &Path,
+) -> Result<Vec<u16>, ShardError> {
+    // Read into the output allocation, then byte-swap in place when needed.
+    let mut ids = vec![0u16; (end - start) / 2];
+    let bytes = bytemuck::cast_slice_mut(&mut ids);
+    fsutil::read_exact_at(file, start as u64, bytes).map_err(io_error(path))?;
+    if <[u8; 32]>::from(Sha256::digest(bytes)) != digest {
+        return Err(ShardError::Invalid(format!(
+            "{}: invalid document digest",
+            path.display()
+        )));
+    }
+    #[cfg(target_endian = "big")]
+    for id in &mut ids {
+        *id = u16::from_le(*id);
+    }
+    Ok(ids)
 }
 
 fn check_len(path: &Path, file: &File, record: &ShardRecord) -> Result<(), ShardError> {

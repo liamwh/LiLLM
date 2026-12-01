@@ -1,14 +1,15 @@
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 use lillm_core::config::ModelConfig;
-use lillm_data::batching::BatchConfig;
+use lillm_data::batching::{BatchConfig, CurriculumPlan};
+use lillm_data::curriculum::{DifficultyScores, load_difficulty};
 use lillm_data::dataset::{CorpusManifest, Split};
 use lillm_data::tokenizer::BpeTokenizer;
 use lillm_registry::specs::DeviceSelection;
 use lillm_registry::{CheckpointRecord, JobKind, Registry, RunRecord};
 use lillm_train::checkpoint::{self, Lineage, Manifest};
-use lillm_train::config::{DataIdentity, DeviceConfig, Sha256Digest, TrainConfig};
+use lillm_train::config::{DataIdentity, DeviceConfig, SamplingConfig, Sha256Digest, TrainConfig};
 use lillm_train::pretrain::{BatchSource, ShardSource};
 use uuid::Uuid;
 
@@ -145,6 +146,30 @@ impl Prepared {
         Ok(shards)
     }
 
+    pub(super) fn difficulty(&self, buckets: NonZeroU8) -> Result<DifficultyScores> {
+        let train = self.checked_shards(Split::Train)?;
+        Ok(load_difficulty(
+            &self.collection.difficulty_cache(buckets),
+            &train,
+            buckets,
+        )?)
+    }
+
+    pub(super) fn training_source(
+        &self,
+        config: &TrainConfig,
+        epochs: NonZeroUsize,
+    ) -> Result<ShardSource<'_>> {
+        let plan = self.batch_plan(config.micro_batch_rows, config.seeds.weights, epochs)?;
+        self.shard_source(
+            &config.model,
+            config.data,
+            Split::Train,
+            plan,
+            config.sampling,
+        )
+    }
+
     pub(super) fn source(
         &self,
         model: &ModelConfig,
@@ -154,21 +179,58 @@ impl Prepared {
         seed: u64,
         epochs: NonZeroUsize,
     ) -> Result<ShardSource<'_>> {
+        let plan = self.batch_plan(rows, seed, epochs)?;
+        self.shard_source(model, identity, split, plan, None)
+    }
+
+    fn batch_plan(&self, rows: NonZeroU64, seed: u64, epochs: NonZeroUsize) -> Result<BatchConfig> {
+        Ok(BatchConfig {
+            rows: NonZeroUsize::try_from(usize::try_from(rows.get())?)?,
+            sequence_len: NonZeroUsize::try_from(self.collection.seq_len as usize)?,
+            seed,
+            epochs,
+        })
+    }
+
+    fn shard_source(
+        &self,
+        model: &ModelConfig,
+        identity: DataIdentity,
+        split: Split,
+        plan: BatchConfig,
+        sampling: Option<SamplingConfig>,
+    ) -> Result<ShardSource<'_>> {
         self.tokenizer.check(model, identity.tokenizer)?;
-        let seq = self.collection.seq_len as usize;
-        if seq != model.shape().context_length {
+        if plan.sequence_len.get() != model.shape().context_length {
             return Err(invalid(
                 "prepared shard context does not match model context",
             ));
         }
         let shards = self.checked_shards(split)?;
-        let plan = BatchConfig {
-            rows: NonZeroUsize::try_from(usize::try_from(rows.get())?)?,
-            sequence_len: NonZeroUsize::try_from(seq)?,
-            seed,
-            epochs,
-        };
-        let source = ShardSource::new(shards, plan, &self.tokenizer.model)?;
+        let sampling = sampling.unwrap_or_default();
+        let curriculum = sampling
+            .curriculum
+            .map(|recipe| -> Result<_> {
+                let scores = load_difficulty(
+                    &self.collection.difficulty_cache(recipe.buckets),
+                    &shards,
+                    recipe.buckets,
+                )?;
+                if Sha256Digest::from(scores.digest()) != recipe.scores_sha256 {
+                    return Err(invalid(
+                        "curriculum score digest disagrees with the immutable recipe",
+                    ));
+                }
+                Ok(CurriculumPlan::new(scores, recipe.warmup_raw_targets))
+            })
+            .transpose()?;
+        let source = ShardSource::with_sampling(
+            shards,
+            plan,
+            &self.tokenizer.model,
+            curriculum,
+            sampling.fixed_windows,
+        )?;
         if source.identity() != identity {
             return Err(invalid(
                 "shard-set and tokenizer digests disagree with recipe",

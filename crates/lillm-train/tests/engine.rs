@@ -54,6 +54,7 @@ fn config(recurrent: bool, steps: u64) -> TrainConfig {
     TrainConfig {
         model: arch(recurrent),
         data: identity(b"train"),
+        sampling: None,
         seeds: Seeds {
             weights: 9,
             depth: 42,

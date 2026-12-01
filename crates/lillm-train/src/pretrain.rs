@@ -18,9 +18,9 @@ use lillm_core::model::{
 use lillm_core::ngram::{NgramDiagnostics, NgramDiagnosticsError, NgramReport};
 use lillm_core::registry::training_flops;
 use lillm_core::units::OptimizerStep;
-use lillm_data::batching::{BatchConfig, BatchCursor, Batcher};
+use lillm_data::batching::{BatchConfig, BatchCursor, Batcher, CurriculumPlan, Exposure};
 use lillm_data::shards::ShardSet;
-use lillm_data::tokenizer::{BpeTokenizer, SpecialToken};
+use lillm_data::tokenizer::BpeTokenizer;
 use lillm_data::units::{CountError, TokenCount};
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -79,6 +79,10 @@ pub trait BatchSource {
     fn scored_text(&self) -> Option<(Sha256Digest, &BpeTokenizer)> {
         None
     }
+    /// Exact committed source exposure, if the adapter supplies it.
+    fn exposure<'a>(&self, _cursor: &'a Self::Cursor) -> Option<&'a Exposure> {
+        None
+    }
     /// Reject mismatched provenance, sampler recipe or out-of-range positions.
     fn validate_cursor(&self, cursor: &Self::Cursor) -> Result<(), SourceError>;
     /// Read one micro-batch without committing the returned next cursor.
@@ -92,7 +96,6 @@ pub trait BatchSource {
 pub struct ShardSource<'a> {
     batcher: Batcher,
     identity: DataIdentity,
-    byte_lengths: Vec<u32>,
     raw_split: Sha256Digest,
     tokenizer: &'a BpeTokenizer,
 }
@@ -103,6 +106,17 @@ impl<'a> ShardSource<'a> {
         shards: ShardSet,
         plan: BatchConfig,
         tokenizer: &'a BpeTokenizer,
+    ) -> Result<Self, SourceError> {
+        Self::with_sampling(shards, plan, tokenizer, None, false)
+    }
+
+    /// Bind an optional train-only curriculum or fixed document windows.
+    pub fn with_sampling(
+        shards: ShardSet,
+        plan: BatchConfig,
+        tokenizer: &'a BpeTokenizer,
+        curriculum: Option<CurriculumPlan>,
+        fixed_windows: bool,
     ) -> Result<Self, SourceError> {
         let token_digest = tokenizer.digest()?;
         if token_digest != shards.manifest().tokenizer_sha256
@@ -118,24 +132,13 @@ impl<'a> ShardSource<'a> {
             tokenizer: Sha256Digest::from(token_digest),
         };
         let raw_split = shards.manifest().source_documents_sha256.parse()?;
-        let byte_lengths = (0..tokenizer.vocab_size())
-            .map(|id| {
-                let id = u16::try_from(id).map_err(|_| TrainError::CounterOverflow)?;
-                match tokenizer.token_bytes(id) {
-                    Some(bytes) => {
-                        u32::try_from(bytes.len()).map_err(|_| TrainError::CounterOverflow)
-                    }
-                    None if SpecialToken::from_id(id).is_some() => Ok(0),
-                    None => Err(TrainError::Batch(
-                        "tokenizer vocabulary has a missing piece",
-                    )),
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            batcher: Batcher::new(shards, plan)?,
+            batcher: if fixed_windows {
+                Batcher::with_fixed_windows(shards, plan, tokenizer, curriculum)?
+            } else {
+                Batcher::with_sampling(shards, plan, tokenizer, curriculum)?
+            },
             identity,
-            byte_lengths,
             raw_split,
             tokenizer,
         })
@@ -158,6 +161,10 @@ impl BatchSource for ShardSource<'_> {
         Some((self.raw_split, self.tokenizer))
     }
 
+    fn exposure<'a>(&self, cursor: &'a BatchCursor) -> Option<&'a Exposure> {
+        cursor.exposure()
+    }
+
     fn validate_cursor(&self, cursor: &BatchCursor) -> Result<(), SourceError> {
         Ok(self.batcher.validate_cursor(cursor)?)
     }
@@ -166,6 +173,9 @@ impl BatchSource for ShardSource<'_> {
         let Some((packed, next)) = self.batcher.next(cursor)? else {
             return Ok(None);
         };
+        let widths = self.batcher.token_byte_lengths().ok_or(TrainError::Batch(
+            "shard source requires a verified tokenizer width table",
+        ))?;
         let bytes = packed
             .target_ids
             .iter()
@@ -174,12 +184,10 @@ impl BatchSource for ShardSource<'_> {
                 if !valid {
                     return Ok(0);
                 }
-                self.byte_lengths
-                    .get(id as usize)
-                    .copied()
-                    .ok_or(TrainError::Batch(
-                        "target outside verified tokenizer vocabulary",
-                    ))
+                let width = widths.get(id as usize).copied().ok_or(TrainError::Batch(
+                    "target outside verified tokenizer vocabulary",
+                ))?;
+                u32::try_from(width).map_err(|_| TrainError::CounterOverflow)
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some((
@@ -418,6 +426,11 @@ pub struct StepReport {
     pub rate: ScheduledRate,
     /// Checked parameter, gradient and update norms and per-group rates.
     pub optimizer: UpdateStats,
+    /// Host critical-path interval enclosing forward/backward and accumulation.
+    /// This is not a GPU kernel timing and includes sampled model diagnostics.
+    pub forward_backward_elapsed: Duration,
+    /// Host critical-path data fetch, excluding the budget grant wait.
+    pub data_elapsed: Duration,
     /// Wall time spent in the optimiser, including required finite checks.
     pub optimizer_elapsed: Duration,
     /// Wall time for this accumulation and update.
@@ -440,6 +453,8 @@ pub enum Event<'a> {
         progress: &'a Progress,
         /// Metrics for this update.
         report: &'a StepReport,
+        /// Source coverage at the same committed cursor, not prefetched work.
+        exposure: Option<&'a Exposure>,
     },
     /// Independent, bounded validation completed for the given committed state.
     Validation {
@@ -447,6 +462,8 @@ pub enum Event<'a> {
         progress: &'a Progress,
         /// Measured evaluation metrics.
         report: &'a EvaluationReport,
+        /// Training exposure at this validation boundary.
+        exposure: Option<&'a Exposure>,
     },
     /// A native checkpoint is durable and eligible for registry publication.
     Checkpoint(&'a Published),
@@ -747,6 +764,11 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
     pub fn model(&self) -> &Model {
         &self.model
     }
+    /// Semantic matrix slices in the live optimiser, empty for an AdamW-only recipe.
+    pub fn muon_layout(&self) -> &[crate::optim::MuonParent] {
+        self.optimizer.muon_layout()
+    }
+
     /// Current runtime training device.
     pub fn device(&self) -> &Device {
         &self.device
@@ -803,7 +825,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             && self
                 .last_validation
                 .is_none_or(|last| last.step != self.progress.step)
-            && let Some(stop) = self.validate(eval, val, checkpoint_root, hooks, &clock)?
+            && let Some(stop) = self.validate(eval, val, source, checkpoint_root, hooks, &clock)?
         {
             reason = stop;
         }
@@ -913,6 +935,8 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                     loop_count: pending.loop_count,
                     rate,
                     optimizer: stats,
+                    forward_backward_elapsed: pending.forward_backward_elapsed,
+                    data_elapsed: pending.data_elapsed,
                     optimizer_elapsed,
                     update_elapsed,
                     tokens_per_second: pending.valid.get() as f64
@@ -923,6 +947,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                 hooks.report(Event::Step {
                     progress: &self.progress,
                     report: &report,
+                    exposure: source.exposure(&self.cursor),
                 })?;
             }
             if let Some(interval) = self.config.checkpoint_every
@@ -938,7 +963,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             }
             if let (Some(eval), Some(val)) = (self.config.validation, validation.as_deref_mut())
                 && step.get().is_multiple_of(eval.every_steps.get())
-                && let Some(stop) = self.validate(eval, val, root, hooks, clock)?
+                && let Some(stop) = self.validate(eval, val, source, root, hooks, clock)?
             {
                 return Ok(stop);
             }
@@ -978,8 +1003,10 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             if let Control::Stop(reason) = hooks.authorize(Operation::TrainBatch, &self.progress)? {
                 return Ok(Collection::Stopped(reason));
             }
-            let Some((batch, next)) = source.next(&pending.cursor).map_err(TrainError::Source)?
-            else {
+            let data_started = Instant::now();
+            let batch = source.next(&pending.cursor).map_err(TrainError::Source)?;
+            pending.data_elapsed += data_started.elapsed();
+            let Some((batch, next)) = batch else {
                 stop = Some(StopReason::DataExhausted);
                 break;
             };
@@ -1021,6 +1048,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             } else {
                 None
             };
+            let forward_started = Instant::now();
             let tensors = batch.into_tensors(&self.device, loop_count);
             let mut output = if capture {
                 self.model.forward_with_diagnostics(tensors.input)?
@@ -1049,6 +1077,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             }
             let grads = GradientsParams::from_grads(loss.sum_nll.backward(), &self.model);
             stability::accumulate(&self.model, &mut pending.gradients, grads)?;
+            pending.forward_backward_elapsed += forward_started.elapsed();
             pending.sum_nll += f64::from(*sum);
             pending.valid = pending.valid.checked_add(counts.valid)?;
             pending.processed = pending.processed.checked_add(counts.processed)?;
@@ -1070,6 +1099,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
         &mut self,
         cfg: ValidationConfig,
         validation: &mut Validation<'_, V>,
+        source: &impl BatchSource<Cursor = C>,
         root: &Path,
         hooks: &mut impl Hooks,
         clock: &Clock,
@@ -1118,6 +1148,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
         hooks.report(Event::Validation {
             progress: &self.progress,
             report: &report,
+            exposure: source.exposure(&self.cursor),
         })?;
         self.last_validation = Some(current);
         if self
@@ -1230,6 +1261,8 @@ struct Pending<C> {
     batches: u64,
     loop_count: Option<u32>,
     diagnostics: Option<Box<Diagnostics>>,
+    forward_backward_elapsed: Duration,
+    data_elapsed: Duration,
     started: Instant,
 }
 
@@ -1246,6 +1279,8 @@ impl<C> Pending<C> {
             batches: 0,
             loop_count,
             diagnostics: None,
+            forward_backward_elapsed: Duration::ZERO,
+            data_elapsed: Duration::ZERO,
             started: Instant::now(),
         }
     }
