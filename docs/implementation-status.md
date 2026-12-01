@@ -52,8 +52,8 @@ Defects found and fixed by these tests, each with a regression test:
 | A20 | Partial CPU | Scalar autodiff exercises pass in `lillm-core`. Learning chapters are not written. |
 | A21 | Open | No Studio yet. |
 | A22 | Partial CPU | The Parquet exporter passes typed round trip, multi-run ordering, nulls, partial-tail exclusion, watermark capture and "source never mutated". Not wired into the worker; CLI/API/GUI download open. |
-| A23 | Open | ONNX export and ORT parity code exist. The pinned runtime shell opened, but the filter `test(portable_exports)` selected zero tests; this is not parity evidence. |
-| A24 | Open | GGUF writer, quantisers and the pinned llama.cpp validator exist; parity needs the Nix shell. |
+| A23 | Partial CPU | ONNX Runtime 1.27.1 loaded dynamic dense and Qwen graphs and fixed Loop graphs at depths 1 and 3. Fixture probes cover lengths, masks, FP32 logits and greedy output. Worker/API and Studio publication are still open. |
+| A24 | Partial CPU | Pinned llama.cpp build 12359 matched tokenizer and unquantised logits for a trained Qwen fixture. Q8_0 and Q4_K_M loaded and scored text. Worker and Studio publication are still open. |
 | A25 | Partial CPU | R=1 dense equivalence, R>1 unroll with summed shared gradients, finite differences and variable-depth resume pass in `lillm-core` and `lillm-train::engine`. Looped loss reduction through the worker is open. |
 | A26 | Partial CPU | Separate logical KV slots, depth-switch re-prefill and cached/uncached parity pass. Recurrence GUI is open. |
 | A27 | Open | Three matched comparison configs exist (`configs/small-loop-*.toml`, `small-dense-depth8.toml`). No executed plans or UI. |
@@ -80,6 +80,18 @@ Defects found and fixed by these tests, each with a regression test:
 - `SQLX_OFFLINE=true cargo nextest run --offline -p lillm-train -E 'test(worker::tests::)' --no-fail-fast`: 7 passed. This includes immediate budget renewal, cancellation, process-group cleanup and restart recovery.
 - `SQLX_OFFLINE=true cargo nextest run --locked --offline -p lillm-data -p lillm-telemetry -p lillm-train -p lillm-server -p lillm-cli -E 'test(document_cap_rejects) | test(packed_pairs_cover) | test(reader_pages_while) | test(middle_corruption) | test(resume_replays_uncommitted_microbatch) | test(worker::tests::) | test(admission_requires_live_support) | binary(cpu_fixture)'`: 15 passed in 6.390 s, 126 filtered out. Both dense and recurrent interruption tests passed. The CLI fixture reproduced the metrics and sample above after the shard-bound change.
 - `SQLX_OFFLINE=true cargo clippy --locked --offline -p lillm-cli -p lillm-train -p lillm-registry --all-targets -- -D warnings`: passed after the same changes.
+
+## Portable CPU runtimes
+
+`nix develop --offline --command env SQLX_OFFLINE=true cargo nextest run --locked --offline -p lillm-inference --test portable_exports --no-capture` passed all four tests, no skips. It also checks native SafeTensors reload and unsupported cases. Repeated ONNX exports reuse the same process environment, but each opens its own runtime session.
+
+| GGUF fixture | File bytes | BPB | Observed greedy agreement |
+|---|---:|---:|---:|
+| FP32 | 3,492,768 | 2.948285 | 22/22 |
+| Q8_0 | 938,272 | 2.948679 | 21/22 |
+| Q4_K_M | 550,240 | 2.946165 | 15/24 |
+
+Unquantised max absolute logit difference was 0.0000014305115. Quantised quality numbers are for this fixture only. No steady-state speed claim. `SQLX_OFFLINE=true cargo clippy --locked --offline -p lillm-inference --all-targets -- -D warnings` passed.
 
 ## Commands and limits
 

@@ -8,7 +8,8 @@
 
 mod graph;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use burn::prelude::Device;
@@ -111,7 +112,7 @@ pub fn publish(
     let model_path = dir.join(MODEL);
     graph::write(&model_path, source, loop_count)?;
     let (sha256, bytes) = file_digest(&model_path, MAX_GRAPH)?;
-    let mut session = Session::builder(&environment)
+    let mut session = Session::builder(environment)
         .map_err(runtime)?
         .with_no_environment_execution_providers()
         .map_err(runtime)?
@@ -220,7 +221,11 @@ pub fn publish(
     Ok(report)
 }
 
-fn environment() -> Result<ort::environment::Environment, ExportError> {
+fn environment() -> Result<&'static ort::environment::Environment, ExportError> {
+    // ORT allows a single environment per process. Keeping a strong reference
+    // also keeps the default environment alive between sequential exports.
+    static RUNTIME: OnceLock<Result<(PathBuf, ort::environment::Environment), String>> =
+        OnceLock::new();
     let path = std::env::var_os("ORT_DYLIB_PATH")
         .filter(|p| !p.is_empty())
         .ok_or_else(|| {
@@ -237,9 +242,21 @@ fn environment() -> Result<ort::environment::Environment, ExportError> {
             canonical.display()
         )));
     }
-    ort::init_from(canonical)
-        .map_err(runtime)?
-        .with_name("lillm-export-cpu")
-        .build()
-        .map_err(runtime)
+    let (loaded_path, environment) = RUNTIME
+        .get_or_init(|| {
+            let environment = ort::init_from(&canonical)
+                .map_err(|error| error.to_string())?
+                .with_name("lillm-export-cpu")
+                .build()
+                .map_err(|error| error.to_string())?;
+            Ok((canonical.clone(), environment))
+        })
+        .as_ref()
+        .map_err(runtime)?;
+    if *loaded_path != canonical {
+        return Err(runtime(
+            "ONNX Runtime path changed after process initialisation",
+        ));
+    }
+    Ok(environment)
 }
