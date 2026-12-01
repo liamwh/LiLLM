@@ -4,11 +4,14 @@ use std::path::{Path, PathBuf};
 
 use burn::prelude::Device;
 use lillm_core::model::Model;
+use lillm_data::dataset::{Corpus, CorpusManifest, Split};
 use lillm_data::tokenizer::BpeTokenizer;
 use lillm_registry::{CheckpointRecord, Db, ResourceStatus};
-use lillm_train::checkpoint::{self, Manifest};
+use lillm_train::checkpoint::{self, Manifest, Stage};
 use lillm_train::config::Sha256Digest;
 use uuid::Uuid;
+
+use crate::data_jobs::{PreparedManifest, load_registered_corpus};
 
 use super::{JobResult, invalid};
 
@@ -17,6 +20,8 @@ const MAX_METADATA: u64 = 16 * 1024 * 1024;
 pub(super) struct Source {
     path: PathBuf,
     pub record: CheckpointRecord,
+    dataset_id: Uuid,
+    tokenizer_id: Uuid,
     pub digest: Sha256Digest,
     pub manifest: Manifest,
     pub tokenizer: BpeTokenizer,
@@ -83,6 +88,8 @@ impl Source {
         Ok(Self {
             path,
             record,
+            dataset_id: run.dataset_id,
+            tokenizer_id: run.tokenizer_id,
             digest,
             manifest,
             tokenizer,
@@ -98,6 +105,60 @@ impl Source {
         }
         device.sync()?;
         Ok(model)
+    }
+
+    pub async fn licence(&self, db: &Db) -> JobResult<String> {
+        let record = db
+            .registry()
+            .get_dataset(self.dataset_id)
+            .await?
+            .ok_or_else(|| invalid("checkpoint source dataset is missing"))?;
+        let registered: CorpusManifest = serde_json::from_value(record.manifest_json)?;
+        let provenance = registered.provenance;
+        Ok(format!(
+            "Training corpus: {} ({}, revision {}). Dataset licence: {} ({}). \
+             Check the corpus and tokenizer terms before redistributing this model.",
+            provenance.source,
+            provenance.url,
+            provenance.revision,
+            provenance.licence,
+            provenance.licence_url,
+        ))
+    }
+
+    pub async fn held_out_corpus(&self, db: &Db, home: &Path) -> JobResult<Corpus> {
+        if self.manifest.metadata.stage != Stage::Pretrain {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "PTQ cannot establish test-split isolation for this training stage",
+            )
+            .into());
+        }
+        let dataset = db
+            .registry()
+            .get_dataset(self.dataset_id)
+            .await?
+            .ok_or_else(|| invalid("checkpoint source dataset is missing"))?;
+        let corpus = load_registered_corpus(home, &dataset)?;
+        // Tie the raw held-out corpus to the immutable train shards actually
+        // used by the checkpoint, not just the current run's dataset UUID.
+        let prepared = PreparedManifest::open(home, self.dataset_id, self.tokenizer_id)?;
+        let train = prepared.open_split(Split::Train)?;
+        let manifest = train.manifest();
+        let original = corpus.manifest();
+        if Sha256Digest::from(train.digest()) != self.manifest.metadata.data.dataset
+            || Sha256Digest::from(manifest.tokenizer_sha256)
+                != self.manifest.metadata.data.tokenizer
+            || manifest.dataset_id != original.dataset_id
+            || manifest.provenance != original.provenance
+            || manifest.source_documents_sha256
+                != original.splits[Split::Train as usize].documents_sha256
+        {
+            return Err(
+                invalid("held-out corpus does not match the checkpoint's training shards").into(),
+            );
+        }
+        Ok(corpus)
     }
 }
 

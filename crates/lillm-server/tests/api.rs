@@ -12,6 +12,7 @@ use lillm_telemetry::events::{EventKind, StreamId, StreamKind};
 use lillm_telemetry::jsonl::JsonlLog;
 use lillm_telemetry::ledger::{Ledger, NewApproval, Owner};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -239,7 +240,8 @@ async fn admission_requires_live_support_and_replays_same_job_across_router_rest
 #[tokio::test]
 async fn rejects_symlink_download_even_for_registry_validated_export() {
     let (dir, app, db, _ledger) = setup().await;
-    let digest = "a".repeat(64);
+    let sha256 = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let digest = sha256(b"{}");
     let directory = dir.path().join("exports").join(&digest);
     std::fs::create_dir_all(&directory).unwrap();
     let id = Uuid::now_v7();
@@ -252,7 +254,13 @@ async fn rejects_symlink_download_even_for_registry_validated_export() {
             source_run_ids: Vec::new(),
             request_json: json!({}),
             status: ExportStatus::Validated,
-            validation_json: Some(json!({})),
+            validation_json: Some(json!({
+                "files": {
+                    "manifest.json": {"sha256": digest, "bytes": 2},
+                    "metrics.parquet": {"sha256": sha256(b"public"), "bytes": 6},
+                    "../private": {"sha256": sha256(b"secret"), "bytes": 6}
+                }
+            })),
             file_path_digest: Some(digest),
             file_bytes: Some(6),
             runtime_versions_json: json!({}),
@@ -286,6 +294,61 @@ async fn rejects_symlink_download_even_for_registry_validated_export() {
         to_bytes(published.into_body(), 6).await.unwrap(),
         "public",
         "download streams the validated registry file"
+    );
+
+    std::fs::write(directory.join("manifest.json"), "{}").unwrap();
+    let manifest = send(
+        &app,
+        request("GET", &format!("{route}?member=manifest.json")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        manifest.status(),
+        StatusCode::OK,
+        "registered manifest can be downloaded"
+    );
+    assert_eq!(
+        to_bytes(manifest.into_body(), 2).await.unwrap(),
+        "{}",
+        "intact manifest bytes"
+    );
+    for member in ["%2e%2e%2fprivate", "config.json", "source%2fmanifest.json"] {
+        let response = send(
+            &app,
+            request("GET", &format!("{route}?member={member}")),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "reject unlisted member {member}"
+        );
+    }
+    std::fs::write(directory.join("manifest.json"), "changed").unwrap();
+    let changed = send(
+        &app,
+        request("GET", &format!("{route}?member=manifest.json")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        changed.status(),
+        StatusCode::CONFLICT,
+        "an altered member size is never served"
+    );
+    std::fs::write(directory.join("manifest.json"), "[]").unwrap();
+    let corrupted = send(
+        &app,
+        request("GET", &format!("{route}?member=manifest.json")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        corrupted.status(),
+        StatusCode::CONFLICT,
+        "same-size corruption is rejected"
     );
 }
 

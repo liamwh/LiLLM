@@ -1546,6 +1546,147 @@ async fn queue_lifecycle_reserves_export_uuid_across_job_kinds_and_completion() 
     );
 }
 
+#[tokio::test]
+async fn model_export_publication_fences_cancel_and_recovers_renamed_bytes() {
+    use crate::specs::{DeviceSelection, ExportDtype, JobEnvelope, JobSpec, ModelFormat};
+    use std::{fs, io};
+
+    let db = Db::open_in_memory().await.unwrap();
+    let fixture = registry_fixture(&db).await;
+    let root = tempfile::tempdir().unwrap();
+    let queue = db.jobs();
+    let registry = db.registry();
+    for cancel in [true, false] {
+        let id = Uuid::now_v7();
+        let checkpoint = &fixture.checkpoint;
+        let spec = JobSpec::ExportModel {
+            export_id: id,
+            checkpoint_id: checkpoint.id,
+            format: ModelFormat::SafeTensors,
+            dtype: ExportDtype::F32,
+            loops: None,
+            gguf_quantisation: None,
+        };
+        let request_json = serde_json::to_value(&spec).unwrap();
+        let payload =
+            serde_json::to_value(JobEnvelope::new(spec, DeviceSelection::Cpu, None)).unwrap();
+        let job = enqueue(
+            &queue,
+            NewJob {
+                payload,
+                ..job(JobKind::ExportModel, None, 0, false)
+            },
+        )
+        .await;
+        let owner = worker(51 + u32::from(cancel), false);
+        let claim = queue
+            .claim_next_with_kinds(&owner, &[JobKind::ExportModel])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.record.id, job.id, "claim the intended export job");
+        let guarded = registry.for_attempt(&claim);
+        let digest = if cancel { "a" } else { "d" }.repeat(64);
+        let staged = root.path().join(format!("staged-{id}"));
+        let destination = root.path().join(&digest);
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("model.safetensors"), b"verified fixture bytes").unwrap();
+        let pending = ExportRecord {
+            id,
+            kind: ExportKind::Model,
+            format: "safe_tensors".into(),
+            source_checkpoint_id: Some(checkpoint.id),
+            source_run_ids: Vec::new(),
+            request_json,
+            status: ExportStatus::Running,
+            validation_json: Some(json!({"checkpoint_sha256":checkpoint.path_digest})),
+            file_path_digest: Some(digest),
+            file_bytes: Some(22),
+            runtime_versions_json: json!({}),
+            created_at: Timestamp::now(),
+            finished_at: None,
+            reason: None,
+        };
+        guarded.insert_export(&pending).await.unwrap();
+        let verified = ExportRecord {
+            status: ExportStatus::Validated,
+            finished_at: Some(Timestamp::now()),
+            ..pending.clone()
+        };
+        let wrong_source = ExportRecord {
+            validation_json: Some(json!({"checkpoint_sha256":"0".repeat(64)})),
+            ..verified.clone()
+        };
+        assert!(
+            !guarded
+                .publish_export(&wrong_source, &destination, || fs::rename(
+                    &staged,
+                    &destination
+                ))
+                .await
+                .unwrap(),
+            "a receipt for a different source digest cannot move the directory",
+        );
+        if cancel {
+            queue
+                .request_cancel(job.id, "fixture operator request")
+                .await
+                .unwrap();
+            assert!(
+                matches!(guarded.publish_export(&verified, &destination, || fs::rename(&staged, &destination)).await,
+                    Err(RegistryError::StaleFence(stale)) if stale == job.id),
+                "durable cancellation must win before filesystem publication",
+            );
+            assert!(
+                !destination.exists(),
+                "cancellation never invokes filesystem commit"
+            );
+            assert_eq!(
+                registry.get_export(id).await.unwrap(),
+                Some(pending),
+                "pending row does not become downloadable"
+            );
+        } else {
+            assert!(
+                matches!(
+                    guarded
+                        .publish_export(&verified, &destination, || {
+                            fs::rename(&staged, &destination)?;
+                            Err(io::Error::other("simulated directory fsync failure"))
+                        })
+                        .await,
+                    Err(RegistryError::Filesystem { .. })
+                ),
+                "a filesystem failure prevents SQLite publication even after rename",
+            );
+            assert_eq!(
+                registry.get_export(id).await.unwrap(),
+                Some(pending),
+                "transaction rollback preserves recovery receipt"
+            );
+            assert!(
+                guarded
+                    .publish_export(&verified, &destination, || {
+                        fs::File::open(root.path())?.sync_all()
+                    })
+                    .await
+                    .unwrap(),
+                "retry can commit the verified existing directory"
+            );
+            assert_eq!(
+                fs::read(destination.join("model.safetensors")).unwrap(),
+                b"verified fixture bytes",
+                "retry preserves the original artefact without repeating the rename"
+            );
+            assert_eq!(
+                registry.get_export(id).await.unwrap(),
+                Some(verified),
+                "only successful commit makes evidence downloadable"
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn system_probe_compares_linux_process_start_ticks_and_boot_id() {

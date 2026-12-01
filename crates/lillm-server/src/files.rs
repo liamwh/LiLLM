@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -9,13 +9,36 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use lillm_registry::ExportStatus;
 use rustix::fs::{Mode, OFlags};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use utoipa::IntoParams;
 use uuid::Uuid;
 
-use crate::errors::{ApiError, ApiResult, ErrorBody, Id};
+use crate::errors::{ApiError, ApiResult, ErrorBody, Id, Params};
 use crate::wire::digest;
+
+fn verify_digest(file: &mut File, bytes: u64, expected: &str) -> ApiResult<()> {
+    let mut sha = Sha256::new();
+    let mut reader = Read::take(&mut *file, bytes);
+    let mut buf = [0; 8192];
+    loop {
+        let count = reader.read(&mut buf).map_err(ApiError::internal)?;
+        if count == 0 {
+            break;
+        }
+        sha.update(&buf[..count]);
+    }
+    if reader.limit() != 0 || hex::encode(sha.finalize()) != expected {
+        return Err(ApiError::conflict(
+            "export_integrity",
+            "Published export checksum does not match the registry",
+        ));
+    }
+    file.rewind().map_err(ApiError::internal)
+}
 
 /// The FD anchors each open even if a directory is renamed during the request.
 #[derive(Clone)]
@@ -214,12 +237,63 @@ pub(crate) async fn studio(
     Ok(response)
 }
 
-#[utoipa::path(get, path = "/exports/{id}/download", params(("id" = Uuid, Path)),
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct ExportDownload {
+    /// Omit for the primary artefact. Sidecars must appear in its verified inventory.
+    member: Option<String>,
+}
+
+fn primary_file(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "parquet" => "metrics.parquet",
+        "safe_tensors" | "safetensors" => "model.safetensors",
+        "onnx" => "model.onnx",
+        "gguf" => "model.gguf",
+        "packed_safetensors" => "packed.safetensors",
+        _ => return None,
+    })
+}
+
+fn sidecar(format: &str, member: &str) -> bool {
+    const BUNDLE: &[&str] = &[
+        "model.safetensors",
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_manifest.json",
+        "generation_config.json",
+        "README.md",
+        "manifest.json",
+    ];
+    const EXTERNAL: &[&str] = &[
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_manifest.json",
+        "generation_config.json",
+        "manifest.json",
+    ];
+    match format {
+        "safe_tensors" | "safetensors" => BUNDLE.contains(&member),
+        "onnx" | "gguf" => EXTERNAL.contains(&member),
+        "packed_safetensors" => {
+            member == "manifest.json"
+                || member
+                    .strip_prefix("source/")
+                    .is_some_and(|name| BUNDLE.contains(&name))
+        }
+        "parquet" => member == "manifest.json",
+        _ => false,
+    }
+}
+
+#[utoipa::path(get, path = "/exports/{id}/download", params(("id" = Uuid, Path), ExportDownload),
     responses((status = 200, description = "Registry-validated artefact", content_type = "application/octet-stream"),
     (status = 404, body = ErrorBody), (status = 409, body = ErrorBody)))]
 pub(crate) async fn download(
     State(state): State<crate::State>,
     Id(id): Id<Uuid>,
+    Params(query): Params<ExportDownload>,
     method: Method,
 ) -> ApiResult<Response> {
     let record = state
@@ -240,25 +314,47 @@ pub(crate) async fn download(
             "No validated artefact is published",
         ));
     }
-    let filename = match record.format.as_str() {
-        "parquet" => "metrics.parquet",
-        "safe_tensors" | "safetensors" => "model.safetensors",
-        "onnx" => "model.onnx",
-        "gguf" => "model.gguf",
-        _ => {
-            return Err(ApiError::conflict(
-                "export_format",
-                "This export has no supported download format",
-            ));
+    let primary = primary_file(&record.format).ok_or_else(|| {
+        ApiError::conflict(
+            "export_format",
+            "This export has no supported download format",
+        )
+    })?;
+    let filename = query.member.unwrap_or_else(|| primary.to_owned());
+    let files = record
+        .validation_json
+        .as_ref()
+        .and_then(|value| value.get("files"));
+    let listed = files.and_then(|files| files.get(&filename));
+    let entry = listed.and_then(|entry| {
+        let bytes = entry.get("bytes")?.as_u64()?;
+        let sha = entry.get("sha256")?.as_str().filter(|sha| digest(sha))?;
+        Some((bytes, sha.to_owned()))
+    });
+    let (expected_bytes, expected_sha) = if filename == primary {
+        let bytes = record.file_bytes.ok_or_else(invalid_export_receipt)?;
+        match entry {
+            Some((size, sha)) if size == bytes => (bytes, Some(sha)),
+            _ => return Err(invalid_export_receipt()),
         }
+    } else {
+        if !sidecar(&record.format, &filename) || listed.is_none() {
+            return Err(ApiError::missing("Export member not found"));
+        }
+        let (size, sha) = entry.ok_or_else(invalid_export_receipt)?;
+        (size, Some(sha))
     };
+    if filename == "manifest.json" && expected_sha.as_deref() != Some(&path_digest) {
+        return Err(invalid_export_receipt());
+    }
+    let attachment = filename.rsplit('/').next().unwrap_or(&filename).to_owned();
     let permit = state.streams.clone().try_acquire_owned().map_err(|_| {
         ApiError::unavailable("reader_limit", "Too many active file or event streams")
     })?;
     let root = state.root.clone();
     let (file, length) = blocking(&state, move || {
         let path = Path::new("exports").join(path_digest).join(filename);
-        let file = root.file(&path).map_err(|error| {
+        let mut file = root.file(&path).map_err(|error| {
             if missing_file(&error) {
                 ApiError::missing("Published export file not found")
             } else {
@@ -266,12 +362,15 @@ pub(crate) async fn download(
             }
         })?;
         let length = file.metadata().map_err(ApiError::internal)?.len();
-        if record.file_bytes != Some(length) {
+        if length != expected_bytes {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "export_integrity",
                 "Published export size does not match the registry",
             ));
+        }
+        if let Some(sha) = expected_sha {
+            verify_digest(&mut file, length, &sha)?;
         }
         Ok((file, length))
     })
@@ -284,8 +383,15 @@ pub(crate) async fn download(
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+        HeaderValue::from_str(&format!("attachment; filename=\"{attachment}\""))
             .map_err(ApiError::internal)?,
     );
     Ok(response)
+}
+
+fn invalid_export_receipt() -> ApiError {
+    ApiError::conflict(
+        "export_integrity",
+        "Published export inventory does not match the registry",
+    )
 }

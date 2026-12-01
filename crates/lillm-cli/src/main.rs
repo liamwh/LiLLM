@@ -28,7 +28,7 @@ use lillm_registry::specs::{
     DatasetSource, ExportDtype, GgufQuantisation, JobEnvelope, JobSpec, ModelFormat,
     PretokenizerProfileName,
 };
-use lillm_registry::{Db, ExportStatus, JobFilter, JobKind, JobRecord, JobStatus, Page};
+use lillm_registry::{Db, JobFilter, JobKind, JobRecord, JobStatus, Page};
 use lillm_server::{ServerConfig, admit_job};
 use lillm_telemetry::events::{StreamId, StreamKind};
 use lillm_telemetry::ledger::Ledger;
@@ -374,9 +374,8 @@ async fn run(cli: Cli) -> Result<()> {
                 .get_export(export)
                 .await?
                 .ok_or_else(|| eyre!("export {export} not found"))?;
-            if record.status != ExportStatus::Validated || record.validation_json.is_none() {
-                bail!("export {export} has no successful independent validation");
-            }
+            inference_jobs::verify_published(&home, &record)
+                .map_err(|error| eyre!("export {export} failed verification: {error}"))?;
             print(&record, compact)
         }
         Command::Train(Train::Pretrain {
@@ -914,7 +913,11 @@ async fn generate(db: &Db, ledger: &Ledger, request: Generate, compact: bool) ->
 
 fn job_kinds(cuda: bool) -> Vec<JobKind> {
     if cuda {
-        inference_jobs::KINDS.to_vec()
+        inference_jobs::KINDS
+            .iter()
+            .copied()
+            .filter(|kind| matches!(kind, JobKind::Generate | JobKind::Inspect))
+            .collect()
     } else {
         [data_jobs::KINDS, train_jobs::KINDS, inference_jobs::KINDS].concat()
     }

@@ -10,6 +10,8 @@ use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use assert_cmd::cargo::cargo_bin;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
 use burn::prelude::{Device, Tensor};
 use burn::tensor::TensorData;
 use jiff::Timestamp;
@@ -20,17 +22,23 @@ use lillm_data::batching::BatchConfig;
 use lillm_data::dataset::Split;
 use lillm_data::shards::ShardSet;
 use lillm_data::tokenizer::BpeTokenizer;
-use lillm_registry::{CheckpointRecord, Db, JobRecord, JobStatus, Page, RunRecord};
+use lillm_inference::{bundle::VerifiedBundle, quantisation::QuantisedModel};
+use lillm_registry::specs::{JobEnvelope, JobSpec};
+use lillm_registry::{CheckpointRecord, Db, ExportRecord, JobRecord, JobStatus, Page, RunRecord};
+use lillm_server::{ServerConfig, router};
 use lillm_telemetry::energy::EnergySourceKind;
 use lillm_telemetry::events::{EventKind, RawEvent, ValidationPayload};
 use lillm_telemetry::ledger::{Ledger, NewApproval, Owner};
 use lillm_train::checkpoint;
-use lillm_train::config::{DeviceConfig, Limits, Precision, Seeds, TrainConfig, ValidationConfig};
+use lillm_train::config::{
+    DeviceConfig, Limits, Precision, Seeds, Sha256Digest, TrainConfig, ValidationConfig,
+};
 use lillm_train::optim::{MatrixOptimizer, Muon, MuonScaling, OptimizerConfig};
 use lillm_train::pretrain::{BatchSource, ShardSource};
 use lillm_train::scheduler::Schedule;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 struct Worker(Child);
 
@@ -199,15 +207,36 @@ fn oracle(
 
 #[tokio::test]
 async fn variable_depth_muon_and_cache_through_cli_worker() {
-    exercise_training(true).await;
+    exercise_training(Fixture::Recurrent).await;
 }
 
 #[tokio::test]
 async fn cpu_fixture_through_cli_worker() {
-    exercise_training(false).await;
+    exercise_training(Fixture::Dense).await;
 }
 
-async fn exercise_training(recurrent: bool) {
+#[tokio::test]
+async fn native_exports_through_cpu_worker() {
+    exercise_training(Fixture::NativeExports).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned CPU Nix shell with ONNX Runtime and llama.cpp"]
+async fn independent_runtime_exports_through_cpu_worker() {
+    exercise_training(Fixture::ExternalExports).await;
+}
+
+#[derive(Clone, Copy)]
+enum Fixture {
+    Dense,
+    Recurrent,
+    NativeExports,
+    ExternalExports,
+}
+
+async fn exercise_training(fixture: Fixture) {
+    let recurrent = matches!(fixture, Fixture::Recurrent);
+    let qwen = matches!(fixture, Fixture::ExternalExports);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let _: Value = cli(home, &["init"]);
@@ -278,6 +307,8 @@ async fn exercise_training(recurrent: bool) {
             &dataset,
             "--vocab-size",
             "273",
+            "--profile",
+            if qwen { "qwen2" } else { "lillm-default" },
         ],
     )
     .id
@@ -334,6 +365,9 @@ async fn exercise_training(recurrent: bool) {
         &["data", "inspect", &dataset, "--tokenizer", &tokenizer],
     );
     let mut recipe = recipe(&data["prepared"]);
+    if qwen {
+        configure_qwen(&mut recipe);
+    }
     let loop_count = if recurrent {
         configure_recurrence(&mut recipe);
         Some(2)
@@ -372,7 +406,11 @@ async fn exercise_training(recurrent: bool) {
         .unwrap()
         .unwrap();
     assert!(checkpoint.verified);
-    assert_eq!(checkpoint.optimizer_step, 12);
+    assert_eq!(
+        checkpoint.optimizer_step,
+        recipe.limits.max_steps.get(),
+        "checkpoint records all requested updates"
+    );
     let initial = db
         .registry()
         .list_checkpoints(Page::default())
@@ -459,6 +497,11 @@ async fn exercise_training(recurrent: bool) {
             "the trained checkpoint must emit decoded text: {frames:?}"
         );
     }
+    match fixture {
+        Fixture::NativeExports => check_native_exports(home, &checkpoint).await,
+        Fixture::ExternalExports => check_external_exports(home, &checkpoint),
+        Fixture::Dense | Fixture::Recurrent => {}
+    }
     let status = ledger.status().await.unwrap();
     assert!(status.charged_micro_eur > 0);
     assert_eq!(
@@ -478,6 +521,240 @@ async fn exercise_training(recurrent: bool) {
             ce,
             ce.exp(),
             reported.bpb.unwrap()
+        );
+    }
+}
+
+fn configure_qwen(recipe: &mut TrainConfig) {
+    let vocab = recipe.model.shape().vocab_size;
+    recipe.model = ModelConfig::from_json_value(json!({
+        "schema_version": 1, "family": "qwen-compatible",
+        "shape": {
+            "vocab_size": vocab, "d_model": 256, "n_layers": 2, "n_q_heads": 4,
+            "n_kv_heads": 2, "d_head": 64, "context_length": 16,
+            "mlp": {"activation": "swiglu", "hidden": 256}
+        },
+        "embeddings": {"tied": true}
+    }))
+    .unwrap();
+    let steps = NonZeroU64::new(3).unwrap();
+    recipe.limits.max_steps = OptimizerStep::new(steps.get());
+    recipe.validation.as_mut().unwrap().every_steps = steps;
+    if let MatrixOptimizer::AdamW(matrix) = &mut recipe.optimizer.matrix {
+        matrix.rate.peak_lr = 0.002;
+    }
+    recipe.optimizer.embedding.rate.peak_lr = 0.002;
+}
+
+fn validated_export(
+    home: &Path,
+    checkpoint: &CheckpointRecord,
+    args: &[&str],
+) -> (ExportRecord, std::path::PathBuf) {
+    let checkpoint_id = checkpoint.id.to_string();
+    let args = [args, &["--checkpoint", &checkpoint_id]].concat();
+    let completed = job(home, &args);
+    let envelope: JobEnvelope = serde_json::from_value(completed.payload).unwrap();
+    let export_id = match envelope.spec {
+        JobSpec::ExportModel { export_id, .. } | JobSpec::Quantise { export_id, .. } => {
+            export_id.to_string()
+        }
+        _ => panic!("fixture must submit a model export or PTQ"),
+    };
+    let record: ExportRecord = cli(home, &["model", "validate-export", "--export", &export_id]);
+    assert_eq!(
+        record.source_checkpoint_id,
+        Some(checkpoint.id),
+        "published lineage"
+    );
+    let digest = record.file_path_digest.as_ref().unwrap();
+    let root = home.join("exports").join(digest);
+    let manifest = fs::read(root.join("manifest.json")).unwrap();
+    assert_eq!(
+        &Sha256Digest::of(&manifest).to_string(),
+        digest,
+        "publication path binds the manifest bytes"
+    );
+    let receipt = record.validation_json.as_ref().unwrap();
+    let primary = root.join(receipt["primary"].as_str().unwrap());
+    assert_eq!(
+        record.file_bytes,
+        Some(fs::metadata(primary).unwrap().len()),
+        "registry binds the actual model file"
+    );
+    (record, root)
+}
+
+async fn check_native_exports(home: &Path, checkpoint: &CheckpointRecord) {
+    let app = router(ServerConfig::local(
+        "127.0.0.1:8080".parse().unwrap(),
+        home.to_owned(),
+    ))
+    .await
+    .unwrap();
+    let (_, native) = validated_export(
+        home,
+        checkpoint,
+        &["model", "export", "--format", "safetensors"],
+    );
+    assert!(
+        VerifiedBundle::open(native).is_ok(),
+        "native reader accepts the published canonical bundle"
+    );
+    for (bits, precision) in [("4", "int4"), ("8", "int8")] {
+        let (record, root) = validated_export(home, checkpoint, &["quantise", "--bits", bits]);
+        let source = VerifiedBundle::open(root.join("source")).unwrap();
+        let packed = QuantisedModel::open(&root, &source).unwrap();
+        let receipt = record.validation_json.as_ref().unwrap();
+        assert_eq!(
+            receipt["manifest"]["precision"], precision,
+            "requested packing algorithm"
+        );
+        assert_eq!(
+            receipt["held_out"]["split"], "test",
+            "PTQ never scores on the training split"
+        );
+        let report = packed.manifest();
+        assert!(report.baseline.text_bytes > 0, "PTQ scored real raw bytes");
+        assert_eq!(
+            report.baseline.text_bytes, report.quantised.text_bytes,
+            "both scores share the same bytes"
+        );
+        assert!(
+            report.quantised.bits_per_byte.is_finite(),
+            "loaded packed weights produced finite quality metrics"
+        );
+
+        let config = fs::read(root.join("source/config.json")).unwrap();
+        let mut weights = fs::read(root.join("packed.safetensors")).unwrap();
+        for (query, expected) in [
+            ("", weights.as_slice()),
+            ("?member=source%2fconfig.json", config.as_slice()),
+        ] {
+            let response = download(&app, &record, query).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "registered PTQ member {query}"
+            );
+            assert_eq!(
+                to_bytes(response.into_body(), expected.len())
+                    .await
+                    .unwrap(),
+                expected,
+                "API serves the registered member bytes"
+            );
+        }
+        weights[0] ^= 1;
+        fs::write(root.join("packed.safetensors"), weights).unwrap();
+        assert_eq!(
+            download(&app, &record, "").await.status(),
+            StatusCode::CONFLICT,
+            "same-size corruption must fail API download"
+        );
+        let rejected = command(home)
+            .args([
+                "model",
+                "validate-export",
+                "--export",
+                &record.id.to_string(),
+            ])
+            .assert()
+            .failure();
+        assert!(
+            String::from_utf8_lossy(&rejected.get_output().stderr).contains("checksum"),
+            "same-size corruption must fail CLI readback"
+        );
+    }
+    let unsupported = command(home)
+        .args([
+            "model",
+            "export",
+            "--format",
+            "gguf",
+            "--checkpoint",
+            &checkpoint.id.to_string(),
+            "--wait",
+        ])
+        .assert()
+        .failure();
+    let job: JobRecord = serde_json::from_slice(&unsupported.get_output().stdout).unwrap();
+    assert_eq!(
+        job.status,
+        JobStatus::Failed,
+        "non-Qwen GGUF cannot complete"
+    );
+    let envelope: JobEnvelope = serde_json::from_value(job.payload).unwrap();
+    let JobSpec::ExportModel { export_id, .. } = envelope.spec else {
+        panic!("expected GGUF job payload");
+    };
+    let db = Db::open(home.join("registry.sqlite3")).await.unwrap();
+    let record = db.registry().get_export(export_id).await.unwrap().unwrap();
+    assert_eq!(
+        record.status,
+        lillm_registry::ExportStatus::Unsupported,
+        "preserve unsupported configuration evidence"
+    );
+    assert!(
+        record.file_path_digest.is_none(),
+        "unsupported GGUF cannot reference a published artefact"
+    );
+    assert_eq!(
+        download(&app, &record, "").await.status(),
+        StatusCode::CONFLICT,
+        "unsupported export cannot be downloaded"
+    );
+}
+
+async fn download(
+    app: &axum::Router,
+    export: &ExportRecord,
+    query: &str,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::get(format!("/api/v1/exports/{}/download{query}", export.id))
+                .header("host", "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+fn check_external_exports(home: &Path, checkpoint: &CheckpointRecord) {
+    let (onnx, _) = validated_export(home, checkpoint, &["model", "export", "--format", "onnx"]);
+    let proof = &onnx.validation_json.unwrap()["manifest"];
+    assert_eq!(
+        proof["onnx_runtime"], "1.27.1",
+        "pinned runtime validated the published graph"
+    );
+    assert!(
+        proof["logits"]["max_absolute_error"].as_f64().unwrap() < 3e-5,
+        "ONNX logits match native logits"
+    );
+    for (quantisation, precision) in [("none", "f32"), ("q8_0", "q8_0"), ("q4_k_m", "q4_k_m")] {
+        let (gguf, _) = validated_export(
+            home,
+            checkpoint,
+            &[
+                "model",
+                "export",
+                "--format",
+                "gguf",
+                "--quantisation",
+                quantisation,
+            ],
+        );
+        let receipt = gguf.validation_json.unwrap();
+        let proof = &receipt["manifest"];
+        assert_eq!(
+            proof["precision"], precision,
+            "llama.cpp loaded the requested packed file"
+        );
+        assert!(
+            proof["fp32_parity"]["max_absolute_error"].as_f64().unwrap() < 3e-5,
+            "independent llama.cpp FP32 logits match native logits"
         );
     }
 }

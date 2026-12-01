@@ -18,11 +18,16 @@ use lillm_telemetry::jsonl::{FlushPolicy, JsonlLog};
 use lillm_train::config::DeviceConfig;
 use lillm_train::worker::{ChildContext, WorkerError};
 
-pub(crate) use export::{export_model, quantise};
+pub(crate) use export::{export_model, quantise, verify_published};
 pub(crate) use generate::generate;
 pub(crate) use inspect::inspect;
 
-pub(crate) const KINDS: &[JobKind] = &[JobKind::Generate, JobKind::Inspect];
+pub(crate) const KINDS: &[JobKind] = &[
+    JobKind::Generate,
+    JobKind::Inspect,
+    JobKind::ExportModel,
+    JobKind::Quantise,
+];
 
 type JobResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

@@ -418,6 +418,16 @@ impl<'db> Registry<'db> {
         path: &Path,
         publish: impl FnOnce() -> std::io::Result<T>,
     ) -> Result<T, RegistryError> {
+        let tx = self.begin_publish().await?;
+        let artefact = publish().map_err(|source| RegistryError::Filesystem {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        tx.commit().await?;
+        Ok(artefact)
+    }
+
+    async fn begin_publish(&self) -> Result<Transaction<'static, Sqlite>, RegistryError> {
         let claim = self.attempt.ok_or(RegistryError::NotAttemptBound)?;
         let mut tx = self.db.begin_write().await?;
         let id = claim.record.id;
@@ -434,12 +444,7 @@ impl<'db> Registry<'db> {
         if !current {
             return Err(RegistryError::StaleFence(id));
         }
-        let artefact = publish().map_err(|source| RegistryError::Filesystem {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        tx.commit().await?;
-        Ok(artefact)
+        Ok(tx)
     }
 
     /// Change dataset availability; returns whether the row exists.
@@ -533,6 +538,115 @@ impl<'db> Registry<'db> {
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(updated.rows_affected() == 1)
+    }
+
+    /// Validate one pending model export while serialising filesystem publication
+    /// with job cancellation and claim recovery. The callback may only install
+    /// already verified bytes (or reuse their independently checked destination)
+    /// and sync directory entries. A commit error can leave unreferenced files,
+    /// but readers cannot see a validated row before the filesystem commit.
+    pub async fn publish_export(
+        &self,
+        record: &ExportRecord,
+        path: &Path,
+        publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<bool, RegistryError> {
+        use crate::specs::{JobEnvelope, JobSpec, ModelFormat};
+
+        let claim = self.attempt.ok_or(RegistryError::NotAttemptBound)?;
+        let Ok(payload) = JobEnvelope::deserialize(&claim.record.payload) else {
+            return Ok(false);
+        };
+        let (export_id, checkpoint_id, format) = match (claim.record.kind, &payload.spec) {
+            (
+                JobKind::ExportModel,
+                JobSpec::ExportModel {
+                    export_id,
+                    checkpoint_id,
+                    format,
+                    ..
+                },
+            ) => {
+                let format = match format {
+                    ModelFormat::SafeTensors => "safe_tensors",
+                    ModelFormat::Onnx => "onnx",
+                    ModelFormat::Gguf => "gguf",
+                };
+                (*export_id, *checkpoint_id, format)
+            }
+            (
+                JobKind::Quantise,
+                JobSpec::Quantise {
+                    export_id,
+                    checkpoint_id,
+                    ..
+                },
+            ) => (*export_id, *checkpoint_id, "packed_safetensors"),
+            _ => return Ok(false),
+        };
+        if record.status != ExportStatus::Validated
+            || record.id != export_id
+            || record.kind != ExportKind::Model
+            || record.source_checkpoint_id != Some(checkpoint_id)
+            || !record.source_run_ids.is_empty()
+            || record.format != format
+            || !serde_json::to_value(&payload.spec).is_ok_and(|spec| spec == record.request_json)
+            || record.file_bytes.is_none_or(|bytes| bytes == 0)
+            || record.finished_at.is_none()
+            || record.reason.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(digest) = record.file_path_digest.as_deref() else {
+            return Ok(false);
+        };
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || path.file_name().and_then(|name| name.to_str()) != Some(digest)
+        {
+            return Err(RegistryError::InvalidPathDigest(digest.into()));
+        }
+        let Some(checkpoint_digest) = record
+            .validation_json
+            .as_ref()
+            .and_then(|proof| proof.get("checkpoint_sha256"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(false);
+        };
+        let mut tx = self.begin_publish().await?;
+        let updated = sqlx::query(
+            "UPDATE exports SET status = ?2, finished_at = ?3, reason = NULL
+             WHERE id = ?1 AND status = 'running' AND kind = 'model' AND format = ?4
+                 AND source_checkpoint_id = ?5 AND request_json = ?6 AND validation_json = ?7
+                 AND file_path_digest = ?8 AND file_bytes = ?9 AND runtime_versions_json = ?10
+                 AND EXISTS (SELECT 1 FROM checkpoints
+                     WHERE id = ?5 AND verified = 1 AND path_digest = ?11)",
+        )
+        .bind(export_id.encode())
+        .bind(record.status.encode())
+        .bind(record.finished_at.encode())
+        .bind(format)
+        .bind(checkpoint_id.encode())
+        .bind(Json(&record.request_json))
+        .bind(record.validation_json.encode())
+        .bind(digest)
+        .bind(record.file_bytes.encode())
+        .bind(Json(&record.runtime_versions_json))
+        .bind(checkpoint_digest)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(false);
+        }
+        publish().map_err(|source| RegistryError::Filesystem {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Publish a verified checkpoint and advance the run head atomically.
