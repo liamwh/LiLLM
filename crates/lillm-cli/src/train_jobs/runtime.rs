@@ -14,7 +14,6 @@ use lillm_telemetry::events::{
 use lillm_train::checkpoint::{self, Stage};
 use lillm_train::config::{DataIdentity, DeviceConfig, TrainConfig};
 use lillm_train::evaluation::{self, EvaluationOptions, EvaluationOutcome};
-use lillm_train::optim::MatrixOptimizer;
 use lillm_train::pretrain::{TrainError, Trainer, Validation};
 use lillm_train::worker::WorkerError;
 use serde::Deserialize;
@@ -34,11 +33,6 @@ pub(super) fn pretrain(
 ) -> Result<()> {
     attempt.check_scope(Some(run_id))?;
     let config = inputs::training_recipe(text, device)?;
-    if !matches!(config.optimizer.matrix, MatrixOptimizer::AdamW(_)) {
-        return Err(invalid(
-            "CPU baseline pretraining requires AdamW for the matrix group",
-        ));
-    }
     let digest = config.digest()?;
     let (run, lineage, prepared, restored) = attempt.reactor.block_on(async {
         let registry = attempt.registry();

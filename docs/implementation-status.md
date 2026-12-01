@@ -39,7 +39,7 @@ Defects found and fixed by these tests, each with a regression test:
 | A07 | Partial CPU | All five presets and their committed `configs/*.toml` files match exactly (`materialised_profiles_and_exact_counts`). Loop, Qwen and recurrence profiles match only their declared axes (`committed_recurrence_profiles_match_only_the_declared_axes`). |
 | A08 | Partial CPU | `lillm-data` passes 27 tests: committed fixture corpus, pinned resumable downloads via Wiremock, exact dedup, frozen test split, sealed-shard mapping, deterministic batching and cursor replay. Real TinyStories acquisition is not run. |
 | A09 | Partial CPU | `saved_vocab_matches_hugging_face_literal_and_special_encoding` proves literal and control-token parity with Hugging Face `tokenizers` for both profiles; `merge_ties_are_resolved_by_symbol_ids_not_document_order` pins the hand-counted merge order. |
-| A10 | Partial CPU | `optim::tests` `muon_matches_f64_in_both_orientations`, `muon_zero_near_zero_and_rank_deficient` and `adamw_vector_keeps_bias_correction_and_decay_separate` pass. Optimiser overhead measurement path is open. |
+| A10 | Partial CPU | Independent f64 AdamW and Muon tests pass. The variable-depth CLI fixture trained with RMS-matched Muon; step events include optimiser wall time. Semantic slicing and dedicated overhead comparisons remain open. |
 | A11 | Partial CPU | `schedules_have_explicit_boundary_indices` passes. Emitted LR/decay through a real run is open. |
 | A12 | Partial CPU | `unequal_microbatches_match_concatenation_and_flush_at_exhaustion` and `clipping_rejects_nonfinite_gradients_without_mutating_slots` pass. |
 | A13 | CPU fixture verified | `cpu_fixture_through_cli_worker` imported the fixture, trained BPE on train only, prepared all three splits, trained from random weights with AdamW, persisted the metrics and generated `"  eed"` from the saved checkpoint. Same-batch training CE fell from 5.608897 to 3.845372. |
@@ -54,8 +54,8 @@ Defects found and fixed by these tests, each with a regression test:
 | A22 | Partial CPU | The Parquet exporter passes typed round trip, multi-run ordering, nulls, partial-tail exclusion, watermark capture and "source never mutated". Not wired into the worker; CLI/API/GUI download open. |
 | A23 | Partial CPU | ONNX Runtime 1.27.1 loaded dynamic dense and Qwen graphs and fixed Loop graphs at depths 1 and 3. Fixture probes cover lengths, masks, FP32 logits and greedy output. Worker/API and Studio publication are still open. |
 | A24 | Partial CPU | Pinned llama.cpp build 12359 matched tokenizer and unquantised logits for a trained Qwen fixture. Q8_0 and Q4_K_M loaded and scored text. Worker and Studio publication are still open. |
-| A25 | Partial CPU | R=1 dense equivalence, R>1 unroll with summed shared gradients, finite differences and variable-depth resume pass in `lillm-core` and `lillm-train::engine`. Looped loss reduction through the worker is open. |
-| A26 | Partial CPU | Separate logical KV slots, depth-switch re-prefill and cached/uncached parity pass. Recurrence GUI is open. |
+| A25 | Partial CPU | Core unroll, summed shared gradients, finite differences and variable-depth resume pass. The metered CLI fixture trained at multiple depths and lowered same-batch CE from 5.648224 to 4.234980. |
+| A26 | Partial CPU | Separate logical KV slots, depth-switch re-prefill and cached/uncached parity pass. From a trained recurrent checkpoint, both CLI modes selected the same token IDs and matched logits within tolerance; only the cached path allocated KV storage. Studio evidence remains open. |
 | A27 | Open | Three matched comparison configs exist (`configs/small-loop-*.toml`, `small-dense-depth8.toml`). No executed plans or UI. |
 | A28 | Partial CPU | Ledger migrations preserve spend, holds and releases and block new jobs on inconsistent history. `lillm-activate-energy-ledger` performs the one-way cutover. Reconciled physical spend is open. |
 | A29 | Open | Standalone GatedNorm forward/gradient oracle, gate metrics and checkpoint/cache parity. |
@@ -92,6 +92,11 @@ Defects found and fixed by these tests, each with a regression test:
 | Q4_K_M | 550,240 | 2.946165 | 15/24 |
 
 Unquantised max absolute logit difference was 0.0000014305115. Quantised quality numbers are for this fixture only. No steady-state speed claim. `SQLX_OFFLINE=true cargo clippy --locked --offline -p lillm-inference --all-targets -- -D warnings` passed.
+
+## Recurrent CPU fixture
+
+- `SQLX_OFFLINE=true cargo nextest run --offline -p lillm-cli --test cpu_fixture --success-output immediate`: 2 passed. The recurrent fixture used shared weights, variable depth and RMS-matched Muon. Its validation CE was 4.598794, perplexity 99.364448 and BPB 5.307727; generation produced `"eered"`.
+- `SQLX_OFFLINE=true cargo nextest run --locked --offline -p lillm-train -p lillm-inference -E 'test(optim::tests::) | test(resume_replays_uncommitted_microbatch) | test(cached_generation_matches_reference_prefill_after_depth_change)' --no-fail-fast`: 7 passed. Strict all-target Clippy passed for `lillm-cli` and `lillm-server`.
 
 ## Commands and limits
 

@@ -26,7 +26,7 @@ use lillm_telemetry::events::{EventKind, RawEvent, ValidationPayload};
 use lillm_telemetry::ledger::{Ledger, NewApproval, Owner};
 use lillm_train::checkpoint;
 use lillm_train::config::{DeviceConfig, Limits, Precision, Seeds, TrainConfig, ValidationConfig};
-use lillm_train::optim::{MatrixOptimizer, OptimizerConfig};
+use lillm_train::optim::{MatrixOptimizer, Muon, MuonScaling, OptimizerConfig};
 use lillm_train::pretrain::{BatchSource, ShardSource};
 use lillm_train::scheduler::Schedule;
 use serde::de::DeserializeOwned;
@@ -125,7 +125,13 @@ fn recipe(prepared: &Value) -> TrainConfig {
 
 // Independent f64 log-sum-exp on the actual frozen source and native logits.
 // Segment equality masks packed neighbours; Model adds the causal mask.
-fn oracle(home: &Path, run: &RunRecord, cp: &CheckpointRecord, split: Split) -> (f64, u64, u64) {
+fn oracle(
+    home: &Path,
+    run: &RunRecord,
+    cp: &CheckpointRecord,
+    split: Split,
+    loop_count: Option<u32>,
+) -> (f64, u64, u64) {
     let data_root = home
         .join("datasets")
         .join(run.dataset_id.to_string())
@@ -159,7 +165,7 @@ fn oracle(home: &Path, run: &RunRecord, cp: &CheckpointRecord, split: Split) -> 
             token_ids: Tensor::from_data(TensorData::new(b.input_ids, [1, n]), &device),
             position_ids: Tensor::from_data(TensorData::new(b.position_ids, [1, n]), &device),
             attention_mask: Tensor::from_data(TensorData::new(attn, [1, 1, n, n]), &device),
-            loop_count: None,
+            loop_count,
         })
         .unwrap()
         .logits
@@ -192,7 +198,16 @@ fn oracle(home: &Path, run: &RunRecord, cp: &CheckpointRecord, split: Split) -> 
 }
 
 #[tokio::test]
+async fn variable_depth_muon_and_cache_through_cli_worker() {
+    exercise_training(true).await;
+}
+
+#[tokio::test]
 async fn cpu_fixture_through_cli_worker() {
+    exercise_training(false).await;
+}
+
+async fn exercise_training(recurrent: bool) {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let _: Value = cli(home, &["init"]);
@@ -318,7 +333,13 @@ async fn cpu_fixture_through_cli_worker() {
         home,
         &["data", "inspect", &dataset, "--tokenizer", &tokenizer],
     );
-    let recipe = recipe(&data["prepared"]);
+    let mut recipe = recipe(&data["prepared"]);
+    let loop_count = if recurrent {
+        configure_recurrence(&mut recipe);
+        Some(2)
+    } else {
+        None
+    };
     assert_ne!(recipe.data.dataset, recipe.validation.unwrap().data.dataset);
     let config_file = home.join("train.toml");
     fs::write(&config_file, toml::to_string_pretty(&recipe).unwrap()).unwrap();
@@ -360,8 +381,8 @@ async fn cpu_fixture_through_cli_worker() {
         .into_iter()
         .find(|cp| cp.run_id == run.id && cp.optimizer_step == 0)
         .unwrap();
-    let before = oracle(home, &run, &initial, Split::Train);
-    let after = oracle(home, &run, &checkpoint, Split::Train);
+    let before = oracle(home, &run, &initial, Split::Train, loop_count);
+    let after = oracle(home, &run, &checkpoint, Split::Train, loop_count);
     assert_eq!((before.1, before.2), (after.1, after.2));
     assert!(
         after.0 < before.0,
@@ -377,7 +398,7 @@ async fn cpu_fixture_through_cli_worker() {
             .payload,
     )
     .unwrap();
-    let (nll, tokens, bytes) = oracle(home, &run, &checkpoint, Split::Validation);
+    let (nll, tokens, bytes) = oracle(home, &run, &checkpoint, Split::Validation, loop_count);
     assert_eq!(
         (reported.n_valid_tokens, reported.raw_bytes),
         (tokens, Some(bytes))
@@ -395,33 +416,49 @@ async fn cpu_fixture_through_cli_worker() {
         (reported.bpb.unwrap() - nll / (std::f64::consts::LN_2 * bytes as f64)).abs() < 1e-5,
         "independent BPB"
     );
-    let generation = job(
-        home,
-        &[
-            "generate",
-            "--checkpoint",
-            &checkpoint.id.to_string(),
-            "--prompt",
-            "A ",
-            "--max-new-tokens",
-            "4",
-            "--temperature",
-            "1.0",
-            "--top-k",
-            "8",
-            "--seed",
-            "9",
-        ],
-    );
+    let checkpoint_id = checkpoint.id.to_string();
+    let mut args = vec![
+        "generate",
+        "--checkpoint",
+        &checkpoint_id,
+        "--prompt",
+        "A ",
+        "--max-new-tokens",
+        "4",
+        "--temperature",
+        "1.0",
+        "--top-k",
+        "8",
+        "--seed",
+        "9",
+    ];
+    if recurrent {
+        args.extend(["--loops", "2"]);
+    }
+    let generation = job(home, &args);
     let frames = attempt_events(home, &generation, "samples");
     let text: String = frames
         .iter()
         .filter_map(|row| row.payload["text"].as_str())
         .collect();
-    assert!(
-        !text.is_empty(),
-        "the trained checkpoint must emit decoded text: {frames:?}"
-    );
+    if recurrent {
+        assert!(
+            run.summary_json.as_ref().unwrap()["progress"]["loop_histogram"]
+                .as_object()
+                .unwrap()
+                .len()
+                >= 2,
+            "training must actually vary depth"
+        );
+        args.push("--full-prefix");
+        let reference = job(home, &args);
+        assert_cache_parity(&frames, &attempt_events(home, &reference, "samples"));
+    } else {
+        assert!(
+            !text.is_empty(),
+            "the trained checkpoint must emit decoded text: {frames:?}"
+        );
+    }
     let status = ledger.status().await.unwrap();
     assert!(status.charged_micro_eur > 0);
     assert_eq!(
@@ -443,4 +480,54 @@ async fn cpu_fixture_through_cli_worker() {
             reported.bpb.unwrap()
         );
     }
+}
+
+fn configure_recurrence(recipe: &mut TrainConfig) {
+    let vocab = recipe.model.shape().vocab_size;
+    recipe.model = ModelConfig::from_toml_str(&format!(
+        "schema_version=1\nfamily=\"loop\"\n[shape]\nvocab_size={vocab}\nd_model=8\nn_layers=3\nn_q_heads=2\nn_kv_heads=1\nd_head=4\ncontext_length=16\n[shape.mlp]\nactivation=\"relu2\"\nhidden=12\n[embeddings]\ntied=true\n[loop]\nprelude_layers=1\ncore_layers=1\ncoda_layers=1\nmax_inference_loops=3\ninjection=\"reinject\"\ninjection_alpha=0.1\n[loop.variable_loops]\nmin=1\nmax=3\ndistribution=\"uniform\""
+    )).unwrap();
+    recipe.validation.as_mut().unwrap().loop_count = Some(2);
+    recipe.optimizer.matrix = MatrixOptimizer::Muon(Muon {
+        scaling: MuonScaling::RmsMatched,
+        ..Muon::default()
+    });
+}
+
+fn assert_cache_parity(cached: &[RawEvent], full: &[RawEvent]) {
+    let scores = |events: &[RawEvent]| {
+        events
+            .iter()
+            .filter(|row| row.payload["event"] == "token")
+            .map(|row| {
+                let selected = &row.payload["selected"];
+                (
+                    selected["token_id"].as_u64().unwrap(),
+                    selected["logit"].as_f64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let cached_scores = scores(cached);
+    let full_scores = scores(full);
+    assert!(
+        !cached_scores.is_empty(),
+        "the two generation paths exercised logits"
+    );
+    assert_eq!(cached_scores.len(), full_scores.len());
+    for ((id, a), (expected_id, b)) in cached_scores.into_iter().zip(full_scores) {
+        assert_eq!(
+            id, expected_id,
+            "same seed and prefix produce the same sampled token"
+        );
+        assert!(
+            (a - b).abs() <= 1e-5 + 1e-4 * b.abs(),
+            "cached logit {a}, full-prefix {b}"
+        );
+    }
+    let cached_stop = &cached.last().unwrap().payload;
+    let full_stop = &full.last().unwrap().payload;
+    assert_eq!(cached_stop["stop_reason"], full_stop["stop_reason"]);
+    assert!(cached_stop["cache_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(full_stop["cache_bytes"], 0);
 }
