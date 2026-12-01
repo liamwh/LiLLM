@@ -47,6 +47,7 @@ assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true
 axum.workspace = true
+burn-pack.workspace = true
 tower.workspace = true
 
 [lints]

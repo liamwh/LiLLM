@@ -33,14 +33,14 @@ Defects found and fixed by these tests, each with a regression test:
 | A01 | Open | No Studio build exists yet. OpenAPI is generated and pinned to the codec by `lillm-server` `wire::tests::openapi_job_kinds_match_the_codec`. |
 | A02 | Partial CPU | `lillm-train worker::tests` pass with real processes: a child settles only after exit, cancellation allows a checkpoint then reaps, and a dead supervisor's child is watchdog-terminated without replay. `no_approval_never_spawns_or_claims` and `direct_child_invocation_cannot_execute` prove the fail-closed guards. Still open: browser/server restart during a real training job. |
 | A03 | Partial | Read-only `nvidia-smi` identified the card and driver. Isolated NVML tests cover gaps and resets. The live probe has not been run on the target. |
-| A04 | Partial CPU | JSONL passes 74 telemetry tests: torn tail, trailing duplicates, middle corruption, monotonic reopen and concurrent reader/writer. SQLite migrations run offline. Still open: provenance through a real run. |
-| A05 | Partial CPU | Full-state checkpoint save, load and corruption rejection pass. The worker fixture loads the initial and final checkpoints. The dense AdamW and variable-depth Muon engine tests interrupt an accumulation and then compare every loss, final weights and optimiser state exactly. Interrupted CLI parity and portable bundle acceptance are tracked separately. |
-| A06 | Partial CPU | CPU forward/backward compare with f64 oracles. CUDA, BF16 and throughput gates are in the [qualification report](research/framework-qualification.md) and are not run. |
+| A04 | Partial CPU | JSONL passes 74 earlier telemetry checks, including torn tails, duplicates and concurrent readers. Real CLI training logs preserve run, attempt and stream IDs through Parquet export. |
+| A05 | Partial CPU | Full-state checkpoint save, load and corruption rejection pass. The real CLI worker cancelled after a verified nonterminal checkpoint. A restarted supervisor resumed that checkpoint and exactly reproduced all five recurrent training updates, final model and optimiser tensor values, counters, cursor and schedule. CUDA parity remains unverified. |
+| A06 | Partial CPU | CPU forward/backward compare with f64 oracles. The opt-in CUDA FP32 test compiled but did not run: no configured state directory for shared electricity accounting. BF16 and throughput remain unverified. See the [qualification report](research/framework-qualification.md). |
 | A07 | Partial CPU | All five presets and their committed `configs/*.toml` files match exactly (`materialised_profiles_and_exact_counts`). Loop, Qwen and recurrence profiles match only their declared axes (`committed_recurrence_profiles_match_only_the_declared_axes`). |
 | A08 | Partial CPU | `lillm-data` passes 27 tests: committed fixture corpus, pinned resumable downloads via Wiremock, exact dedup, frozen test split, sealed-shard mapping, deterministic batching and cursor replay. Real TinyStories acquisition is not run. |
 | A09 | Partial CPU | `saved_vocab_matches_hugging_face_literal_and_special_encoding` proves literal and control-token parity with Hugging Face `tokenizers` for both profiles; `merge_ties_are_resolved_by_symbol_ids_not_document_order` pins the hand-counted merge order. |
 | A10 | Partial CPU | Independent f64 AdamW and Muon tests pass. The variable-depth CLI fixture trained with RMS-matched Muon; step events include optimiser wall time. Semantic slicing and dedicated overhead comparisons remain open. |
-| A11 | Partial CPU | `schedules_have_explicit_boundary_indices` passes. Emitted LR/decay through a real run is open. |
+| A11 | Partial CPU | `schedules_have_explicit_boundary_indices` and the real CLI resume fixture verify WSD. The worker emitted the expected matrix LR at each update and kept the decay coefficient constant across warmup, hold and decay. Research sweeps were not run. |
 | A12 | Partial CPU | `unequal_microbatches_match_concatenation_and_flush_at_exhaustion` and `clipping_rejects_nonfinite_gradients_without_mutating_slots` pass. |
 | A13 | CPU fixture verified | `cpu_fixture_through_cli_worker` imported the fixture, trained BPE on train only, prepared all three splits, trained from random weights with AdamW, persisted the metrics and generated `"  eed"` from the saved checkpoint. Same-batch training CE fell from 5.608897 to 3.845372. |
 | A14 | Partial CPU | SFT, LoRA, DPO, GRPO and distillation each have oracle and real-update tests that pass (`lillm-train posttrain::tests`, `posttrain::grpo::tests`). None is wired into the worker yet. |
@@ -51,19 +51,19 @@ Defects found and fixed by these tests, each with a regression test:
 | A19 | Partial | The pinned Nix CPU shell builds and enters (`nix develop`, 2026-12-01). A clean packaged build and static serving are open. |
 | A20 | Partial CPU | Scalar autodiff exercises pass in `lillm-core`. Learning chapters are not written. |
 | A21 | Open | No Studio yet. |
-| A22 | Partial CPU | The Parquet exporter passes typed round trip, multi-run ordering, nulls, partial-tail exclusion, watermark capture and "source never mutated". Not wired into the worker; CLI/API/GUI download open. |
+| A22 | Partial CPU | The worker publishes bounded Parquet snapshots for `metrics export --run` and `--all`. Independent readback, both API downloads, preserved source bytes, captured watermarks during append, corruption, ordering and cancellation pass. Studio download remains open. |
 | A23 | Partial CPU | ONNX Runtime 1.27.1 loaded dynamic dense and Qwen graphs and fixed Loop graphs at depths 1 and 3. Fixture probes cover lengths, masks, FP32 logits and greedy output. The metered worker published independently validated Qwen ONNX. Studio evidence remains open. |
 | A24 | Partial CPU | Pinned llama.cpp build 12359 matched tokenizer and unquantised logits for a trained Qwen fixture. The worker published FP32, Q8_0 and Q4_K_M from a locally trained Qwen-compatible checkpoint. Dense GGUF recorded `Unsupported` and was not downloadable. Studio evidence remains open. |
 | A25 | Partial CPU | Core unroll, summed shared gradients, finite differences and variable-depth resume pass. The metered CLI fixture trained at multiple depths and lowered same-batch CE from 5.648224 to 4.234980. |
 | A26 | Partial CPU | Separate logical KV slots, depth-switch re-prefill and cached/uncached parity pass. From a trained recurrent checkpoint, both CLI modes selected the same token IDs and matched logits within tolerance; only the cached path allocated KV storage. Studio evidence remains open. |
 | A27 | Open | Three matched comparison configs exist (`configs/small-loop-*.toml`, `small-dense-depth8.toml`). No executed plans or UI. |
 | A28 | Partial CPU | Ledger migrations preserve spend, holds and releases and block new jobs on inconsistent history. `lillm-activate-energy-ledger` performs the one-way cutover. Reconciled physical spend is open. |
-| A29 | Open | Standalone GatedNorm forward/gradient oracle, gate metrics and checkpoint/cache parity. |
+| A29 | Partial CPU | Dense and Loop GatedNorm pass an independent f64 oracle, central differences and saturation tests. Both gate projections update with AdamW and survive exact native resume and bundle reload. The worker records bounded statistics per logical block and produces matching cached/full-prefix generation. Mixed precision is unqualified. |
 | A30 | Open | Widened gated residual read/write, shared-count and gradient oracles and bounded training fixtures. |
 | A31 | Open | Hashed n-gram memory, deterministic collision metrics, split isolation and bundle/resume evidence. |
 | A32 | Open | Logical Muon slices, head splitting, Polar Express and measured timing. Existing Muon tests do not cover these. |
 | A33 | Open | Advanced fixed-batch recipes, stress diagnostics, nullable telemetry and end-to-end workflows. |
-| A34 | Open | Native bundle and logits parity for all required gated and memory combinations, and strict portable capability checks. |
+| A34 | Partial CPU | Dense and Loop GatedNorm reload in canonical SafeTensors and explicitly reject ONNX/GGUF. Strict Qwen rejects GatedNorm. Widened residual and hashed-memory compatibility remain open. |
 | A35 | Partial CPU | Prepared data permits all training documents by default. Deterministic shard/cursor tests exist; exact epoch and repeat/unique exposure accounting remain open. |
 | A36 | Open | Train-only curriculum scoring, ordering, transition and resume evidence. |
 | A37 | Open | EMA and checkpoint averaging, independent arithmetic, provenance and export/eval parity. |
@@ -114,11 +114,53 @@ physical electricity measurements.
 - `SQLX_OFFLINE=true cargo nextest run --offline -p lillm-cli --test cpu_fixture --success-output immediate`: 2 passed. The recurrent fixture used shared weights, variable depth and RMS-matched Muon. Its validation CE was 4.598794, perplexity 99.364448 and BPB 5.307727; generation produced `"eered"`.
 - `SQLX_OFFLINE=true cargo nextest run --locked --offline -p lillm-train -p lillm-inference -E 'test(optim::tests::) | test(resume_replays_uncommitted_microbatch) | test(cached_generation_matches_reference_prefill_after_depth_change)' --no-fail-fast`: 7 passed. Strict all-target Clippy passed for `lillm-cli` and `lillm-server`.
 
+`cancelled_cpu_worker_resumes_verified_periodic_checkpoint` used the real
+worker and wall-meter reader with controlled readings inside a temporary
+directory. The test stopped adding readings after the step-one checkpoint,
+cancelled through the CLI, settled the reservation and restarted the worker.
+It compared all five losses, depth draws, group rates and decay values, as
+well as each final model/optimiser tensor and counter. No physical energy
+measurement is implied by these synthetic meter readings.
+
+## GatedNorm CPU fixture
+
+`gated_norm_trains_and_reports_logical_layers_through_cpu_worker` lowered
+same-batch training CE from 5.570260 to 3.874454 with variable recurrence.
+Held-out CE was 4.766958, perplexity 117.561041, and BPB 5.501813. The test
+checks the per-iteration gate statistics and counts both gate reads in the
+nominal FLOP estimate. The trained checkpoint reloads through SafeTensors.
+The `gated_norm` core, engine and inference tests check the independent oracle,
+both projection gradients, cache, checkpoint and export compatibility.
+
+The focused `cargo nextest` run selected 30 tests across `lillm-core`,
+`lillm-inference`, `lillm-train`, `lillm-cli`, `lillm-registry`,
+`lillm-telemetry` and `lillm-server`. The model, CLI training and resume checks
+passed. The corrected Parquet cancellation check passed on rerun below. The
+pinned Nix shell reran the worker and library portable-export tests: 5 passed.
+Strict `cargo clippy --locked --offline --all-targets -- -D warnings` passed
+for the CLI, core, inference, registry, telemetry and training crates.
+
+## Metrics snapshots
+
+The worker publishes `metrics.parquet` and `manifest.json` under the manifest
+SHA-256 only after independent readback. The fixture trains two runs, exports
+one and then both, checks the source watermarks without changing JSONL, and
+downloads both files from the API.
+
+```sh
+SQLX_OFFLINE=true cargo nextest run --locked --offline -p lillm-telemetry -p lillm-cli \
+  -E 'test(parquet_export::tests::) | test(metrics_snapshot_preserves_single_and_multi_run_jsonl)' \
+  --no-fail-fast
+```
+
+13 selected tests passed, including cancellation before scanning and after
+writing temporary output.
+
 ## Commands and limits
 
 - `cargo deny check` (2026-11-30): advisories, bans, licences and sources passed; duplicate-version warnings remain.
 - `rustix` 1 is approved in [ADR-032](adr/032-dependency-governance.md) for safe OS interfaces; it introduces no repository `unsafe`.
-- The `lillm` binary builds end to end. Dispatchers that are not wired yet reject with an explicit reason: model export, quantisation, metrics export, TinyStories download, post-training stages, benchmark and qualification.
+- The `lillm` binary builds end to end. TinyStories download, post-training stages, benchmark and qualification still reject with an explicit reason.
 
 ## Electricity
 

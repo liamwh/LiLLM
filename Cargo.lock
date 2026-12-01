@@ -5178,6 +5178,7 @@ dependencies = [
  "assert_cmd",
  "axum",
  "burn",
+ "burn-pack",
  "clap",
  "color-eyre",
  "hex",

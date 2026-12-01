@@ -27,7 +27,9 @@ use lillm_registry::specs::{JobEnvelope, JobSpec};
 use lillm_registry::{CheckpointRecord, Db, ExportRecord, JobRecord, JobStatus, Page, RunRecord};
 use lillm_server::{ServerConfig, router};
 use lillm_telemetry::energy::EnergySourceKind;
-use lillm_telemetry::events::{EventKind, RawEvent, ValidationPayload};
+use lillm_telemetry::events::{
+    ActivationSummaryPayload, EventKind, RawEvent, TrainStepPayload, ValidationPayload,
+};
 use lillm_telemetry::ledger::{Ledger, NewApproval, Owner};
 use lillm_train::checkpoint;
 use lillm_train::config::{
@@ -40,6 +42,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "cpu_fixture/metrics_snapshot.rs"]
+mod metrics_snapshot;
+#[path = "cpu_fixture/resume.rs"]
+mod resume;
+
 struct Worker(Child);
 
 impl Drop for Worker {
@@ -47,6 +54,40 @@ impl Drop for Worker {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+async fn start_worker(home: &Path, db: &Db) -> Worker {
+    let mut worker = Worker(
+        std::process::Command::new(cargo_bin!("lillm"))
+            .arg("--home")
+            .arg(home)
+            .args(["worker", "--device", "cpu"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(home.join("worker.stderr")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !db
+            .registry()
+            .list_workers(Page::default())
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.identity.pid == worker.0.id())
+        {
+            assert!(
+                worker.0.try_wait().unwrap().is_none(),
+                "worker exited: {}",
+                fs::read_to_string(home.join("worker.stderr")).unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker must register");
+    worker
 }
 
 fn command(home: &Path) -> assert_cmd::Command {
@@ -221,6 +262,20 @@ async fn native_exports_through_cpu_worker() {
 }
 
 #[tokio::test]
+async fn gated_norm_trains_and_reports_logical_layers_through_cpu_worker() {
+    exercise_training(Fixture::GatedNorm).await;
+}
+
+#[tokio::test]
+async fn metrics_snapshot_preserves_single_and_multi_run_jsonl() {
+    exercise_training(Fixture::Metrics).await;
+}
+
+#[tokio::test]
+async fn cancelled_cpu_worker_resumes_verified_periodic_checkpoint() {
+    exercise_training(Fixture::Resume).await;
+}
+#[tokio::test]
 #[ignore = "requires the pinned CPU Nix shell with ONNX Runtime and llama.cpp"]
 async fn independent_runtime_exports_through_cpu_worker() {
     exercise_training(Fixture::ExternalExports).await;
@@ -230,12 +285,18 @@ async fn independent_runtime_exports_through_cpu_worker() {
 enum Fixture {
     Dense,
     Recurrent,
+    GatedNorm,
+    Metrics,
+    Resume,
     NativeExports,
     ExternalExports,
 }
 
 async fn exercise_training(fixture: Fixture) {
-    let recurrent = matches!(fixture, Fixture::Recurrent);
+    let recurrent = matches!(
+        fixture,
+        Fixture::Recurrent | Fixture::Resume | Fixture::GatedNorm
+    );
     let qwen = matches!(fixture, Fixture::ExternalExports);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -265,36 +326,7 @@ async fn exercise_training(fixture: Fixture) {
         })
         .await
         .unwrap();
-    let mut process = std::process::Command::new(cargo_bin!("lillm"));
-    let mut worker = Worker(
-        process
-            .arg("--home")
-            .arg(home)
-            .args(["worker", "--device", "cpu"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(File::create(home.join("worker.stderr")).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while db
-            .registry()
-            .list_workers(Page::default())
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            assert!(
-                worker.0.try_wait().unwrap().is_none(),
-                "worker exited: {}",
-                fs::read_to_string(home.join("worker.stderr")).unwrap()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("worker must register");
+    let worker = start_worker(home, &db).await;
     let dataset = job(home, &["data", "download", "--source", "fixture"])
         .id
         .to_string();
@@ -374,6 +406,16 @@ async fn exercise_training(fixture: Fixture) {
     } else {
         None
     };
+    if matches!(fixture, Fixture::Resume) {
+        resume::configure(&mut recipe);
+    }
+    if matches!(fixture, Fixture::GatedNorm) {
+        let mut model = serde_json::to_value(&recipe.model).unwrap();
+        model["pre_norm"] = json!("gated");
+        model["gate_rank"] = json!(2);
+        recipe.model = ModelConfig::from_json_value(model).unwrap();
+        recipe.diagnostics_every = Some(NonZeroU64::MIN);
+    }
     assert_ne!(recipe.data.dataset, recipe.validation.unwrap().data.dataset);
     let config_file = home.join("train.toml");
     fs::write(&config_file, toml::to_string_pretty(&recipe).unwrap()).unwrap();
@@ -391,6 +433,10 @@ async fn exercise_training(fixture: Fixture) {
             &tokenizer,
         ],
     );
+    if matches!(fixture, Fixture::Resume) {
+        resume::verify(home, &db, &ledger, worker, draft, path).await;
+        return;
+    }
     let run_id = draft.id.to_string();
     let training = job(
         home,
@@ -427,6 +473,9 @@ async fn exercise_training(fixture: Fixture) {
         "same training inputs at start and finish: {before:?} -> {after:?}"
     );
     let events = attempt_events(home, &training, "metrics");
+    if matches!(fixture, Fixture::GatedNorm) {
+        check_gates(&events, recipe.model.shape().vocab_size);
+    }
     let reported: ValidationPayload = serde_json::from_value(
         events
             .into_iter()
@@ -500,7 +549,45 @@ async fn exercise_training(fixture: Fixture) {
     match fixture {
         Fixture::NativeExports => check_native_exports(home, &checkpoint).await,
         Fixture::ExternalExports => check_external_exports(home, &checkpoint),
-        Fixture::Dense | Fixture::Recurrent => {}
+        Fixture::GatedNorm => {
+            let (_, root) = validated_export(
+                home,
+                &checkpoint,
+                &["model", "export", "--format", "safetensors"],
+            );
+            assert!(
+                VerifiedBundle::open(root).is_ok(),
+                "native reader reloads trained gate tensors"
+            );
+        }
+        Fixture::Metrics => {
+            let second: RunRecord = cli(
+                home,
+                &[
+                    "run",
+                    "create",
+                    "--config",
+                    path,
+                    "--dataset",
+                    &dataset,
+                    "--tokenizer",
+                    &tokenizer,
+                ],
+            );
+            let other = job(
+                home,
+                &[
+                    "train",
+                    "pretrain",
+                    "--config",
+                    path,
+                    "--run",
+                    &second.id.to_string(),
+                ],
+            );
+            metrics_snapshot::verify(home, &db, [training, other]).await;
+        }
+        Fixture::Dense | Fixture::Recurrent | Fixture::Resume => {}
     }
     let status = ledger.status().await.unwrap();
     assert!(status.charged_micro_eur > 0);
@@ -523,6 +610,63 @@ async fn exercise_training(fixture: Fixture) {
             reported.bpb.unwrap()
         );
     }
+}
+
+fn check_gates(events: &[RawEvent], vocab: usize) {
+    let step = events
+        .iter()
+        .find(|row| row.kind == EventKind::TrainStep)
+        .unwrap();
+    let step: TrainStepPayload = serde_json::from_value(step.payload.clone()).unwrap();
+    let diagnostics = events
+        .iter()
+        .find(|row| row.kind == EventKind::ActivationSummary)
+        .unwrap();
+    let diagnostics: ActivationSummaryPayload =
+        serde_json::from_value(diagnostics.payload.clone()).unwrap();
+    assert_eq!(
+        diagnostics.optimizer_step,
+        Some(step.optimizer_step),
+        "use diagnostics for the actual update"
+    );
+    let gates = diagnostics.gate_summaries.unwrap();
+    let depth = step.loop_count.unwrap() + 2;
+    assert_eq!(
+        gates.len(),
+        depth as usize,
+        "one gate record per physical application"
+    );
+    let core_iterations: Vec<_> = gates
+        .iter()
+        .filter(|gate| gate.layer.physical_block == 1)
+        .map(|gate| gate.layer.iteration)
+        .collect();
+    assert_eq!(
+        core_iterations,
+        (1..=step.loop_count.unwrap()).collect::<Vec<_>>(),
+        "shared core appears once per logical iteration"
+    );
+    for stats in gates.iter().flat_map(|gate| [gate.attention, gate.mlp]) {
+        assert!(
+            (1..=256).contains(&stats.samples) && stats.p05 <= stats.p50 && stats.p50 <= stats.p95,
+            "bounded empirical distribution"
+        );
+        assert!(
+            (0.0..=1.0).contains(&stats.saturation_fraction)
+                && stats.activation_rms.is_finite()
+                && stats.activation_rms > 0.0,
+            "observed finite gate activity"
+        );
+    }
+    // d=8, hq=2, hkv=1, dh=4, MLP width 12, gate rank 2, context 16.
+    // Independent weight sum for one block: Q+K+V+O (192), MLP (192),
+    // two gated reads (64). Each causal matmul uses the full packed shape.
+    let per_position = 8 * vocab as u64 + u64::from(depth) * (192 + 192 + 64 + 2 * 16 * 8);
+    assert_eq!(
+        step.estimated_flops,
+        Some((6 * step.processed_tokens * per_position) as f64),
+        "reported FLOPs count both low-rank gate reads in each logical block"
+    );
 }
 
 fn configure_qwen(recipe: &mut TrainConfig) {
