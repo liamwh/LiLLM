@@ -10,7 +10,10 @@ use std::{path::PathBuf, time::Duration};
 use hf_hub::{HFClient, HFError, HFRepository, RepoTypeDataset, repository::files::RepoTreeEntry};
 use tokio_stream::StreamExt;
 
+use super::{DatasetError, download::Permit};
+
 pub(crate) const MAX_RANGE_BYTES: u64 = 16 << 20;
+pub(crate) const WORK_POLL: Duration = Duration::from_millis(100);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn is_commit(revision: &str) -> bool {
@@ -93,6 +96,28 @@ pub trait HubFiles: Send + Sync {
     /// Bytes `[start, end)` of the repository file `path` at the pinned revision.
     /// The returned vector has exactly `end - start` bytes or the call fails.
     fn get_range(&self, path: &str, start: u64, end: u64) -> Result<Vec<u8>, HubError>;
+
+    /// Fetches metadata, letting the caller stop or renew authority while waiting.
+    fn file_info_with_permit(
+        &self,
+        path: &str,
+        permit: &mut dyn FnMut() -> Result<(), DatasetError>,
+    ) -> Result<HubFileInfo, DatasetError> {
+        permit()?;
+        Ok(self.file_info(path)?)
+    }
+
+    /// Fetches a byte range, letting the caller stop or renew authority while waiting.
+    fn get_range_with_permit(
+        &self,
+        path: &str,
+        start: u64,
+        end: u64,
+        permit: &mut dyn FnMut() -> Result<(), DatasetError>,
+    ) -> Result<Vec<u8>, DatasetError> {
+        permit()?;
+        Ok(self.get_range(path, start, end)?)
+    }
 }
 
 /// [`HubFiles`] backed by the official `hf-hub` client.
@@ -158,80 +183,89 @@ impl HfHubFiles {
         &self.revision
     }
 
-    fn request<T>(
+    fn request<T, E: From<HubError>>(
         &self,
         path: &str,
         operation: impl Future<Output = Result<T, HubError>>,
-    ) -> Result<T, HubError> {
+        permit: &mut dyn FnMut() -> Result<(), E>,
+    ) -> Result<T, E> {
         self.runtime.block_on(async {
-            tokio::time::timeout(REQUEST_TIMEOUT, operation)
-                .await
-                .map_err(|error| transport(path, &error))?
-        })
-    }
-}
-
-impl HubFiles for HfHubFiles {
-    fn file_info(&self, path: &str) -> Result<HubFileInfo, HubError> {
-        let revision = self.revision.clone();
-        self.request(path, async {
-            let entries = self
-                .repo
-                .get_paths_info()
-                .paths(vec![path.to_string()])
-                .revision(revision.clone())
-                .send()
-                .await
-                .map_err(|e| hub_error(path, &e))?;
-            let Some(RepoTreeEntry::File {
-                size,
-                lfs,
-                xet_hash,
-                ..
-            }) = entries
-                .into_iter()
-                .find(|entry| matches!(entry, RepoTreeEntry::File { path: p, .. } if p == path))
-            else {
-                return Err(HubError::InvalidResponse {
-                    path: path.to_string(),
-                    message: "paths-info did not return a file entry".to_string(),
-                });
-            };
-            // The HEAD metadata is informative (commit hash, etag, transport); a hub that
-            // omits the optional headers must not block the import.
-            let head = self
-                .repo
-                .get_file_metadata()
-                .filepath(path)
-                .revision(&revision)
-                .send()
-                .await;
-            let head = match head {
-                Ok(head) => Some(head),
-                Err(e) => {
-                    tracing::debug!(path, error = %e, "hub HEAD metadata unavailable");
-                    None
+            let request = tokio::time::timeout(REQUEST_TIMEOUT, operation);
+            tokio::pin!(request);
+            let start = tokio::time::Instant::now() + WORK_POLL;
+            let mut work = tokio::time::interval_at(start, WORK_POLL);
+            work.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = work.tick() => permit()?,
+                    result = &mut request => {
+                        permit()?;
+                        return Ok(result.map_err(|error| transport(path, &error))??);
+                    }
                 }
-            };
-            if let Some(head) = &head
-                && (head.commit_hash != revision || (head.file_size != 0 && head.file_size != size))
-            {
-                return Err(HubError::InvalidResponse {
-                    path: path.to_owned(),
-                    message: "resolve metadata disagrees with the pinned tree".into(),
-                });
             }
-            Ok(HubFileInfo {
-                bytes: size,
-                lfs_sha256: lfs.and_then(|lfs| lfs.sha256),
-                etag: head.as_ref().map(|h| h.etag.clone()),
-                commit_hash: head.as_ref().map(|h| h.commit_hash.clone()),
-                xet_hash: xet_hash.or_else(|| head.as_ref().and_then(|h| h.xet_hash.clone())),
-            })
         })
     }
 
-    fn get_range(&self, path: &str, start: u64, end: u64) -> Result<Vec<u8>, HubError> {
+    async fn fetch_info(&self, path: &str) -> Result<HubFileInfo, HubError> {
+        let revision = &self.revision;
+        let entries = self
+            .repo
+            .get_paths_info()
+            .paths(vec![path.to_string()])
+            .revision(revision.clone())
+            .send()
+            .await
+            .map_err(|e| hub_error(path, &e))?;
+        let Some(RepoTreeEntry::File {
+            size,
+            lfs,
+            xet_hash,
+            ..
+        }) = entries
+            .into_iter()
+            .find(|entry| matches!(entry, RepoTreeEntry::File { path: p, .. } if p == path))
+        else {
+            return Err(HubError::InvalidResponse {
+                path: path.to_string(),
+                message: "paths-info did not return a file entry".to_string(),
+            });
+        };
+        // The HEAD metadata is informative (commit hash, etag, transport); a hub that
+        // omits the optional headers must not block the import.
+        let head = self
+            .repo
+            .get_file_metadata()
+            .filepath(path)
+            .revision(revision)
+            .send()
+            .await;
+        let head = match head {
+            Ok(head) => Some(head),
+            Err(e) => {
+                tracing::debug!(path, error = %e, "hub HEAD metadata unavailable");
+                None
+            }
+        };
+        if let Some(head) = &head
+            && (head.commit_hash != *revision || (head.file_size != 0 && head.file_size != size))
+        {
+            return Err(HubError::InvalidResponse {
+                path: path.to_owned(),
+                message: "resolve metadata disagrees with the pinned tree".into(),
+            });
+        }
+        Ok(HubFileInfo {
+            bytes: size,
+            lfs_sha256: lfs.and_then(|lfs| lfs.sha256),
+            etag: head.as_ref().map(|h| h.etag.clone()),
+            commit_hash: head.as_ref().map(|h| h.commit_hash.clone()),
+            xet_hash: xet_hash.or_else(|| head.as_ref().and_then(|h| h.xet_hash.clone())),
+        })
+    }
+
+    async fn fetch_range(&self, path: &str, start: u64, end: u64) -> Result<Vec<u8>, HubError> {
         if end <= start || end - start > MAX_RANGE_BYTES {
             return Err(HubError::InvalidResponse {
                 path: path.to_string(),
@@ -240,43 +274,69 @@ impl HubFiles for HfHubFiles {
                 ),
             });
         }
-        let revision = self.revision.clone();
+        let revision = &self.revision;
         let expected = usize::try_from(end - start).map_err(|_| HubError::InvalidResponse {
             path: path.to_string(),
             message: "range longer than usize".to_string(),
         })?;
-        self.request(path, async {
-            let (_, stream) = self
-                .repo
-                .download_file_stream()
-                .filename(path)
-                .revision(revision)
-                .range(start..end)
-                .send()
-                .await
-                .map_err(|e| hub_error(path, &e))?;
-            tokio::pin!(stream);
-            let mut out: Vec<u8> = Vec::with_capacity(expected);
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| hub_error(path, &e))?;
-                if chunk.len() > expected - out.len() {
-                    return Err(HubError::InvalidResponse {
-                        path: path.to_string(),
-                        message: format!(
-                            "range response is longer than the requested {expected} bytes (server ignored Range?)"
-                        ),
-                    });
-                }
-                out.extend_from_slice(&chunk);
-            }
-            if out.len() != expected {
+        let (_, stream) = self
+            .repo
+            .download_file_stream()
+            .filename(path)
+            .revision(revision)
+            .range(start..end)
+            .send()
+            .await
+            .map_err(|e| hub_error(path, &e))?;
+        tokio::pin!(stream);
+        let mut out: Vec<u8> = Vec::with_capacity(expected);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| hub_error(path, &e))?;
+            if chunk.len() > expected - out.len() {
                 return Err(HubError::InvalidResponse {
                     path: path.to_string(),
-                    message: format!("short range response: {} of {expected} bytes", out.len()),
+                    message: format!(
+                        "range response is longer than the requested {expected} bytes (server ignored Range?)"
+                    ),
                 });
             }
-            Ok(out)
-        })
+            out.extend_from_slice(&chunk);
+        }
+        if out.len() != expected {
+            return Err(HubError::InvalidResponse {
+                path: path.to_string(),
+                message: format!("short range response: {} of {expected} bytes", out.len()),
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl HubFiles for HfHubFiles {
+    fn file_info(&self, path: &str) -> Result<HubFileInfo, HubError> {
+        self.request(path, self.fetch_info(path), &mut || Ok(()))
+    }
+
+    fn get_range(&self, path: &str, start: u64, end: u64) -> Result<Vec<u8>, HubError> {
+        self.request(path, self.fetch_range(path, start, end), &mut || Ok(()))
+    }
+
+    fn file_info_with_permit(
+        &self,
+        path: &str,
+        permit: &mut Permit<'_>,
+    ) -> Result<HubFileInfo, DatasetError> {
+        self.request(path, self.fetch_info(path), permit)
+    }
+
+    fn get_range_with_permit(
+        &self,
+        path: &str,
+        start: u64,
+        end: u64,
+        permit: &mut Permit<'_>,
+    ) -> Result<Vec<u8>, DatasetError> {
+        self.request(path, self.fetch_range(path, start, end), permit)
     }
 }
 

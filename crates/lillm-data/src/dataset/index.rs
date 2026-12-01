@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use super::{
     DatasetError, Split,
     clean::RawFormat,
+    download::Permit,
     fsutil::{self, TmpGuard},
 };
 
@@ -144,21 +145,36 @@ impl IndexWriter {
         hasher.update(record.hash);
         self.chain = Some(hasher.finalize().into());
         self.count += 1;
+        // Keep the final fsync bounded by limiting dirty index data. A failed
+        // sync leaves the index private and the caller stops scanning.
+        if self.count.is_multiple_of(131_072) {
+            self.sync_data()?;
+        }
         Ok(())
     }
 
-    /// Writes the string table and header, fsyncs and renames the index into place.
-    pub fn finish(mut self) -> Result<IndexSummary, DatasetError> {
+    fn sync_data(&mut self) -> Result<(), DatasetError> {
+        self.writer.flush().map_err(super::io_error(&self.path))?;
         self.writer
-            .write_all(&self.ids)
-            .map_err(|e| DatasetError::Io {
-                path: self.path.clone(),
-                source: e,
-            })?;
-        self.writer.flush().map_err(|e| DatasetError::Io {
-            path: self.path.clone(),
-            source: e,
-        })?;
+            .get_ref()
+            .sync_data()
+            .map_err(super::io_error(&self.path))
+    }
+
+    /// Writes the string table and header, fsyncs and renames the index into place.
+    pub fn finish(mut self, permit: &mut Permit<'_>) -> Result<IndexSummary, DatasetError> {
+        for bytes in self.ids.chunks(8 * fsutil::STREAM_BUFFER_BYTES) {
+            permit()?;
+            self.writer
+                .write_all(bytes)
+                .map_err(super::io_error(&self.path))?;
+            self.writer.flush().map_err(super::io_error(&self.path))?;
+            self.writer
+                .get_ref()
+                .sync_data()
+                .map_err(super::io_error(&self.path))?;
+        }
+        permit()?;
         let mut file = self.writer.into_inner().map_err(|e| DatasetError::Io {
             path: self.path.clone(),
             source: e.into_error(),
@@ -176,6 +192,7 @@ impl IndexWriter {
             path: self.path.clone(),
             source: e,
         })?;
+        permit()?;
         fsutil::commit_tmp(self.guard, &self.path, file).map_err(|e| DatasetError::Io {
             path: self.path.clone(),
             source: e,
@@ -225,14 +242,32 @@ pub(crate) struct IndexReader {
 impl IndexReader {
     /// Opens and validates an index.
     pub fn open(path: &Path, expected: &super::FileRecord) -> Result<Self, DatasetError> {
+        Self::open_with_permit(path, expected, &mut super::download::unrestricted)
+    }
+
+    pub fn open_with_permit(
+        path: &Path,
+        expected: &super::FileRecord,
+        permit: &mut Permit<'_>,
+    ) -> Result<Self, DatasetError> {
+        permit()?;
         let file = fsutil::open_regular(path).map_err(super::io_error(path))?;
-        Self::from_file(file, path, expected)
+        Self::from_file_with_permit(file, path, expected, permit)
     }
 
     pub fn from_file(
         file: File,
         path: &Path,
         expected: &super::FileRecord,
+    ) -> Result<Self, DatasetError> {
+        Self::from_file_with_permit(file, path, expected, &mut super::download::unrestricted)
+    }
+
+    fn from_file_with_permit(
+        file: File,
+        path: &Path,
+        expected: &super::FileRecord,
+        permit: &mut Permit<'_>,
     ) -> Result<Self, DatasetError> {
         let io_err = |e: io::Error| DatasetError::Io {
             path: path.to_path_buf(),
@@ -250,6 +285,7 @@ impl IndexReader {
         let mut offset = 0;
         let mut buf = vec![0; len.min(fsutil::STREAM_BUFFER_BYTES as u64) as usize];
         while offset < len {
+            permit()?;
             let take = (len - offset).min(buf.len() as u64) as usize;
             fsutil::read_exact_at(&file, offset, &mut buf[..take]).map_err(io_err)?;
             h.update(&buf[..take]);

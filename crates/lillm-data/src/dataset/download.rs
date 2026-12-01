@@ -13,10 +13,15 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use super::{
-    DatasetError, FileRecord, fsutil,
-    hub::{HubError, HubFiles},
-};
+use super::{DatasetError, FileRecord, fsutil, hub::HubFiles};
+
+pub use super::prepare::{import_tinystories_with_permit, verify_tinystories_with_permit};
+
+pub(crate) type Permit<'a> = dyn FnMut() -> Result<(), DatasetError> + 'a;
+
+pub(crate) fn unrestricted() -> Result<(), DatasetError> {
+    Ok(())
+}
 
 /// Default range request size (8 MiB).
 pub const DEFAULT_CHUNK_BYTES: u64 = 8 << 20;
@@ -96,6 +101,18 @@ pub fn download_verified(
     policy: &DownloadPolicy,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<DownloadedFile, DatasetError> {
+    download_verified_with_permit(hub, record, dest, policy, progress, &mut unrestricted)
+}
+
+pub(crate) fn download_verified_with_permit(
+    hub: &dyn HubFiles,
+    record: &FileRecord,
+    dest: &Path,
+    policy: &DownloadPolicy,
+    progress: &mut dyn FnMut(DownloadProgress),
+    permit: &mut Permit<'_>,
+) -> Result<DownloadedFile, DatasetError> {
+    permit()?;
     if fsutil::parse_digest32(&record.sha256).is_none() {
         return Err(DatasetError::UnexpectedFormat(format!(
             "pinned sha256 for {} is not a 64-character lowercase hex digest",
@@ -130,8 +147,15 @@ pub fn download_verified(
         .map_err(super::io_error(&lock_path))?;
     lock.try_lock()
         .map_err(|error| super::io_error(&lock_path)(error.into()))?;
+    let part = part_path(dest);
     if dest.try_exists().map_err(super::io_error(dest))? {
-        verify_file(dest, record)?;
+        verify_file_with_permit(dest, record, permit)?;
+        // A crash between linking and unlinking can leave both names.
+        match fs::remove_file(&part) {
+            Ok(()) => fsutil::fsync_dir(dest).map_err(super::io_error(dest))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(super::io_error(&part)(error)),
+        }
         progress(DownloadProgress {
             file: record.path.clone(),
             bytes_done: record.bytes,
@@ -144,7 +168,9 @@ pub fn download_verified(
             resumed_from: record.bytes,
         });
     }
-    let info = with_retries(policy, &record.path, |_| hub.file_info(&record.path))?;
+    let info = with_retries(policy, &record.path, permit, |permit| {
+        hub.file_info_with_permit(&record.path, permit)
+    })?;
     if info.bytes != record.bytes {
         return Err(DatasetError::SizeMismatch {
             path: record.path.clone(),
@@ -161,8 +187,6 @@ pub fn download_verified(
             computed: sha,
         });
     }
-
-    let part = part_path(dest);
     let open = |path| open_partial(path).map_err(super::io_error(path));
     let mut file = open(&part)?;
     let mut resume_from = file.metadata().map_err(super::io_error(&part))?.len();
@@ -180,14 +204,14 @@ pub fn download_verified(
 
     let mut hasher = Sha256::new();
     if resume_from > 0 {
-        hash_prefix(&mut file, &part, resume_from, &mut hasher)?;
+        hash_prefix(&mut file, &part, resume_from, &mut hasher, permit)?;
     }
 
     let mut pos = resume_from;
     while pos < record.bytes {
         let end = pos.saturating_add(policy.chunk_bytes).min(record.bytes);
-        let chunk = with_retries(policy, &record.path, |_| {
-            hub.get_range(&record.path, pos, end)
+        let chunk = with_retries(policy, &record.path, permit, |permit| {
+            hub.get_range_with_permit(&record.path, pos, end, permit)
         })?;
         if chunk.len() as u64 != end - pos {
             return Err(DatasetError::UnexpectedFormat(format!(
@@ -198,11 +222,14 @@ pub fn download_verified(
                 chunk.len()
             )));
         }
-        file.write_all(&chunk).map_err(|e| DatasetError::Io {
-            path: part.clone(),
-            source: e,
-        })?;
+        permit()?;
+        file.write_all(&chunk).map_err(super::io_error(&part))?;
         hasher.update(&chunk);
+        // Bound dirty writes and keep the last completed range across a stop.
+        file.sync_data().map_err(super::io_error(&part))?;
+        if pos == 0 {
+            fsutil::fsync_dir(&part).map_err(super::io_error(&part))?;
+        }
         pos = end;
         progress(DownloadProgress {
             file: record.path.clone(),
@@ -210,14 +237,8 @@ pub fn download_verified(
             bytes_total: record.bytes,
         });
     }
-    file.flush().map_err(|e| DatasetError::Io {
-        path: part.clone(),
-        source: e,
-    })?;
-    file.sync_all().map_err(|e| DatasetError::Io {
-        path: part.clone(),
-        source: e,
-    })?;
+    permit()?;
+    file.sync_all().map_err(super::io_error(&part))?;
     let len = file.metadata().map_err(super::io_error(&part))?.len();
     if len != record.bytes {
         return Err(DatasetError::SizeMismatch {
@@ -239,6 +260,7 @@ pub fn download_verified(
             computed,
         });
     }
+    permit()?;
     fs::hard_link(&part, dest).map_err(super::io_error(dest))?;
     fs::remove_file(&part).map_err(super::io_error(&part))?;
     fsutil::fsync_dir(dest).map_err(|e| DatasetError::Io {
@@ -255,16 +277,31 @@ pub fn download_verified(
 
 /// Streaming SHA-256 of a file (bounded memory).
 pub fn hash_file(path: &Path) -> Result<String, DatasetError> {
-    let mut file = fsutil::open_regular(path).map_err(super::io_error(path))?;
-    fsutil::sha256_reader_hex(&mut file).map_err(|e| DatasetError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })
+    hash_file_with_permit(path, &mut unrestricted)
+}
+
+pub(crate) fn hash_file_with_permit(
+    path: &Path,
+    permit: &mut Permit<'_>,
+) -> Result<String, DatasetError> {
+    permit()?;
+    let file = fsutil::open_regular(path).map_err(super::io_error(path))?;
+    let len = file.metadata().map_err(super::io_error(path))?.len();
+    hash_open_file(file, path, len, permit)
 }
 
 /// Checks that `path` has exactly the size and digest of `record`.
 pub fn verify_file(path: &Path, record: &FileRecord) -> Result<(), DatasetError> {
-    let mut file = fsutil::open_regular(path).map_err(super::io_error(path))?;
+    verify_file_with_permit(path, record, &mut unrestricted)
+}
+
+pub(crate) fn verify_file_with_permit(
+    path: &Path,
+    record: &FileRecord,
+    permit: &mut Permit<'_>,
+) -> Result<(), DatasetError> {
+    permit()?;
+    let file = fsutil::open_regular(path).map_err(super::io_error(path))?;
     let len = file.metadata().map_err(super::io_error(path))?.len();
     if len != record.bytes {
         return Err(DatasetError::SizeMismatch {
@@ -273,8 +310,7 @@ pub fn verify_file(path: &Path, record: &FileRecord) -> Result<(), DatasetError>
             found: len,
         });
     }
-    let computed =
-        fsutil::sha256_reader_hex(&mut (&mut file).take(len)).map_err(super::io_error(path))?;
+    let computed = hash_open_file(file, path, len, permit)?;
     if computed != record.sha256 {
         return Err(DatasetError::ChecksumMismatch {
             path: record.path.clone(),
@@ -283,6 +319,17 @@ pub fn verify_file(path: &Path, record: &FileRecord) -> Result<(), DatasetError>
         });
     }
     Ok(())
+}
+
+fn hash_open_file(
+    mut file: File,
+    path: &Path,
+    len: u64,
+    permit: &mut Permit<'_>,
+) -> Result<String, DatasetError> {
+    let mut hasher = Sha256::new();
+    hash_prefix(&mut file, path, len, &mut hasher, permit)?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Path of the partial download for `dest`.
@@ -342,10 +389,12 @@ fn hash_prefix(
     path: &Path,
     len: u64,
     hasher: &mut Sha256,
+    permit: &mut Permit<'_>,
 ) -> Result<(), DatasetError> {
     let mut remaining = len;
     let mut buf = vec![0u8; len.min(fsutil::STREAM_BUFFER_BYTES as u64) as usize];
     while remaining > 0 {
+        permit()?;
         let want = buf
             .len()
             .min(usize::try_from(remaining).unwrap_or(usize::MAX));
@@ -369,25 +418,33 @@ fn hash_prefix(
 fn with_retries<T>(
     policy: &DownloadPolicy,
     file: &str,
-    mut f: impl FnMut(u32) -> Result<T, HubError>,
+    permit: &mut Permit<'_>,
+    mut f: impl FnMut(&mut Permit<'_>) -> Result<T, DatasetError>,
 ) -> Result<T, DatasetError> {
     let mut attempt = 0u32;
     loop {
-        match f(attempt) {
+        permit()?;
+        match f(permit) {
             Ok(value) => return Ok(value),
-            Err(e) if e.is_retryable() && attempt < policy.max_retries => {
+            Err(DatasetError::Hub(e)) if e.is_retryable() && attempt < policy.max_retries => {
                 tracing::warn!(file, attempt, error = %e, "retrying hub request");
-                std::thread::sleep(backoff(policy.retry_backoff, attempt));
+                let mut remaining = backoff(policy.retry_backoff, attempt);
+                while !remaining.is_zero() {
+                    permit()?;
+                    let slice = remaining.min(super::hub::WORK_POLL);
+                    std::thread::sleep(slice);
+                    remaining -= slice;
+                }
                 attempt += 1;
             }
-            Err(e) if e.is_retryable() => {
+            Err(DatasetError::Hub(e)) if e.is_retryable() => {
                 return Err(DatasetError::RetriesExhausted {
                     file: file.to_string(),
                     attempts: attempt + 1,
                     last: e.to_string(),
                 });
             }
-            Err(e) => return Err(DatasetError::Hub(e)),
+            Err(error) => return Err(error),
         }
     }
 }

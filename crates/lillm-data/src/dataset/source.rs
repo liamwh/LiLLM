@@ -117,6 +117,15 @@ impl TinyStoriesVariant {
     /// Both variants.
     pub const ALL: [TinyStoriesVariant; 2] = [Self::V1, Self::V2Gpt4];
 
+    /// Total pinned raw bytes, counting the shared validation/test file once.
+    pub const fn raw_bytes(self) -> u64 {
+        let train = match self {
+            Self::V1 => 0,
+            Self::V2Gpt4 => 2,
+        };
+        TINYSTORIES_FILES[train].1 + TINYSTORIES_FILES[train + 1].1
+    }
+
     /// The pinned training text file.
     pub fn train_file(self) -> PinnedFile {
         pinned(

@@ -11,7 +11,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::DatasetError;
+use super::{DatasetError, download::Permit, fsutil};
 
 /// Separator line between TinyStories documents.
 pub const ENDOFTEXT_SEPARATOR: &str = "<|endoftext|>";
@@ -161,26 +161,27 @@ fn is_separator(line_with_newline: &[u8]) -> bool {
 }
 
 /// Streams the document slots of a raw file.
-pub(crate) fn stream_raw(
+pub(crate) fn stream_raw<'permit>(
     path: &Path,
     format: RawFormat,
-) -> Result<Box<dyn Iterator<Item = Result<RawDocument, DatasetError>>>, DatasetError> {
-    let file = File::open(path).map_err(|e| DatasetError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
+    permit: &'permit mut Permit<'permit>,
+) -> Result<Box<dyn Iterator<Item = Result<RawDocument, DatasetError>> + 'permit>, DatasetError> {
+    permit()?;
+    let file = fsutil::open_regular(path).map_err(super::io_error(path))?;
     let reader = LineReader::new(file);
     let path = path.to_path_buf();
     Ok(match format {
         RawFormat::Jsonl => Box::new(JsonlIter {
             reader,
             path,
+            permit,
             line: Vec::new(),
             ordinal: 0,
         }),
         RawFormat::EndoftextDelimited => Box::new(EndoftextIter {
             reader,
             path,
+            permit,
             line: Vec::new(),
             doc: Vec::new(),
             doc_start: None,
@@ -189,18 +190,22 @@ pub(crate) fn stream_raw(
     })
 }
 
-struct JsonlIter {
+struct JsonlIter<'permit> {
     reader: LineReader,
     path: PathBuf,
+    permit: &'permit mut Permit<'permit>,
     line: Vec<u8>,
     ordinal: u64,
 }
 
-impl Iterator for JsonlIter {
+impl Iterator for JsonlIter<'_> {
     type Item = Result<RawDocument, DatasetError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if let Err(error) = (self.permit)() {
+                return Some(Err(error));
+            }
             let start = match self.reader.next_line(&mut self.line) {
                 Ok(Some(start)) => start,
                 Ok(None) => return None,
@@ -230,9 +235,10 @@ impl Iterator for JsonlIter {
     }
 }
 
-struct EndoftextIter {
+struct EndoftextIter<'permit> {
     reader: LineReader,
     path: PathBuf,
+    permit: &'permit mut Permit<'permit>,
     line: Vec<u8>,
     /// Raw bytes of the current document, line terminators included.
     doc: Vec<u8>,
@@ -240,7 +246,7 @@ struct EndoftextIter {
     ordinal: u64,
 }
 
-impl EndoftextIter {
+impl EndoftextIter<'_> {
     /// Emits the buffered document `[start, reader.pos)`, trimming ASCII
     /// whitespace from both ends; interior whitespace is preserved verbatim.
     fn emit(&mut self, start: u64, terminated: bool) -> RawDocument {
@@ -274,11 +280,14 @@ impl EndoftextIter {
     }
 }
 
-impl Iterator for EndoftextIter {
+impl Iterator for EndoftextIter<'_> {
     type Item = Result<RawDocument, DatasetError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if let Err(error) = (self.permit)() {
+                return Some(Err(error));
+            }
             match self.reader.next_line(&mut self.line) {
                 Err(e) => return Some(Err(io_error(&self.path, e))),
                 Ok(None) => {
@@ -331,13 +340,14 @@ impl Iterator for EndoftextIter {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use super::super::download::unrestricted;
     use super::*;
 
     fn collect(bytes: &[u8], format: RawFormat) -> Vec<RawDocument> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raw.txt");
         std::fs::write(&path, bytes).unwrap();
-        stream_raw(&path, format)
+        stream_raw(&path, format, &mut unrestricted)
             .unwrap()
             .map(|d| d.unwrap())
             .collect()
@@ -385,7 +395,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.txt");
         std::fs::write(&path, vec![b'x'; MAX_DOCUMENT_BYTES + 1]).unwrap();
-        let err = stream_raw(&path, RawFormat::EndoftextDelimited)
+        let err = stream_raw(&path, RawFormat::EndoftextDelimited, &mut unrestricted)
             .unwrap()
             .next()
             .unwrap();

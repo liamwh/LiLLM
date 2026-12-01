@@ -66,20 +66,6 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Lowercase hex SHA-256 of everything a reader yields, in bounded memory.
-pub(crate) fn sha256_reader_hex(reader: &mut dyn Read) -> io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 /// Parses a 64-character lowercase hex digest.
 pub(crate) fn parse_digest32(s: &str) -> Option<[u8; 32]> {
     let bytes: [u8; 32] = hex::decode(s).ok()?.try_into().ok()?;

@@ -1,8 +1,17 @@
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use lillm_data::dataset::{Corpus, Holdout, Split, download::verify_file, import_fixture};
+use lillm_data::dataset::{
+    Corpus, DatasetError, Holdout, Split,
+    download::{
+        DownloadPolicy, DownloadProgress, import_tinystories_with_permit, verify_file,
+        verify_tinystories_with_permit,
+    },
+    import_fixture,
+    source::TinyStoriesVariant,
+};
 use lillm_data::tokenizer::{
     BpeTokenizer, PretokenizerProfile, TOKENIZER_JSON_FILE, TokenizerManifest,
 };
@@ -20,6 +29,40 @@ const FIXTURE_BYTES: u64 = (include_bytes!("../../../../fixtures/corpus/train.js
     + include_bytes!("../../../../fixtures/corpus/test.jsonl").len())
     as u64;
 const FIXTURE_ID: &str = "lillm-fixture-corpus-v1";
+
+const TINYSTORIES_VARIANT: TinyStoriesVariant = TinyStoriesVariant::V1;
+const TINYSTORIES_TEST_SEED: u64 = 0;
+const TINYSTORIES_TEST_DOCUMENTS: u64 = 1_000;
+
+enum CorpusStage {
+    Fixture(Scratch),
+    TinyStories(PathBuf),
+}
+
+impl CorpusStage {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Fixture(scratch) => scratch.path(),
+            Self::TinyStories(path) => path,
+        }
+    }
+}
+
+fn validate_download_cap(source: DatasetSource, max_bytes: Option<u64>) -> JobResult {
+    let (name, required) = match source {
+        DatasetSource::Fixture => ("fixture", FIXTURE_BYTES),
+        DatasetSource::TinyStories => ("pinned TinyStories", TINYSTORIES_VARIANT.raw_bytes()),
+    };
+    if let Some(cap) = max_bytes
+        && cap < required
+    {
+        return Err(invalid(format!(
+            "{name} requires {required} raw bytes, exceeding max_bytes {cap}"
+        ))
+        .into());
+    }
+    Ok(())
+}
 
 pub(crate) fn load_registered_corpus(home: &Path, record: &DatasetRecord) -> JobResult<Corpus> {
     if record.status != ResourceStatus::Ready {
@@ -89,18 +132,7 @@ pub(crate) async fn download_dataset(context: ChildContext) -> JobResult {
     let JobSpec::DownloadDataset { source, max_bytes } = context.envelope().spec else {
         return Err(invalid("download_dataset received a different job kind").into());
     };
-    if source == DatasetSource::TinyStories {
-        return Err(invalid(
-            "pinned TinyStories download is not enabled in the CPU fixture worker",
-        )
-        .into());
-    }
-    if max_bytes.is_some_and(|cap| cap < FIXTURE_BYTES) {
-        return Err(invalid(format!(
-            "fixture requires {FIXTURE_BYTES} raw bytes, exceeding max_bytes"
-        ))
-        .into());
-    }
+    validate_download_cap(source, max_bytes)?;
     let db = open_registry(&context).await?;
     let registry = db.registry();
     let id = context.job_id();
@@ -115,57 +147,163 @@ pub(crate) async fn download_dataset(context: ChildContext) -> JobResult {
         let parent = context.home().join("datasets");
         ensure_dir(&parent)?;
         let target = parent.join(id.to_string());
-        // The entire committed fixture is less than 25 KiB. Acquisition and
-        // corpus validation fit one bounded permit without any network I/O.
-        let scratch = Scratch::new(&parent, context.attempt_id())?;
-        let expected = import_fixture(scratch.path())?;
-        sync_dir(scratch.path())?;
         let existing = present(&target)?;
-        if existing {
-            let current = if let Some(record) = &registered {
-                load_registered_corpus(context.home(), record)?
-            } else {
-                open_corpus(&target)?
-            };
-            if current.manifest() != expected.manifest() {
-                return Err(invalid("published fixture differs from the committed fixture").into());
-            }
-            for split in &current.manifest().splits {
-                verify_file(&target.join("raw").join(&split.raw.path), &split.raw)?;
-                verify_file(&target.join(&split.index.path), &split.index)?;
-            }
-            sync_dir(&parent)?;
-        } else if registered.is_some() {
-            return Err(invalid("registered fixture directory is missing").into());
+        if !existing && registered.is_some() {
+            return Err(invalid("registered dataset directory is missing").into());
         }
-        if registered.is_some() {
+        let (name, corpus, staged) = match source {
+            DatasetSource::Fixture => {
+                let (corpus, stage) = stage_fixture(context, &parent, &target, existing)?;
+                ("LiLLM fixture", corpus, stage)
+            }
+            DatasetSource::TinyStories => {
+                let (corpus, stage) = stage_tinystories(context, &parent, &target, existing)?;
+                ("TinyStories", corpus, stage)
+            }
+        };
+        let manifest_json = serde_json::to_value(corpus.manifest())?;
+        if let Some(record) = registered {
+            if record.status != ResourceStatus::Ready || record.manifest_json != manifest_json {
+                return Err(invalid("published dataset disagrees with its registry record").into());
+            }
             return Ok(None);
         }
         let record = DatasetRecord {
             id,
-            name: "LiLLM fixture".into(),
+            name: name.into(),
             status: ResourceStatus::Ready,
-            manifest_json: serde_json::to_value(expected.manifest())?,
+            manifest_json,
             created_at,
         };
-        Ok(Some((target, (!existing).then_some(scratch), record)))
+        Ok(Some((target, staged, record)))
     })
     .await?;
 
-    if let Some((target, scratch, record)) = publication {
+    if let Some((target, staged, record)) = publication {
         let registry = registry.for_attempt(context.claim());
-        if let Some(scratch) = scratch {
-            registry
-                .publish_for_attempt(&target, || {
-                    check_running(&context)?;
-                    publish_dir(scratch.path(), &target)
-                })
-                .await?;
-        }
+        registry
+            .publish_for_attempt(&target, || {
+                check_running(&context)?;
+                match &staged {
+                    Some(stage) => publish_dir(stage.path(), &target),
+                    None => sync_dir(
+                        target
+                            .parent()
+                            .ok_or_else(|| invalid("dataset has no parent"))?,
+                    ),
+                }
+            })
+            .await?;
         check_running(&context)?;
         registry.insert_dataset(&record).await?;
     }
     Ok(())
+}
+
+fn stage_fixture(
+    context: &ChildContext,
+    parent: &Path,
+    target: &Path,
+    existing: bool,
+) -> JobResult<(Corpus, Option<CorpusStage>)> {
+    // The entire committed fixture is less than 25 KiB and fits one permit.
+    let scratch = Scratch::new(parent, context.attempt_id())?;
+    let expected = import_fixture(scratch.path())?;
+    if !existing {
+        sync_dir(scratch.path())?;
+        return Ok((expected, Some(CorpusStage::Fixture(scratch))));
+    }
+    let current = open_corpus(target)?;
+    if current.manifest() != expected.manifest() {
+        return Err(invalid("published fixture differs from the committed fixture").into());
+    }
+    for split in &current.manifest().splits {
+        verify_file(&target.join("raw").join(&split.raw.path), &split.raw)?;
+        verify_file(&target.join(&split.index.path), &split.index)?;
+    }
+    Ok((current, None))
+}
+
+fn stage_tinystories(
+    context: &mut ChildContext,
+    parent: &Path,
+    target: &Path,
+    existing: bool,
+) -> JobResult<(Corpus, Option<CorpusStage>)> {
+    // The executor lease prevents overlapping children. Keep a job-scoped
+    // directory so a reconciled retry can resume verified data or an exact
+    // finished corpus. Only the fenced rename makes its contents visible.
+    let root = if existing {
+        require_dir(target)?;
+        require_dir(&target.join("raw"))?;
+        target.to_path_buf()
+    } else {
+        let path = parent.join(format!(".tinystories-v1-{}", context.job_id()));
+        ensure_dir(&path)?;
+        ensure_dir(&path.join("raw"))?;
+        path
+    };
+    let job_id = context.job_id();
+    let cancellation = context.cancellation_token();
+    let mut gate = Gate::new(context);
+    // Per-document permission exchanges would wait for thousands of fresh
+    // meter readings. Poll cancellation at every boundary, meter by time.
+    const PERMIT_INTERVAL: Duration = Duration::from_secs(2);
+    let mut renew_at = Instant::now() + PERMIT_INTERVAL;
+    let interrupted = || DatasetError::Io {
+        path: PathBuf::new(),
+        source: std::io::ErrorKind::Interrupted.into(),
+    };
+    let mut permit = || {
+        if cancellation.is_cancelled() {
+            return Err(interrupted());
+        }
+        if Instant::now() >= renew_at {
+            gate.boundary(interrupted())?;
+            renew_at = Instant::now() + PERMIT_INTERVAL;
+        }
+        Ok(())
+    };
+    let result = if existing {
+        verify_tinystories_with_permit(
+            &root,
+            TINYSTORIES_VARIANT,
+            TINYSTORIES_TEST_SEED,
+            TINYSTORIES_TEST_DOCUMENTS,
+            &mut permit,
+        )
+    } else {
+        let mut last_report = 0;
+        import_tinystories_with_permit(
+            &root,
+            TINYSTORIES_VARIANT,
+            TINYSTORIES_TEST_SEED,
+            TINYSTORIES_TEST_DOCUMENTS,
+            &DownloadPolicy::default(),
+            &mut |DownloadProgress {
+                      file,
+                      bytes_done,
+                      bytes_total,
+                  }| {
+                if bytes_done < last_report
+                    || bytes_done.saturating_sub(last_report) >= 64 << 20
+                    || bytes_done == bytes_total
+                {
+                    tracing::info!(%job_id, file, bytes_done, bytes_total, "TinyStories download");
+                    last_report = bytes_done;
+                }
+            },
+            &mut permit,
+        )
+    };
+    // Preserve the actual stop/permission failure rather than the I/O sentinel.
+    gate.finish()?;
+    let corpus = result?;
+    if existing {
+        return Ok((corpus, None));
+    }
+    sync_dir(&root)?;
+    Ok((corpus, Some(CorpusStage::TinyStories(root))))
 }
 
 #[tracing::instrument(skip_all, fields(job_id = %context.job_id()), err)]
@@ -297,4 +435,26 @@ pub(crate) async fn train_tokenizer(context: ChildContext) -> JobResult {
         registry.insert_tokenizer(&record).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_byte_cap_covers_both_pinned_files_but_not_fixture_data() {
+        assert!(
+            validate_download_cap(DatasetSource::TinyStories, Some(1_943_728_837)).is_err(),
+            "a cap that cannot fit both upstream files must fail before staging"
+        );
+        assert!(
+            validate_download_cap(DatasetSource::TinyStories, Some(1_943_728_838)).is_ok(),
+            "the exact total is enough; test and validation share their raw file"
+        );
+        assert!(
+            validate_download_cap(DatasetSource::Fixture, Some(FIXTURE_BYTES)).is_ok()
+                && validate_download_cap(DatasetSource::Fixture, Some(FIXTURE_BYTES - 1)).is_err(),
+            "the fixture has its own cap and does not inherit the upstream pin"
+        );
+    }
 }
