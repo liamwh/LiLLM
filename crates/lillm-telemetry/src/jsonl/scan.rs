@@ -18,7 +18,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{BUFFER_BYTES, JsonlError};
-use crate::events::{RawEvent, SCHEMA_VERSION, StreamId, validate_payload};
+use crate::events::{EventKind, RawEvent, SCHEMA_VERSION, StreamId, StreamKind, validate_payload};
+
+pub(crate) const MAX_SNAPSHOT_LINE_BYTES: usize = 1 << 20;
+const MAX_SNAPSHOT_DUPLICATES: usize = 1024;
 
 /// Offset, length, sequence and ordinal of one committed line (length
 /// includes the trailing newline).
@@ -78,6 +81,8 @@ pub(crate) struct Scan {
     pub(crate) identity: Option<(uuid::Uuid, uuid::Uuid)>,
     /// Excluded bytes found in this pass, in file order.
     pub(crate) exclusions: Vec<TailExclusion>,
+    /// Digest of the committed prefix, when capturing an export snapshot.
+    pub(crate) prefix_digest: Option<[u8; 32]>,
 }
 
 /// Incremental scanner: feed it complete lines, then finish with the size of
@@ -87,6 +92,7 @@ pub(crate) struct Scanner {
     expected: Option<StreamId>,
     identity: Option<(uuid::Uuid, uuid::Uuid)>,
     index: Option<Vec<LineIndex>>,
+    snapshot_digest: Option<Sha256>,
     duplicates: Vec<(LineIndex, [u8; 32])>,
     line_no: u64,
     offset: u64,
@@ -116,6 +122,7 @@ impl Scanner {
             identity,
             line_no: records,
             index: Some(Vec::new()),
+            snapshot_digest: None,
             duplicates: Vec::new(),
             offset,
             committed_len: offset,
@@ -130,6 +137,18 @@ impl Scanner {
         self
     }
 
+    pub(crate) fn for_snapshot(path: &Path, expected: StreamId) -> Self {
+        let mut scanner = Self::new(path, Some(expected)).without_index();
+        scanner.snapshot_digest = Some(Sha256::new());
+        scanner
+    }
+
+    fn line_limit(&self) -> Option<usize> {
+        self.snapshot_digest
+            .as_ref()
+            .map(|_| MAX_SNAPSHOT_LINE_BYTES)
+    }
+
     /// Feeds one complete line (with its trailing newline) located at the
     /// scanner's current offset.
     pub(crate) fn feed(&mut self, line: &[u8]) -> Result<(), JsonlError> {
@@ -138,6 +157,29 @@ impl Scanner {
         self.offset += line.len() as u64;
         let event = parse_record(line, &self.path, self.line_no, offset)?;
         self.check_identity(&event)?;
+        if let Some(expected) = self.expected.filter(|_| self.snapshot_digest.is_some()) {
+            let belongs = match expected.stream {
+                StreamKind::Metrics => {
+                    !matches!(event.kind, EventKind::Hardware | EventKind::Sample)
+                }
+                StreamKind::Hardware => {
+                    matches!(event.kind, EventKind::Hardware | EventKind::EnergyReference)
+                }
+                StreamKind::Samples => event.kind == EventKind::Sample,
+            };
+            if !belongs {
+                return Err(JsonlError::CorruptRecord {
+                    path: self.path.clone(),
+                    line: self.line_no,
+                    offset,
+                    sequence: Some(event.sequence),
+                    reason: format!(
+                        "{} event does not belong to the {} stream",
+                        event.kind, expected.stream
+                    ),
+                });
+            }
+        }
         let entry = LineIndex {
             offset,
             len: line.len() as u64,
@@ -145,6 +187,15 @@ impl Scanner {
             ordinal: self.line_no,
         };
         if event.sequence <= self.last_sequence {
+            if self.snapshot_digest.is_some() && self.duplicates.len() == MAX_SNAPSHOT_DUPLICATES {
+                return Err(JsonlError::io(
+                    &self.path,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "too many duplicate tail records",
+                    ),
+                ));
+            }
             self.duplicates.push((entry, Sha256::digest(line).into()));
             return Ok(());
         }
@@ -154,6 +205,9 @@ impl Scanner {
         self.committed_len = self.offset;
         self.last_sequence = event.sequence;
         self.records += 1;
+        if let Some(digest) = &mut self.snapshot_digest {
+            digest.update(line);
+        }
         if let Some(index) = &mut self.index {
             index.push(entry);
         }
@@ -187,6 +241,7 @@ impl Scanner {
             committed_len: self.committed_len,
             identity: self.identity,
             exclusions,
+            prefix_digest: self.snapshot_digest.map(|digest| digest.finalize().into()),
         }
     }
 
@@ -205,7 +260,7 @@ impl Scanner {
     fn verify_duplicates(
         &mut self,
         file: &mut &File,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<bool, JsonlError> {
         if self.duplicates.is_empty() {
             return Ok(true);
@@ -222,7 +277,7 @@ impl Scanner {
                 return Ok(false);
             }
             buf.clear();
-            if read_line(&mut reader, &mut buf, &self.path)? == 0 {
+            if read_line(&mut reader, &mut buf, &self.path, self.line_limit())? == 0 {
                 return Err(self.sequence_error(*duplicate));
             }
             #[derive(Deserialize)]
@@ -283,7 +338,7 @@ pub(crate) fn scan_file(
     mut file: &File,
     end: u64,
     mut scanner: Scanner,
-    cancelled: &dyn Fn() -> bool,
+    mut cancelled: impl FnMut() -> bool,
 ) -> Result<Option<Scan>, JsonlError> {
     file.seek(SeekFrom::Start(scanner.offset))
         .map_err(|err| JsonlError::io(&scanner.path, err))?;
@@ -295,7 +350,7 @@ pub(crate) fn scan_file(
                 return Ok(None);
             }
             buf.clear();
-            let n = read_line(&mut reader, &mut buf, &scanner.path)?;
+            let n = read_line(&mut reader, &mut buf, &scanner.path, scanner.line_limit())?;
             if buf.last() != Some(&b'\n') {
                 break n as u64;
             }
@@ -308,20 +363,33 @@ pub(crate) fn scan_file(
             committed: end,
         });
     }
-    if !scanner.verify_duplicates(&mut file, cancelled)? {
+    if !scanner.verify_duplicates(&mut file, &mut cancelled)? {
         return Ok(None);
     }
     Ok(Some(scanner.finish(tail_bytes)))
 }
 
-fn read_line(
+pub(crate) fn read_line(
     reader: &mut impl BufRead,
     buf: &mut Vec<u8>,
     path: &Path,
+    max_bytes: Option<usize>,
 ) -> Result<usize, JsonlError> {
-    reader
-        .read_until(b'\n', buf)
-        .map_err(|err| JsonlError::io(path, err))
+    let read = match max_bytes {
+        Some(limit) => reader.take(limit as u64 + 1).read_until(b'\n', buf),
+        None => reader.read_until(b'\n', buf),
+    };
+    let bytes = read.map_err(|err| JsonlError::io(path, err))?;
+    if max_bytes.is_some_and(|limit| bytes > limit) {
+        return Err(JsonlError::io(
+            path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSONL line exceeds the snapshot size limit",
+            ),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Parses and validates one complete line.

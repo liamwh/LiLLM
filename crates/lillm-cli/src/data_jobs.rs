@@ -1,6 +1,7 @@
 //! Data and analytics operations invoked only by the authorised worker child.
 
 mod corpus;
+mod metrics;
 mod prepared;
 
 use std::error::Error;
@@ -16,22 +17,18 @@ use uuid::Uuid;
 pub(crate) use corpus::{
     download_dataset, load_registered_corpus, load_registered_tokenizer, train_tokenizer,
 };
+pub(crate) use metrics::export_metrics;
 pub(crate) use prepared::{PreparedManifest, prepare_dataset};
 
 pub(crate) const KINDS: &[JobKind] = &[
     JobKind::DownloadDataset,
     JobKind::PrepareDataset,
     JobKind::TrainTokenizer,
+    JobKind::ExportMetrics,
 ];
 
 const MANIFEST: &str = "manifest.json";
 type JobResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
-
-// Keep this out of KINDS until the metrics exporter can yield bounded work
-// units to the supervisor during source scanning, read-back and hashing.
-pub(crate) async fn export_metrics(_context: ChildContext) -> JobResult {
-    Err(invalid("metrics export is not wired yet").into())
-}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())

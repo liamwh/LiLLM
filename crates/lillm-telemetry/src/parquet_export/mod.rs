@@ -7,21 +7,13 @@
 //!
 //! # Behaviour
 //!
-//! 1. Every source is scanned once (same rules as the writer, never
-//!    truncating): the last committed sequence is the inclusive watermark,
-//!    excluded tail bytes (torn line, trailing duplicates) are recorded and
-//!    the prefix digest up to the watermark is computed.
-//! 2. Sources are ordered by `(run_id, attempt_id, stream)`; within a source
-//!    records are read in sequence order up to the watermark, in pages of at
-//!    most `max_batch_rows` records, and streamed into bounded record
-//!    batches/row groups. A malformed complete record fails the export with
-//!    its sequence; an incomplete tail is excluded and reported.
-//! 3. The file is written to `<out_dir>/<export_id>/metrics.parquet.tmp`,
-//!    then read back with the independent `parquet::arrow::arrow_reader`
-//!    path: row count, schema equality, Zstandard on every column chunk, and
-//!    a spot check of the first and last row against the rows that were
-//!    written. Only then is it renamed to `metrics.parquet` and
-//!    `manifest.json` (also tmp + rename) is published next to it.
+//! 1. Capture the length of each open stream and scan just that prefix.
+//!    Record its committed watermark, committed digest and excluded tail.
+//! 2. Stream the same committed bytes into bounded batches, in
+//!    `(run_id, attempt_id, stream, sequence)` order. Check that the digest
+//!    still matches before trusting the output.
+//! 3. Independently decode and validate the temporary Parquet file before
+//!    renaming it and writing its companion manifest.
 //! 4. `is_active_snapshot` is `true` when a source grew while the export ran
 //!    (a writer is still appending): its manifest entry then carries only the
 //!    prefix digest, which stays verifiable; an inactive source also records
@@ -57,7 +49,7 @@
 mod schema;
 
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use arrow::array::RecordBatch;
@@ -71,7 +63,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::events::{EventKind, StreamId, StreamKind, row_count};
-use crate::jsonl::{EventReader, JsonlError, SeqRange, TailExclusion};
+use crate::jsonl::{ExportSnapshot, JsonlError};
 
 pub use schema::{Row, arrow_schema, arrow_schema_json, row_at};
 
@@ -79,10 +71,13 @@ pub use schema::{Row, arrow_schema, arrow_schema_json, row_at};
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Revision of the exporter logic, recorded in the manifest and footer.
-pub const EXPORTER_REVISION: &str = "1";
+pub const EXPORTER_REVISION: &str = "2";
 
 /// Batch/row-group bound used when a request leaves `max_batch_rows` at `0`.
 pub const DEFAULT_MAX_BATCH_ROWS: usize = 8192;
+const MAX_SOURCES: usize = 256;
+const MAX_ROW_GROUPS: usize = 16_384;
+const MAX_BATCH_PAYLOAD_BYTES: usize = 8 << 20;
 
 /// Name of the published Parquet file inside the export directory.
 pub const PARQUET_FILE_NAME: &str = "metrics.parquet";
@@ -172,6 +167,9 @@ pub enum ParquetError {
     /// The export was cancelled through [`export_cancellable`].
     #[error("export cancelled")]
     Cancelled,
+    /// An export exceeded a bounded work or memory limit.
+    #[error("export limit exceeded: {0}")]
+    Limit(&'static str),
 }
 
 impl ParquetError {
@@ -381,11 +379,7 @@ pub struct ReadBack {
 
 struct SourceSnapshot {
     source: ExportSource,
-    reader: EventReader,
-    watermark: u64,
-    exclusions: Vec<TailExclusion>,
-    prefix_digest: String,
-    file_len_at_scan: u64,
+    snapshot: ExportSnapshot,
 }
 
 /// Exports the requested sources (see module docs).
@@ -396,28 +390,42 @@ pub fn export(
     export_cancellable(req, progress, &|| false)
 }
 
-/// [`export`] with a cancellation hook, checked between pages and batches.
-/// On cancellation the temporary file is removed and nothing is published.
+/// [`export`] with cancellation checked during scanning, writing, validation
+/// and hashing. On cancellation no output files are published.
 pub fn export_cancellable(
     req: &ExportRequest,
     progress: &mut dyn FnMut(ExportProgress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExportOutcome, ParquetError> {
-    let batch_rows = req.batch_rows();
-    let snapshots = scan_sources(req, progress)?;
+    export_opened(
+        req,
+        |source| File::open(&source.path),
+        progress,
+        &mut || cancelled(),
+    )
+}
+
+/// Exports from descriptors opened by the caller's managed-path policy. The
+/// exporter never follows or reopens a source pathname after receiving its file.
+pub fn export_opened(
+    req: &ExportRequest,
+    mut open: impl FnMut(&ExportSource) -> std::io::Result<File>,
+    progress: &mut dyn FnMut(ExportProgress),
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<ExportOutcome, ParquetError> {
+    if req.sources.len() > MAX_SOURCES {
+        return Err(ParquetError::Limit("at most 256 source streams"));
+    }
+    let batch_rows = req.batch_rows().min(DEFAULT_MAX_BATCH_ROWS);
+    let mut snapshots = scan_sources(req, &mut open, progress, cancelled)?;
     let dir = req.out_dir.join(req.export_id.to_string());
     std::fs::create_dir_all(&dir).map_err(|source| io(&dir, source))?;
     let parquet_path = dir.join(PARQUET_FILE_NAME);
     let manifest_path = dir.join(MANIFEST_FILE_NAME);
     let tmp_parquet = dir.join(format!("{PARQUET_FILE_NAME}.tmp"));
     let tmp_manifest = dir.join(format!("{MANIFEST_FILE_NAME}.tmp"));
-    for stale in [&tmp_parquet, &tmp_manifest] {
-        if stale.exists() {
-            std::fs::remove_file(stale).map_err(|source| io(stale, source))?;
-        }
-    }
     let outcome = write_and_publish(
-        &snapshots,
+        &mut snapshots,
         &dir,
         &parquet_path,
         &manifest_path,
@@ -435,60 +443,73 @@ pub fn export_cancellable(
     outcome
 }
 
+fn boundary(cancelled: &mut dyn FnMut() -> bool) -> Result<(), ParquetError> {
+    if cancelled() {
+        Err(ParquetError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 fn scan_sources(
     req: &ExportRequest,
+    open: &mut dyn FnMut(&ExportSource) -> std::io::Result<File>,
     progress: &mut dyn FnMut(ExportProgress),
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<SourceSnapshot>, ParquetError> {
-    let mut sources = req.sources.clone();
-    let mut seen: Vec<(Uuid, Uuid, StreamKind)> = Vec::with_capacity(sources.len());
-    for source in &sources {
-        let key = (source.run_id, source.attempt_id, source.stream);
-        if seen.contains(&key) {
-            return Err(ParquetError::DuplicateSource {
-                label: source.label.clone(),
-                run_id: source.run_id,
-                attempt_id: source.attempt_id,
-                stream: source.stream,
-            });
-        }
-        seen.push(key);
+    let key = |s: &ExportSource| (s.run_id, s.attempt_id, s.stream);
+    let mut sources: Vec<_> = req.sources.iter().collect();
+    sources.sort_unstable_by_key(|s| key(s));
+    if let Some(pair) = sources.windows(2).find(|pair| key(pair[0]) == key(pair[1])) {
+        let source = pair[1];
+        return Err(ParquetError::DuplicateSource {
+            label: source.label.clone(),
+            run_id: source.run_id,
+            attempt_id: source.attempt_id,
+            stream: source.stream,
+        });
     }
-    sources.sort_by_key(|s| (s.run_id, s.attempt_id, s.stream));
-    let mut snapshots = Vec::with_capacity(sources.len());
+    let mut captured = Vec::with_capacity(sources.len());
     for source in sources {
-        let label = source.label.clone();
-        if !source.path.exists() {
-            return Err(ParquetError::SourceMissing {
-                label,
-                path: source.path.clone(),
-            });
+        boundary(cancelled)?;
+        let file = open(source).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ParquetError::SourceMissing {
+                    label: source.label.clone(),
+                    path: source.path.clone(),
+                }
+            } else {
+                io(&source.path, error)
+            }
+        })?;
+        let meta = file.metadata().map_err(|error| io(&source.path, error))?;
+        if !meta.is_file() {
+            return Err(io(
+                &source.path,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "expected a regular file"),
+            ));
         }
-        let reader = EventReader::open_stream(&source.path, source.stream_id())
-            .map_err(|e| source_error(&label, e))?;
-        let watermark = reader
-            .last_sequence_result()
-            .map_err(|e| source_error(&label, e))?;
-        let exclusions = reader
-            .tail_exclusions()
-            .map_err(|e| source_error(&label, e))?;
-        let prefix_digest = reader
-            .prefix_digest(watermark)
-            .map_err(|e| source_error(&label, e))?;
-        let file_len_at_scan = std::fs::metadata(&source.path)
-            .map_err(|e| io(&source.path, e))?
-            .len();
+        captured.push((source, file, meta.len()));
+    }
+    let mut snapshots = Vec::with_capacity(captured.len());
+    let mut total_exclusions = 0;
+    for (source, file, len) in captured {
+        boundary(cancelled)?;
+        let snapshot =
+            ExportSnapshot::capture(file, &source.path, source.stream_id(), len, cancelled)
+                .map_err(|e| source_error(&source.label, e))?;
+        total_exclusions += snapshot.scan.exclusions.len();
+        if total_exclusions > 4096 {
+            return Err(ParquetError::Limit("at most 4096 excluded tail records"));
+        }
         progress(ExportProgress::SourceScanned {
-            label: label.clone(),
-            watermark,
-            excluded: exclusions.len() as u64,
+            label: source.label.clone(),
+            watermark: snapshot.scan.last_sequence,
+            excluded: snapshot.scan.exclusions.len() as u64,
         });
         snapshots.push(SourceSnapshot {
-            source,
-            reader,
-            watermark,
-            exclusions,
-            prefix_digest,
-            file_len_at_scan,
+            source: source.clone(),
+            snapshot,
         });
     }
     Ok(snapshots)
@@ -496,14 +517,13 @@ fn scan_sources(
 
 struct WriteStats {
     total_rows: u64,
-    records_per_source: Vec<u64>,
     first_row: Option<Row>,
     last_row: Option<Row>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn write_and_publish(
-    snapshots: &[SourceSnapshot],
+    snapshots: &mut [SourceSnapshot],
     dir: &Path,
     parquet_path: &Path,
     manifest_path: &Path,
@@ -512,43 +532,55 @@ fn write_and_publish(
     export_id: Uuid,
     batch_rows: usize,
     progress: &mut dyn FnMut(ExportProgress),
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<ExportOutcome, ParquetError> {
     let stats = write_parquet(snapshots, tmp_parquet, batch_rows, progress, cancelled)?;
     let expected = stats.first_row.as_ref().zip(stats.last_row.as_ref());
-    let check = read_back_with(tmp_parquet, expected, Some(stats.total_rows), batch_rows)?;
+    let check = read_back_with(
+        tmp_parquet,
+        expected,
+        Some(stats.total_rows),
+        batch_rows,
+        cancelled,
+    )?;
     if !check.first_rows_check {
         return Err(ParquetError::ReadBack {
             path: tmp_parquet.to_path_buf(),
             reason: "first/last rows differ from the rows that were written".to_owned(),
         });
     }
-    let (file_sha256, file_bytes) = hash_file(tmp_parquet)?;
-    std::fs::rename(tmp_parquet, parquet_path).map_err(|source| io(parquet_path, source))?;
-    sync_dir(dir)?;
+    let (file_sha256, file_bytes) = hash_opened(
+        File::open(tmp_parquet).map_err(|e| io(tmp_parquet, e))?,
+        tmp_parquet,
+        cancelled,
+    )?;
 
     let sources = snapshots
         .iter()
-        .zip(&stats.records_per_source)
-        .map(|(snapshot, records)| {
-            let len_now = std::fs::metadata(&snapshot.source.path)
-                .map_err(|source| ParquetError::Io {
-                    path: snapshot.source.path.clone(),
-                    source,
-                })?
-                .len();
-            let is_active_snapshot = len_now > snapshot.file_len_at_scan;
+        .map(|s| {
+            boundary(cancelled)?;
+            let is_active_snapshot = s
+                .snapshot
+                .changed_length()
+                .map_err(|e| source_error(&s.source.label, e))?;
+            let prefix = s.snapshot.scan.prefix_digest.map(hex::encode);
             Ok(SourceManifest {
-                run_id: snapshot.source.run_id,
-                attempt_id: snapshot.source.attempt_id,
-                stream: snapshot.source.stream,
-                path_label: snapshot.source.label.clone(),
-                inclusive_watermark: snapshot.watermark,
-                source_prefix_digest: Some(snapshot.prefix_digest.clone()),
-                source_full_digest: (!is_active_snapshot).then(|| snapshot.prefix_digest.clone()),
+                run_id: s.source.run_id,
+                attempt_id: s.source.attempt_id,
+                stream: s.source.stream,
+                path_label: s.source.label.clone(),
+                inclusive_watermark: s.snapshot.scan.last_sequence,
+                source_full_digest: if is_active_snapshot {
+                    None
+                } else {
+                    prefix.clone()
+                },
+                source_prefix_digest: prefix,
                 is_active_snapshot,
-                records: *records,
-                excluded: snapshot
+                records: s.snapshot.scan.records,
+                excluded: s
+                    .snapshot
+                    .scan
                     .exclusions
                     .iter()
                     .map(|e| ExcludedRecord {
@@ -573,6 +605,8 @@ fn write_and_publish(
         arrow_schema_json: arrow_schema_json(),
     };
     write_manifest(&manifest, tmp_manifest)?;
+    boundary(cancelled)?;
+    std::fs::rename(tmp_parquet, parquet_path).map_err(|source| io(parquet_path, source))?;
     std::fs::rename(tmp_manifest, manifest_path).map_err(|source| io(manifest_path, source))?;
     sync_dir(dir)?;
     progress(ExportProgress::Published {
@@ -589,14 +623,14 @@ fn write_and_publish(
 
 /// Streams every committed record up to its watermark into `tmp_parquet`.
 fn write_parquet(
-    snapshots: &[SourceSnapshot],
+    snapshots: &mut [SourceSnapshot],
     tmp_parquet: &Path,
     batch_rows: usize,
     progress: &mut dyn FnMut(ExportProgress),
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<WriteStats, ParquetError> {
     let schema: SchemaRef = arrow_schema();
-    let file = File::create(tmp_parquet).map_err(|source| io(tmp_parquet, source))?;
+    let file = File::create_new(tmp_parquet).map_err(|source| io(tmp_parquet, source))?;
     let mut writer = ArrowWriter::try_new(
         file,
         schema.clone(),
@@ -605,68 +639,64 @@ fn write_parquet(
     let mut buffer = schema::RowBuffer::default();
     let mut stats = WriteStats {
         total_rows: 0,
-        records_per_source: Vec::with_capacity(snapshots.len()),
         first_row: None,
         last_row: None,
     };
-    for snapshot in snapshots {
-        let label = snapshot.source.label.clone();
-        let stream = snapshot.source.stream;
-        let mut cursor: Option<u64> = None;
-        let mut records = 0u64;
+    let mut groups = 0;
+    let mut payload_bytes = 0;
+    for SourceSnapshot { source, snapshot } in snapshots {
+        let watermark = snapshot.scan.last_sequence;
+        let mut records = snapshot.read();
+        let mut last = None;
         loop {
-            if cancelled() {
-                return Err(ParquetError::Cancelled);
-            }
-            let range = SeqRange {
-                from: cursor.map_or(0, |c| c + 1),
-                to: Some(snapshot.watermark),
-            };
-            let page = snapshot
-                .reader
-                .read(range, batch_rows)
-                .map_err(|e| source_error(&label, e))?;
-            if page.is_empty() {
+            boundary(cancelled)?;
+            let Some(event) = records.next().map_err(|e| source_error(&source.label, e))? else {
                 break;
-            }
-            let last_index = page.len() - 1;
-            for (i, event) in page.iter().enumerate() {
-                let rows = row_count(event.kind, &event.payload);
-                for row_index in 0..rows {
-                    let row = Row::from_event(stream, event, row_index)?;
-                    if stats.first_row.is_none() {
-                        stats.first_row = Some(row.clone());
-                    }
-                    if i == last_index && row_index == rows - 1 {
-                        stats.last_row = Some(row.clone());
-                    }
-                    buffer.push(row);
-                    stats.total_rows += 1;
+            };
+            let rows = row_count(event.kind, &event.payload);
+            let sequence = event.sequence;
+            for index in 0..rows {
+                boundary(cancelled)?;
+                let row = Row::from_event(source.stream, &event, index)?;
+                if stats.first_row.is_none() {
+                    stats.first_row = Some(row.clone());
                 }
-                if buffer.len() >= batch_rows {
+                // Only retain the last row of the event that ends the snapshot.
+                if index + 1 == rows && sequence == watermark {
+                    last = Some(row.clone());
+                }
+                payload_bytes += row.payload_json.len();
+                buffer.push(row);
+                stats.total_rows += 1;
+                if buffer.len() >= batch_rows || payload_bytes >= MAX_BATCH_PAYLOAD_BYTES {
                     write_batch(
                         &mut writer,
                         &mut buffer,
                         &schema,
                         stats.total_rows,
+                        &mut groups,
                         progress,
                     )?;
+                    payload_bytes = 0;
                 }
-                cursor = Some(event.sequence);
-                records += 1;
             }
         }
-        stats.records_per_source.push(records);
+        if last.is_some() {
+            stats.last_row = last;
+        }
     }
+    boundary(cancelled)?;
     if !buffer.is_empty() {
         write_batch(
             &mut writer,
             &mut buffer,
             &schema,
             stats.total_rows,
+            &mut groups,
             progress,
         )?;
     }
+    boundary(cancelled)?;
     drop(writer.close()?);
     // Make the bytes durable before the rename publishes them.
     File::open(tmp_parquet)
@@ -684,23 +714,31 @@ fn write_batch(
     buffer: &mut schema::RowBuffer,
     schema: &SchemaRef,
     total_rows: u64,
+    groups: &mut usize,
     progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<(), ParquetError> {
+    if *groups == MAX_ROW_GROUPS {
+        return Err(ParquetError::Limit("too many Parquet row groups"));
+    }
     let batch = buffer.take_batch(schema.clone())?;
     let rows = batch.num_rows() as u64;
     writer.write(&batch)?;
+    writer.flush()?;
+    *groups += 1;
     progress(ExportProgress::BatchWritten { rows, total_rows });
     Ok(())
 }
 
 fn write_manifest(manifest: &ExportManifest, tmp: &Path) -> Result<(), ParquetError> {
-    let json = serde_json::to_string_pretty(manifest)
+    let file = File::create_new(tmp).map_err(|source| io(tmp, source))?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, manifest)
         .map_err(|source| ParquetError::Manifest { source })?;
-    let mut file = File::create(tmp).map_err(|source| io(tmp, source))?;
-    file.write_all(json.as_bytes())
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .and_then(|()| writer.get_ref().sync_all())
         .map_err(|source| io(tmp, source))?;
-    file.write_all(b"\n").map_err(|source| io(tmp, source))?;
-    file.sync_all().map_err(|source| io(tmp, source))?;
     Ok(())
 }
 
@@ -712,13 +750,26 @@ fn sync_dir(dir: &Path) -> Result<(), ParquetError> {
 
 /// Lowercase hex SHA-256 and length of a file, streamed.
 pub fn hash_file(path: &Path) -> Result<(String, u64), ParquetError> {
-    let mut file = File::open(path).map_err(|source| io(path, source))?;
-    let mut reader = BufReader::with_capacity(1 << 16, &mut file);
+    hash_opened(
+        File::open(path).map_err(|source| io(path, source))?,
+        path,
+        &mut || false,
+    )
+}
+
+/// Lowercase hex SHA-256 and length of an already checked file. The descriptor
+/// is consumed from its current position; cancellation is checked every 64 KiB.
+pub fn hash_opened(
+    mut file: File,
+    path: &Path,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(String, u64), ParquetError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut bytes = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|source| io(path, source))?;
+        boundary(cancelled)?;
+        let n = file.read(&mut buf).map_err(|source| io(path, source))?;
         if n == 0 {
             break;
         }
@@ -733,7 +784,7 @@ pub fn hash_file(path: &Path) -> Result<(String, u64), ParquetError> {
 /// Zstandard, decoded row count equal to the footer count, and the first and
 /// last rows internally consistent ([`Row::is_consistent`]).
 pub fn read_back(path: &Path) -> Result<ReadBack, ParquetError> {
-    read_back_with(path, None, None, DEFAULT_MAX_BATCH_ROWS)
+    read_back_with(path, None, None, DEFAULT_MAX_BATCH_ROWS, &mut || false)
 }
 
 fn read_back_with(
@@ -741,11 +792,13 @@ fn read_back_with(
     expected: Option<(&Row, &Row)>,
     expected_rows: Option<u64>,
     batch_size: usize,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<ReadBack, ParquetError> {
     let fail = |reason: String| ParquetError::ReadBack {
         path: path.to_path_buf(),
         reason,
     };
+    boundary(cancelled)?;
     let file = File::open(path).map_err(|source| io(path, source))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     // Arrow merges the Parquet footer key/value metadata into the Arrow
@@ -772,6 +825,7 @@ fn read_back_with(
         ));
     }
     for group in metadata.row_groups() {
+        boundary(cancelled)?;
         for column in group.columns() {
             if !matches!(column.compression(), Compression::ZSTD(_)) {
                 return Err(fail(format!(
@@ -782,11 +836,15 @@ fn read_back_with(
         }
     }
     let footer_rows = metadata.file_metadata().num_rows();
-    let reader = builder.with_batch_size(batch_size).build()?;
+    let mut reader = builder.with_batch_size(batch_size.min(32)).build()?;
     let mut rows: u64 = 0;
     let mut first_batch: Option<RecordBatch> = None;
     let mut last_batch: Option<RecordBatch> = None;
-    for batch in reader {
+    loop {
+        boundary(cancelled)?;
+        let Some(batch) = reader.next() else {
+            break;
+        };
         let batch = batch?;
         if batch.num_rows() == 0 {
             continue;
@@ -829,6 +887,9 @@ fn read_back_with(
 }
 
 fn source_error(label: &str, source: JsonlError) -> ParquetError {
+    if matches!(source, JsonlError::Cancelled { .. }) {
+        return ParquetError::Cancelled;
+    }
     ParquetError::Source {
         label: label.to_owned(),
         source,
@@ -859,7 +920,7 @@ mod tests {
         GroupValue, IterationDelta, LifecyclePayload, MetricValue, RawEvent,
         RecurrenceDiagnosticsPayload, TrainStepPayload, ValidationPayload, train_step_fixture,
     };
-    use crate::jsonl::{JsonlLog, ManualClock, test_support::*};
+    use crate::jsonl::{EventReader, JsonlLog, ManualClock, test_support::*};
 
     fn train_step_strategy() -> impl Strategy<Value = TrainStepPayload> {
         (
@@ -1469,7 +1530,7 @@ mod tests {
     #[test]
     fn partial_tail_is_excluded_and_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let stream = test_stream(1, StreamKind::Samples);
+        let stream = test_stream(1, StreamKind::Metrics);
         let path = write_steps(dir.path(), &stream, 10, true);
         let torn = b"{\"schema_version\":1,\"run_id\":\"aaaa";
         {
@@ -1493,7 +1554,7 @@ mod tests {
         );
         let out = dir.path().join("exports");
         let (outcome, progress) = export_all(
-            vec![source(1, StreamKind::Samples, &path)],
+            vec![source(1, StreamKind::Metrics, &path)],
             &out,
             0x77,
             8192,
@@ -1519,7 +1580,7 @@ mod tests {
         );
         assert!(progress.iter().any(|p| *p
             == ExportProgress::SourceScanned {
-                label: "run-1-samples".into(),
+                label: "run-1-metrics".into(),
                 watermark: 10,
                 excluded: 1
             }));
@@ -1656,6 +1717,31 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_rejects_a_valid_event_in_the_wrong_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = test_stream(1, StreamKind::Metrics);
+        let path = write_steps(dir.path(), &stream, 1, true);
+        let req = ExportRequest::new(
+            vec![source(1, StreamKind::Samples, &path)],
+            dir.path().join("exports"),
+            Uuid::from_u128(0xcf),
+        );
+        let error = export(&req, &mut |_| {}).unwrap_err();
+        assert_eq!(error.sequence(), Some(1));
+        assert!(
+            error
+                .to_string()
+                .contains("does not belong to the samples stream")
+        );
+        assert!(
+            !req.out_dir
+                .join(req.export_id.to_string())
+                .join(PARQUET_FILE_NAME)
+                .exists()
+        );
+    }
+
+    #[test]
     fn cancellation_and_bad_requests_publish_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let stream = test_stream(1, StreamKind::Metrics);
@@ -1668,11 +1754,30 @@ mod tests {
         );
         let err = export_cancellable(&req, &mut |_| {}, &|| true).unwrap_err();
         assert!(matches!(err, ParquetError::Cancelled));
+        let output = out.join(req.export_id.to_string());
+        assert!(
+            !output.exists(),
+            "cancellation before scanning creates nothing"
+        );
+        let writing = std::cell::Cell::new(false);
+        let err = export_cancellable(
+            &req,
+            &mut |event| {
+                if matches!(event, ExportProgress::Validating { .. }) {
+                    writing.set(true);
+                }
+            },
+            &|| writing.get(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ParquetError::Cancelled),
+            "cancel after writing the temporary file"
+        );
         assert_eq!(
-            std::fs::read_dir(out.join("00000000-0000-0000-0000-0000000000c1"))
-                .unwrap()
-                .count(),
-            0
+            std::fs::read_dir(output).unwrap().count(),
+            0,
+            "cancellation before validation publishes no files and removes staging"
         );
 
         let missing = ExportRequest::new(

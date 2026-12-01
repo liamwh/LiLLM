@@ -317,7 +317,7 @@ record! {
         format: String,
         /// Source checkpoint for a model export.
         source_checkpoint_id: Option<Uuid>,
-        /// Source runs for a metrics export. Empty represents an all-runs request.
+        /// Explicit source runs for metrics, in the order admitted by the job.
         source_run_ids: Vec<Uuid> [stored as json],
         /// Export request including options and requested source watermarks.
         request_json: Value,
@@ -540,7 +540,7 @@ impl<'db> Registry<'db> {
         Ok(updated.rows_affected() == 1)
     }
 
-    /// Validate one pending model export while serialising filesystem publication
+    /// Validate one pending export while serialising filesystem publication
     /// with job cancellation and claim recovery. The callback may only install
     /// already verified bytes (or reuse their independently checked destination)
     /// and sync directory entries. A commit error can leave unreferenced files,
@@ -557,7 +557,7 @@ impl<'db> Registry<'db> {
         let Ok(payload) = JobEnvelope::deserialize(&claim.record.payload) else {
             return Ok(false);
         };
-        let (export_id, checkpoint_id, format) = match (claim.record.kind, &payload.spec) {
+        let (export_id, kind, format, checkpoint, runs) = match (claim.record.kind, &payload.spec) {
             (
                 JobKind::ExportModel,
                 JobSpec::ExportModel {
@@ -572,7 +572,13 @@ impl<'db> Registry<'db> {
                     ModelFormat::Onnx => "onnx",
                     ModelFormat::Gguf => "gguf",
                 };
-                (*export_id, *checkpoint_id, format)
+                (
+                    *export_id,
+                    ExportKind::Model,
+                    format,
+                    Some(*checkpoint_id),
+                    &[][..],
+                )
             }
             (
                 JobKind::Quantise,
@@ -581,14 +587,34 @@ impl<'db> Registry<'db> {
                     checkpoint_id,
                     ..
                 },
-            ) => (*export_id, *checkpoint_id, "packed_safetensors"),
+            ) => (
+                *export_id,
+                ExportKind::Model,
+                "packed_safetensors",
+                Some(*checkpoint_id),
+                &[][..],
+            ),
+            (JobKind::ExportMetrics, JobSpec::ExportMetrics { export_id, run_ids })
+                if !run_ids
+                    .iter()
+                    .enumerate()
+                    .any(|(i, id)| run_ids[..i].contains(id)) =>
+            {
+                (
+                    *export_id,
+                    ExportKind::Metrics,
+                    "parquet",
+                    None,
+                    run_ids.as_slice(),
+                )
+            }
             _ => return Ok(false),
         };
         if record.status != ExportStatus::Validated
             || record.id != export_id
-            || record.kind != ExportKind::Model
-            || record.source_checkpoint_id != Some(checkpoint_id)
-            || !record.source_run_ids.is_empty()
+            || record.kind != kind
+            || record.source_checkpoint_id != checkpoint
+            || record.source_run_ids != runs
             || record.format != format
             || !serde_json::to_value(&payload.spec).is_ok_and(|spec| spec == record.request_json)
             || record.file_bytes.is_none_or(|bytes| bytes == 0)
@@ -600,36 +626,58 @@ impl<'db> Registry<'db> {
         let Some(digest) = record.file_path_digest.as_deref() else {
             return Ok(false);
         };
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            || path.file_name().and_then(|name| name.to_str()) != Some(digest)
-        {
+        if !is_sha256(digest) || path.file_name().and_then(|name| name.to_str()) != Some(digest) {
             return Err(RegistryError::InvalidPathDigest(digest.into()));
         }
-        let Some(checkpoint_digest) = record
-            .validation_json
-            .as_ref()
-            .and_then(|proof| proof.get("checkpoint_sha256"))
-            .and_then(Value::as_str)
-        else {
+        let Some(proof) = record.validation_json.as_ref() else {
             return Ok(false);
+        };
+        let checkpoint_digest = match kind {
+            ExportKind::Model => {
+                let Some(digest) = proof.get("checkpoint_sha256").and_then(Value::as_str) else {
+                    return Ok(false);
+                };
+                Some(digest)
+            }
+            ExportKind::Metrics => {
+                let Some(files) = proof.get("files").and_then(Value::as_object) else {
+                    return Ok(false);
+                };
+                let member = |name| -> Option<(&str, u64)> {
+                    let entry = files.get(name)?;
+                    let sha = entry.get("sha256")?.as_str().filter(|sha| is_sha256(sha))?;
+                    let bytes = entry.get("bytes")?.as_u64().filter(|bytes| *bytes != 0)?;
+                    Some((sha, bytes))
+                };
+                if files.len() != 2
+                    || !member("manifest.json").is_some_and(|(sha, _)| sha == digest)
+                    || !member("metrics.parquet")
+                        .is_some_and(|(_, bytes)| Some(bytes) == record.file_bytes)
+                {
+                    return Ok(false);
+                }
+                None
+            }
         };
         let mut tx = self.begin_publish().await?;
         let updated = sqlx::query(
             "UPDATE exports SET status = ?2, finished_at = ?3, reason = NULL
-             WHERE id = ?1 AND status = 'running' AND kind = 'model' AND format = ?4
-                 AND source_checkpoint_id = ?5 AND request_json = ?6 AND validation_json = ?7
-                 AND file_path_digest = ?8 AND file_bytes = ?9 AND runtime_versions_json = ?10
-                 AND EXISTS (SELECT 1 FROM checkpoints
-                     WHERE id = ?5 AND verified = 1 AND path_digest = ?11)",
+             WHERE id = ?1 AND status = 'running' AND kind = ?4 AND format = ?5
+                 AND source_checkpoint_id IS ?6 AND source_run_ids = ?7 AND request_json = ?8
+                 AND validation_json = ?9 AND file_path_digest = ?10 AND file_bytes = ?11
+                 AND runtime_versions_json = ?12
+                 AND (?6 IS NULL OR EXISTS (SELECT 1 FROM checkpoints
+                     WHERE id = ?6 AND verified = 1 AND path_digest = ?13))
+                 AND NOT EXISTS (SELECT 1 FROM json_each(?7) AS source
+                     WHERE NOT EXISTS (SELECT 1 FROM runs WHERE id = source.value))",
         )
         .bind(export_id.encode())
         .bind(record.status.encode())
         .bind(record.finished_at.encode())
+        .bind(kind.encode())
         .bind(format)
-        .bind(checkpoint_id.encode())
+        .bind(checkpoint.encode())
+        .bind(Json(&runs))
         .bind(Json(&record.request_json))
         .bind(record.validation_json.encode())
         .bind(digest)
@@ -844,6 +892,13 @@ impl<'db> Registry<'db> {
             failed_exports,
         })
     }
+}
+
+fn is_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 async fn missing_paths(

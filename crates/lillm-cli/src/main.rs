@@ -515,9 +515,6 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 run
             };
-            if !job_kinds(false).contains(&JobKind::ExportMetrics) {
-                bail!("metrics export is not wired into this worker yet; nothing was queued");
-            }
             let export_id = request_id(&submission);
             submit(
                 &db,

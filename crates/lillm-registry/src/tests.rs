@@ -1687,6 +1687,111 @@ async fn model_export_publication_fences_cancel_and_recovers_renamed_bytes() {
     }
 }
 
+#[tokio::test]
+async fn metrics_publication_binds_the_admitted_runs_and_exact_pending_receipt() {
+    use crate::specs::{DeviceSelection, JobEnvelope, JobSpec};
+
+    let db = Db::open_in_memory().await.unwrap();
+    let fixture = registry_fixture(&db).await;
+    let registry = db.registry();
+    let queue = db.jobs();
+    let second = RunRecord {
+        id: Uuid::now_v7(),
+        ..fixture.run.clone()
+    };
+    registry.insert_run(&second).await.unwrap();
+    let runs = vec![fixture.run.id, second.id];
+    let root = tempfile::tempdir().unwrap();
+    let digest = "d".repeat(64);
+    let target = root.path().join(&digest);
+
+    for wrong_pending_sources in [true, false] {
+        let id = Uuid::now_v7();
+        let spec = JobSpec::ExportMetrics {
+            export_id: id,
+            run_ids: runs.clone(),
+        };
+        let request_json = serde_json::to_value(&spec).unwrap();
+        let job = enqueue(
+            &queue,
+            NewJob {
+                payload: serde_json::to_value(JobEnvelope::new(spec, DeviceSelection::Cpu, None))
+                    .unwrap(),
+                ..job(JobKind::ExportMetrics, None, 0, false)
+            },
+        )
+        .await;
+        let owner = worker(53 + u32::from(wrong_pending_sources), false);
+        let claim = queue
+            .claim_next_with_kinds(&owner, &[JobKind::ExportMetrics])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.record.id, job.id);
+        let guarded = registry.for_attempt(&claim);
+        let mut pending = ExportRecord {
+            id,
+            kind: ExportKind::Metrics,
+            format: "parquet".into(),
+            source_checkpoint_id: None,
+            source_run_ids: runs.clone(),
+            request_json,
+            status: ExportStatus::Running,
+            validation_json: Some(json!({
+                "rows": 2,
+                "files": {
+                    "metrics.parquet": {"sha256": "e".repeat(64), "bytes": 25},
+                    "manifest.json": {"sha256": digest, "bytes": 40}
+                }
+            })),
+            file_path_digest: Some(digest.clone()),
+            file_bytes: Some(25),
+            runtime_versions_json: json!({}),
+            created_at: Timestamp::now(),
+            finished_at: None,
+            reason: None,
+        };
+        let verified = ExportRecord {
+            status: ExportStatus::Validated,
+            finished_at: Some(Timestamp::now()),
+            ..pending.clone()
+        };
+        if wrong_pending_sources {
+            pending.source_run_ids.reverse();
+        }
+        guarded.insert_export(&pending).await.unwrap();
+
+        let mut wrong_receipt = verified.clone();
+        wrong_receipt.validation_json.as_mut().unwrap()["rows"] = json!(3);
+        assert!(
+            !guarded
+                .publish_export(&wrong_receipt, &target, || std::fs::create_dir(&target))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !target.exists(),
+            "a mismatched receipt cannot install any files"
+        );
+        assert_eq!(
+            guarded
+                .publish_export(&verified, &target, || std::fs::create_dir(&target))
+                .await
+                .unwrap(),
+            !wrong_pending_sources
+        );
+        assert_eq!(
+            registry.get_export(id).await.unwrap(),
+            Some(if wrong_pending_sources {
+                pending
+            } else {
+                verified
+            })
+        );
+        assert_eq!(target.exists(), !wrong_pending_sources);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn system_probe_compares_linux_process_start_ticks_and_boot_id() {

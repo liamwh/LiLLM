@@ -58,7 +58,7 @@
 //! not consumed.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -66,6 +66,7 @@ use std::time::Instant;
 
 use jiff::Timestamp;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::events::{
@@ -623,6 +624,119 @@ impl JsonlLog {
     /// Digest of every record up to the current watermark.
     pub fn full_digest(&self) -> Result<String, JsonlError> {
         self.prefix_digest(self.watermark)
+    }
+}
+
+/// An export reads one captured, committed prefix from an already opened
+/// descriptor. Unlike the live reader it never refreshes or reopens the path.
+pub(crate) struct ExportSnapshot {
+    file: File,
+    path: PathBuf,
+    captured_len: u64,
+    pub(crate) scan: scan::Scan,
+}
+
+impl ExportSnapshot {
+    pub(crate) fn capture(
+        mut file: File,
+        path: &Path,
+        stream: StreamId,
+        captured_len: u64,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, JsonlError> {
+        let scan = scan::scan_file(
+            &file,
+            captured_len,
+            scan::Scanner::for_snapshot(path, stream),
+            cancelled,
+        )?
+        .ok_or_else(|| JsonlError::Cancelled {
+            path: path.to_path_buf(),
+        })?;
+        file.rewind()
+            .map_err(|source| JsonlError::io(path, source))?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            captured_len,
+            scan,
+        })
+    }
+
+    pub(crate) fn read(&mut self) -> SnapshotRecords<'_> {
+        SnapshotRecords {
+            reader: BufReader::with_capacity(
+                BUFFER_BYTES,
+                (&mut self.file).take(self.scan.committed_len),
+            ),
+            path: &self.path,
+            scan: &self.scan,
+            buf: Vec::new(),
+            digest: Sha256::new(),
+            line: 0,
+            offset: 0,
+        }
+    }
+
+    pub(crate) fn changed_length(&self) -> Result<bool, JsonlError> {
+        let len = self
+            .file
+            .metadata()
+            .map_err(|source| JsonlError::io(&self.path, source))?
+            .len();
+        if len < self.scan.committed_len {
+            return Err(JsonlError::SourceShrank {
+                path: self.path.clone(),
+                committed: self.scan.committed_len,
+            });
+        }
+        Ok(len != self.captured_len)
+    }
+}
+
+pub(crate) struct SnapshotRecords<'a> {
+    reader: BufReader<Take<&'a mut File>>,
+    path: &'a Path,
+    scan: &'a scan::Scan,
+    buf: Vec<u8>,
+    digest: Sha256,
+    line: u64,
+    offset: u64,
+}
+
+impl SnapshotRecords<'_> {
+    pub(crate) fn next(&mut self) -> Result<Option<RawEvent>, JsonlError> {
+        if self.offset == self.scan.committed_len {
+            let actual: [u8; 32] = std::mem::take(&mut self.digest).finalize().into();
+            if self.scan.prefix_digest != Some(actual) {
+                return Err(JsonlError::io(
+                    self.path,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "committed JSONL prefix changed",
+                    ),
+                ));
+            }
+            return Ok(None);
+        }
+        self.buf.clear();
+        let size = scan::read_line(
+            &mut self.reader,
+            &mut self.buf,
+            self.path,
+            Some(scan::MAX_SNAPSHOT_LINE_BYTES),
+        )?;
+        if self.buf.last() != Some(&b'\n') {
+            return Err(JsonlError::SourceShrank {
+                path: self.path.to_path_buf(),
+                committed: self.scan.committed_len,
+            });
+        }
+        self.line += 1;
+        let event = scan::parse_record(&self.buf, self.path, self.line, self.offset)?;
+        self.digest.update(&self.buf);
+        self.offset += size as u64;
+        Ok(Some(event))
     }
 }
 
