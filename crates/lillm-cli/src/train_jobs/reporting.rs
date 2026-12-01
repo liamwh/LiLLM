@@ -4,7 +4,7 @@ use std::time::Instant;
 use jiff::Timestamp;
 use lillm_registry::{CheckpointRecord, Db, Registry, RunRecord};
 use lillm_telemetry::events::{
-    CheckpointPayload, EventKind, GroupValue, IterationDelta, LifecyclePayload,
+    CheckpointPayload, ConvergenceState, EventKind, GroupValue, IterationDelta, LifecyclePayload,
     RecurrenceDiagnosticsPayload, StreamId, StreamKind, TrainStepPayload, ValidationPayload,
 };
 use lillm_telemetry::jsonl::{EventClock, JsonlLog};
@@ -233,6 +233,7 @@ impl Hooks for Attempt {
                         &json!({
                             "optimizer_step": progress.step.get(), "logit_rms": d.logit_rms,
                             "gate_summaries": (!d.gate_summaries.is_empty()).then_some(&d.gate_summaries),
+                            "residual_gate_summaries": (!d.residual_gate_summaries.is_empty()).then_some(&d.residual_gate_summaries),
                         }),
                     )?;
                     if let Some(loop_count) = report.loop_count {
@@ -241,6 +242,11 @@ impl Hooks for Attempt {
                             &RecurrenceDiagnosticsPayload {
                                 optimizer_step: progress.step.get(),
                                 loop_count,
+                                state: Some(if d.residual_gate_summaries.is_empty() {
+                                    ConvergenceState::Standard
+                                } else {
+                                    ConvergenceState::BranchMean
+                                }),
                                 iterations: d
                                     .loop_deltas
                                     .iter()

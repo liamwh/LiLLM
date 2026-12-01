@@ -31,7 +31,7 @@ impl BottleneckGate {
 
     /// `[B,T,d] -> [B,T,r] -> [B,T,d]`. Matmuls follow the model's linear
     /// path; evaluate SiLU and sigmoid in FP32 before casting back.
-    fn values(&self, z: Tensor<3>) -> Tensor<3> {
+    pub(super) fn values(&self, z: Tensor<3>) -> Tensor<3> {
         let dtype = z.dtype();
         let h = silu(linear(z, &self.down).cast(DType::F32)).cast(dtype);
         sigmoid(linear(h, &self.up).cast(DType::F32))
@@ -126,33 +126,41 @@ pub(super) fn summarize(
         .zip(values.chunks_exact(4 * n))
         .map(|(layer, values)| {
             let (attention, mlp) = values.split_at(2 * n);
-            let stats = |sample: &[f32]| {
-                let (gate, activation) = sample.split_at(n);
-                if sample.iter().any(|x| !x.is_finite()) {
-                    return Err(ModelError::GateDiagnostics);
-                }
-                let saturated = gate.iter().filter(|&&g| g <= 0.01 || g >= 0.99).count();
-                let sum_square: f64 = activation.iter().map(|&x| f64::from(x).powi(2)).sum();
-                let mut ordered = [0.0; 256];
-                ordered[..n].copy_from_slice(gate);
-                ordered[..n].sort_unstable_by(f32::total_cmp);
-                let quantile = |p: usize| f64::from(ordered[((n - 1) * p + 50) / 100]);
-                Ok(GateSummary {
-                    samples: n,
-                    p05: quantile(5),
-                    p50: quantile(50),
-                    p95: quantile(95),
-                    saturation_fraction: saturated as f64 / n as f64,
-                    activation_rms: (sum_square / n as f64).sqrt(),
-                })
-            };
             Ok(LayerGateSummary {
                 layer,
-                attention: stats(attention)?,
-                mlp: stats(mlp)?,
+                attention: summarize_sample(&attention[..n], &attention[n..], 1.0)?,
+                mlp: summarize_sample(&mlp[..n], &mlp[n..], 1.0)?,
             })
         })
         .collect()
+}
+
+pub(super) fn summarize_sample(
+    gate: &[f32],
+    activation: &[f32],
+    upper: f32,
+) -> Result<GateSummary, ModelError> {
+    if gate.iter().chain(activation).any(|x| !x.is_finite()) {
+        return Err(ModelError::GateDiagnostics);
+    }
+    let n = gate.len();
+    let saturated = gate
+        .iter()
+        .filter(|&&g| g <= 0.01 * upper || g >= 0.99 * upper)
+        .count();
+    let sum_square: f64 = activation.iter().map(|&x| f64::from(x).powi(2)).sum();
+    let mut ordered = [0.0; 256];
+    ordered[..n].copy_from_slice(gate);
+    ordered[..n].sort_unstable_by(f32::total_cmp);
+    let quantile = |p: usize| f64::from(ordered[((n - 1) * p + 50) / 100]);
+    Ok(GateSummary {
+        samples: n,
+        p05: quantile(5),
+        p50: quantile(50),
+        p95: quantile(95),
+        saturation_fraction: saturated as f64 / n as f64,
+        activation_rms: (sum_square / activation.len() as f64).sqrt(),
+    })
 }
 
 #[cfg(test)]

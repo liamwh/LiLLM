@@ -10,9 +10,12 @@ use burn::module::Module;
 use burn::optim::GradientsParams;
 use burn::prelude::{Bool, Device, Int, Tensor};
 use burn::tensor::TensorData;
-use lillm_core::config::{Activation, ModelConfig};
+use lillm_core::config::ModelConfig;
 use lillm_core::loss::{LossError, masked_cross_entropy};
-use lillm_core::model::{ForwardInput, ForwardOutput, LayerGateSummary, Model, ModelError};
+use lillm_core::model::{
+    ForwardInput, ForwardOutput, LayerGateSummary, LayerResidualGateSummary, Model, ModelError,
+};
+use lillm_core::registry::training_flops;
 use lillm_core::units::OptimizerStep;
 use lillm_data::batching::{BatchConfig, BatchCursor, Batcher};
 use lillm_data::shards::ShardSet;
@@ -371,6 +374,8 @@ pub struct Diagnostics {
     pub loop_deltas: Vec<(u32, f32, f32)>,
     /// Sampled attention and MLP gate statistics per logical block.
     pub gate_summaries: Vec<LayerGateSummary>,
+    /// Sampled read and write gates per logical block and residual branch.
+    pub residual_gate_summaries: Vec<LayerResidualGateSummary>,
 }
 
 /// Actual metrics of one committed optimiser update.
@@ -893,7 +898,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                     tokens_per_second: pending.valid.get() as f64
                         / update_elapsed.as_secs_f64().max(1e-9),
                     estimated_flops: pending.flops,
-                    diagnostics: pending.diagnostics,
+                    diagnostics: pending.diagnostics.map(|sample| *sample),
                 };
                 hooks.report(Event::Step {
                     progress: &self.progress,
@@ -989,7 +994,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             };
             let finite = output.logits.clone().inner().is_finite().all().float();
             if capture {
-                pending.diagnostics = Some(diagnostics(&mut output)?);
+                pending.diagnostics = Some(Box::new(diagnostics(&mut output)?));
             }
             let loss = masked_cross_entropy(output.logits, tensors.targets, tensors.mask)?;
             if loss.n_valid != counts.valid.get() {
@@ -1187,7 +1192,7 @@ struct Pending<C> {
     flops: f64,
     batches: u64,
     loop_count: Option<u32>,
-    diagnostics: Option<Diagnostics>,
+    diagnostics: Option<Box<Diagnostics>>,
     started: Instant,
 }
 
@@ -1319,38 +1324,21 @@ fn merged_bytes(
         .transpose()
 }
 
-/// Nominal `6 * tokens * (logical matmul weights + output head)` plus both
-/// quadratic attention matmuls. Includes bottleneck gate projections but
-/// omits pointwise gates, norms, masking and hardware padding.
+// Use the runtime sampled depth, not the maximum-depth profile estimate.
 fn nominal_flops(
     cfg: &ModelConfig,
     positions: usize,
     tokens: TokenCount,
     loops: Option<u32>,
 ) -> f64 {
-    let s = cfg.shape();
     let depth = cfg
         .recurrence()
         .zip(loops)
-        .map_or(s.n_layers as f64, |(r, loops)| {
-            f64::from(r.prelude_layers)
-                + f64::from(r.coda_layers)
-                + f64::from(loops) * f64::from(r.core_layers)
+        .map_or(cfg.shape().n_layers, |(cfg, loops)| {
+            cfg.prelude_layers + cfg.core_layers * loops + cfg.coda_layers
         });
-    let width = s.d_model as f64;
-    let ffn = match s.mlp.activation {
-        Activation::Relu2 => 2.0,
-        Activation::Swiglu => 3.0,
-    };
-    let gate_weights = cfg
-        .gate_rank()
-        .map_or(0.0, |rank| 4.0 * width * rank as f64);
-    let block_weights = 2.0 * width * width
-        + 2.0 * width * s.n_kv_heads as f64 * s.d_head as f64
-        + ffn * width * s.mlp.hidden as f64
-        + gate_weights;
-    let head = width * s.vocab_size as f64;
-    6.0 * tokens.get() as f64 * (head + depth * (block_weights + 2.0 * positions as f64 * width))
+    let (matmul, attention) = training_flops(cfg, tokens.get(), positions, depth);
+    matmul + attention
 }
 
 fn diagnostics(output: &mut ForwardOutput) -> Result<Diagnostics, TrainError> {
@@ -1377,5 +1365,6 @@ fn diagnostics(output: &mut ForwardOutput) -> Result<Diagnostics, TrainError> {
         logit_rms: f64::from(values[0]),
         loop_deltas,
         gate_summaries: std::mem::take(&mut output.gate_summaries),
+        residual_gate_summaries: std::mem::take(&mut output.residual_gate_summaries),
     })
 }

@@ -5,7 +5,9 @@ use std::collections::HashSet;
 
 use burn::prelude::Device;
 use lillm_core::{
-    config::{Activation, ConfigError, Family, ModelConfig, PreNorm, RopeLayout, TrainingLoops},
+    config::{
+        Activation, ConfigError, Family, ModelConfig, PreNorm, Residual, RopeLayout, TrainingLoops,
+    },
     model::{InitConfig, Model},
     registry::{
         OptimGroup, ParamKind, count_unique_parameters, flops_estimate, logical_depth,
@@ -75,6 +77,188 @@ fn gated_norm_resolution_preserves_legacy_rms_identity_and_rejects_strict_qwen()
             ModelConfig::from_toml_str(&text),
             Err(ConfigError::Invalid { path, .. }) if path == expected
         ));
+    }
+}
+
+#[test]
+fn widened_config_preserves_baseline_digests_and_rejects_invalid_combinations() {
+    let dense = "schema_version = 1\nfamily = \"dense\"\nprofile = \"micro\"\n";
+    for (text, pre_a30) in [
+        (
+            dense.to_owned(),
+            "40e3dfcffdc6ee8e27b361ae5826c99df37400e7c289fbac337c7265b2666dc4",
+        ),
+        (
+            format!("{dense}pre_norm = \"gated\"\n"),
+            "1a238600f93c174bd469897164bdd6dd869a653d6427a77f68a2596d02cb86e0",
+        ),
+        (
+            LOOP.to_owned(),
+            "199696c2e657dadc74343644aa46111ad4b68777fdef87804a50070af1841c9e",
+        ),
+        (
+            QWEN.to_owned(),
+            "3e847dd2396375021b05d7668b622a91422ea02e97bd8e567295f404c656cd43",
+        ),
+    ] {
+        let prior = ModelConfig::from_toml_str(&text).unwrap();
+        let standard =
+            ModelConfig::from_toml_str(&format!("residual = \"standard\"\n{text}")).unwrap();
+        assert_eq!(
+            prior.digest(),
+            pre_a30,
+            "legacy identity changed for {:?}",
+            prior.family()
+        );
+        assert_eq!(
+            standard.digest(),
+            pre_a30,
+            "explicit standard must keep legacy identity"
+        );
+        let wire = serde_json::to_value(&standard).unwrap();
+        assert!(
+            wire.get("residual").is_none() && wire.get("branches").is_none(),
+            "standard residual omits both new fields on disk"
+        );
+    }
+
+    let widened = format!("{dense}residual = \"gated_branches\"\n");
+    for k in [2, 4] {
+        let cfg = ModelConfig::from_toml_str(&format!("{widened}branches = {k}")).unwrap();
+        assert_eq!(
+            cfg.residual(),
+            Residual::GatedBranches,
+            "decode the widened selector"
+        );
+        assert_eq!(cfg.branches(), Some(k), "materialise the branch count");
+        assert_eq!(
+            cfg.residual_width(),
+            k * cfg.shape().d_model,
+            "state width includes all branches"
+        );
+        assert_eq!(cfg.gate_rank(), Some(6), "derive rank from d, not K*d");
+        assert_eq!(
+            cfg,
+            ModelConfig::from_toml_str(&cfg.to_toml_string().unwrap()).unwrap(),
+            "materialised widened TOML must round trip"
+        );
+        assert_eq!(
+            cfg,
+            serde_json::from_value::<ModelConfig>(serde_json::to_value(&cfg).unwrap()).unwrap(),
+            "materialised widened JSON must round trip through Serde"
+        );
+    }
+    let learned = LOOP.replace(
+        "injection = \"none\"",
+        "injection = \"reinject\"\ninjection_alpha = 0.1\ninjection_learned = true",
+    );
+    for (text, field) in [
+        (widened.clone(), "branches"),
+        (format!("{widened}branches = 1"), "branches"),
+        (format!("{widened}branches = 3"), "branches"),
+        (format!("{widened}branches = 8"), "branches"),
+        (format!("{dense}branches = 2"), "branches"),
+        (format!("{widened}branches = 2\ngate_rank = 0"), "gate_rank"),
+        (
+            format!("{widened}branches = 2\npre_norm = \"gated\""),
+            "pre_norm",
+        ),
+        (
+            format!("{QWEN}\nresidual = \"gated_branches\"\nbranches = 2"),
+            "residual",
+        ),
+        (
+            format!("residual = \"gated_branches\"\nbranches = 2\n{learned}"),
+            "loop.injection_learned",
+        ),
+    ] {
+        assert!(
+            matches!(ModelConfig::from_toml_str(&text),
+            Err(ConfigError::Invalid { path, .. }) if path == field),
+            "expected rejection at {field}: {text}"
+        );
+    }
+}
+
+#[test]
+fn widened_unique_layout_counts_norm_read_and_write_once_per_physical_sublayer() {
+    let dev = Device::flex();
+    for baseline in [
+        ModelConfig::profile_preset("micro").unwrap(),
+        ModelConfig::from_toml_str(&LOOP.replace("base", "micro")).unwrap(),
+    ] {
+        for k in [2, 4] {
+            let mut wire = serde_json::to_value(&baseline).unwrap();
+            wire["residual"] = json!("gated_branches");
+            wire["branches"] = json!(k);
+            wire["gate_rank"] = json!(3);
+            let cfg = ModelConfig::from_json_value(wire).unwrap();
+            let d = cfg.shape().d_model;
+            let width = d * k;
+            let physical = cfg.shape().n_layers as usize;
+            let layout = parameter_layout(&cfg).unwrap();
+            let live = Model::new(&cfg, &InitConfig::default(), &dev)
+                .unwrap()
+                .parameter_paths();
+            assert_eq!(live.len(), layout.len(), "no unregistered parameters");
+            assert_eq!(
+                live.iter().map(|p| p.id).collect::<HashSet<_>>().len(),
+                live.len(),
+                "blocks cannot share gate identities except by recurrent execution"
+            );
+            for (spec, param) in layout.iter().zip(&live) {
+                assert_eq!(
+                    spec.name, param.path,
+                    "Burn record order must match the layout"
+                );
+                assert_eq!(spec.shape, param.shape, "shape mismatch at {}", spec.name);
+            }
+            for i in 0..physical {
+                for sublayer in ["attn", "ffn"] {
+                    for (suffix, dim, kind) in [
+                        ("norm", vec![width], ParamKind::NormScale),
+                        (
+                            "residual_gate.read.down",
+                            vec![3, width],
+                            ParamKind::NormGateMatrix,
+                        ),
+                        (
+                            "residual_gate.read.up",
+                            vec![width, 3],
+                            ParamKind::NormGateMatrix,
+                        ),
+                        (
+                            "residual_gate.write",
+                            vec![k, width],
+                            ParamKind::NormGateMatrix,
+                        ),
+                    ] {
+                        let name = format!("blocks.{i}.{sublayer}_{suffix}");
+                        let spec = layout.iter().find(|spec| spec.name == name).unwrap();
+                        assert_eq!(spec.shape, dim, "wrong dimensions for {name}");
+                        assert_eq!(spec.kind, kind, "wrong role for {name}");
+                        assert_eq!(
+                            spec.optimizer_group,
+                            OptimGroup::AdamW,
+                            "{name} must not use Muon"
+                        );
+                    }
+                }
+            }
+            let independently_counted =
+                (2 * physical * (width - d + 2 * width * 3 + k * width)) as u64;
+            let params = count_unique_parameters(&cfg).unwrap().get();
+            assert_eq!(
+                params - count_unique_parameters(&baseline).unwrap().get(),
+                independently_counted,
+                "count the replacement gains and all three gate matrices, independent of recurrence"
+            );
+            assert_eq!(
+                layout.iter().map(|p| p.count.get()).sum::<u64>(),
+                params,
+                "sum of canonical tensors agrees with the unique count"
+            );
+        }
     }
 }
 

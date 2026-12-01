@@ -7,6 +7,7 @@ use crate::config::{Activation, ModelConfig};
 
 use super::attention::attention;
 use super::gated_norm::{BottleneckGate, GateSample, pre_norm};
+use super::gated_residual::{PendingWrite, ResidualGate, ResidualGateSample};
 use super::lora::{BlockAdapters, Projection};
 use super::rms_norm::rms_norm;
 use super::rope::{RopeAngles, rope};
@@ -28,24 +29,75 @@ pub(super) struct TransformerBlock {
     ffn_down: Param<Tensor<2>>,
     attn_norm_gate: Option<BottleneckGate>,
     ffn_norm_gate: Option<BottleneckGate>,
+    attn_residual_gate: Option<ResidualGate>,
+    ffn_residual_gate: Option<ResidualGate>,
 }
 
-pub(super) struct Qkv {
-    pub q: Tensor<4>,
-    pub k: Tensor<4>,
-    pub v: Tensor<4>,
+struct Qkv {
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
 }
 
-#[derive(Default)]
-pub(super) struct BlockCapture {
-    pub attention: bool,
-    pub gate: bool,
+pub(super) struct BlockInput<'a> {
+    pub cfg: &'a ModelConfig,
+    pub angles: &'a RopeAngles,
+    pub mask: Tensor<4, Bool>,
+    pub adapter: Option<&'a BlockAdapters>,
+    pub capture_attention: bool,
+    pub capture_gates: bool,
+}
+
+pub(super) enum SublayerGateSample {
+    Norm(Box<GateSample>),
+    Residual(Box<ResidualGateSample>),
+}
+
+struct Sublayer<'a> {
+    norm: &'a Param<Tensor<1>>,
+    norm_gate: Option<&'a BottleneckGate>,
+    residual_gate: Option<&'a ResidualGate>,
+}
+
+// Keep the write-scale tensor inline on the unsampled forward path.
+#[allow(clippy::large_enum_variant)]
+enum PendingUpdate {
+    Standard(Option<Box<GateSample>>),
+    Branched(PendingWrite),
+}
+
+impl Sublayer<'_> {
+    fn read(self, state: &Tensor<3>, eps: f64, sample: bool) -> (Tensor<3>, PendingUpdate) {
+        if let Some(gate) = self.residual_gate {
+            let (x, write) = gate.read(state, self.norm, eps, sample);
+            (x, PendingUpdate::Branched(write))
+        } else {
+            let (x, gate) = pre_norm(state.clone(), self.norm, eps, self.norm_gate, sample);
+            (x, PendingUpdate::Standard(gate.map(Box::new)))
+        }
+    }
+}
+
+impl PendingUpdate {
+    fn apply(self, state: Tensor<3>, y: Tensor<3>) -> (Tensor<3>, Option<SublayerGateSample>) {
+        match self {
+            Self::Standard(sample) => (state + y, sample.map(SublayerGateSample::Norm)),
+            Self::Branched(write) => {
+                let (state, sample) = write.apply(state, y);
+                (
+                    state,
+                    sample.map(|sample| SublayerGateSample::Residual(Box::new(sample))),
+                )
+            }
+        }
+    }
 }
 
 pub(super) struct BlockOutput {
     pub state: Tensor<3>,
     pub attention: Option<Tensor<4>>,
-    pub gate: Option<GateSample>,
+    pub attention_gate: Option<SublayerGateSample>,
+    pub mlp_gate: Option<SublayerGateSample>,
 }
 
 impl TransformerBlock {
@@ -60,6 +112,10 @@ impl TransformerBlock {
         let d = s.d_model;
         let kv = s.n_kv_heads * s.d_head;
         let f = s.mlp.hidden;
+        let width = cfg.residual_width();
+        let branches = cfg.branches();
+        let norm_rank = cfg.gate_rank().filter(|_| branches.is_none());
+        let residual = branches.zip(cfg.gate_rank());
         let scale = |n| Param::from_tensor(Tensor::ones([n], dev));
         let mut matrix = |out, input, residual| {
             let input: usize = input;
@@ -74,23 +130,23 @@ impl TransformerBlock {
             )
         };
         Self {
-            attn_norm: scale(d),
+            attn_norm: scale(width),
             attn_q: matrix(d, d, false),
             attn_k: matrix(kv, d, false),
             attn_v: matrix(kv, d, false),
             attn_output: matrix(d, d, true),
             attn_q_norm: s.attention.qk_norm.then(|| scale(s.d_head)),
             attn_k_norm: s.attention.qk_norm.then(|| scale(s.d_head)),
-            ffn_norm: scale(d),
+            ffn_norm: scale(width),
             ffn_gate: (s.mlp.activation == Activation::Swiglu).then(|| matrix(f, d, false)),
             ffn_up: matrix(f, d, false),
             ffn_down: matrix(d, f, true),
-            attn_norm_gate: cfg
-                .gate_rank()
-                .map(|rank| BottleneckGate::new(d, rank, rng, dev)),
-            ffn_norm_gate: cfg
-                .gate_rank()
-                .map(|rank| BottleneckGate::new(d, rank, rng, dev)),
+            attn_norm_gate: norm_rank.map(|rank| BottleneckGate::new(d, rank, rng, dev)),
+            ffn_norm_gate: norm_rank.map(|rank| BottleneckGate::new(d, rank, rng, dev)),
+            attn_residual_gate: residual
+                .map(|(k, rank)| ResidualGate::new(width, k, rank, rng, dev)),
+            ffn_residual_gate: residual
+                .map(|(k, rank)| ResidualGate::new(width, k, rank, rng, dev)),
         }
     }
 
@@ -119,26 +175,18 @@ impl TransformerBlock {
         }
     }
 
-    /// Read the residual, project `[B,T,d_model]` into `[B,H,T,Dh]`,
-    /// and scale Q/K before RoPE. Full-prefix and cached attention share this read.
-    pub(super) fn project(
+    /// Project the sublayer input into `[B,H,T,Dh]`, applying Q/K RMSNorm
+    /// before RoPE. The input has already been normalised by the chosen read.
+    fn project(
         &self,
         x: Tensor<3>,
         cfg: &ModelConfig,
         angles: &RopeAngles,
         adapter: Option<&BlockAdapters>,
-        sample_gate: bool,
-    ) -> (Qkv, Option<GateSample>) {
+    ) -> Qkv {
         let s = cfg.shape();
         let [b, t, _] = x.dims();
         let eps = cfg.norm().epsilon;
-        let (x, gate) = pre_norm(
-            x,
-            &self.attn_norm,
-            eps,
-            self.attn_norm_gate.as_ref(),
-            sample_gate,
-        );
         let project = |target, x, w, heads| {
             BlockAdapters::project(adapter, target, x, w)
                 .reshape([b, t, heads, s.d_head])
@@ -152,46 +200,60 @@ impl TransformerBlock {
             };
             rope(x, angles, s.attention.rope_layout)
         };
-        (
-            Qkv {
-                q: rotate(
-                    project(Projection::Q, x.clone(), &self.attn_q, s.n_q_heads),
-                    &self.attn_q_norm,
-                ),
-                k: rotate(
-                    project(Projection::K, x.clone(), &self.attn_k, s.n_kv_heads),
-                    &self.attn_k_norm,
-                ),
-                v: project(Projection::V, x, &self.attn_v, s.n_kv_heads),
-            },
-            gate,
-        )
+        Qkv {
+            q: rotate(
+                project(Projection::Q, x.clone(), &self.attn_q, s.n_q_heads),
+                &self.attn_q_norm,
+            ),
+            k: rotate(
+                project(Projection::K, x.clone(), &self.attn_k, s.n_kv_heads),
+                &self.attn_k_norm,
+            ),
+            v: project(Projection::V, x, &self.attn_v, s.n_kv_heads),
+        }
     }
 
-    /// Pre-norm residual attention and MLP [R03, R04]. Cache callers supply
-    /// the complete logical layer K/V prefix, not only the new projections.
-    pub(super) fn finish(
+    /// Both residual sublayers. Cached execution supplies the complete
+    /// projected K/V prefix for this logical application before attention.
+    pub(super) fn forward(
         &self,
-        x: Tensor<3>,
-        cfg: &ModelConfig,
-        qkv: Qkv,
-        mask: Tensor<4, Bool>,
-        capture: BlockCapture,
-        adapter: Option<&BlockAdapters>,
+        state: Tensor<3>,
+        input: BlockInput<'_>,
+        cache_kv: impl FnOnce(Tensor<4>, Tensor<4>) -> (Tensor<4>, Tensor<4>),
     ) -> BlockOutput {
-        let (attended, attention) = attention(qkv.q, qkv.k, qkv.v, mask, capture.attention);
-        let x = x + BlockAdapters::project(adapter, Projection::O, attended, &self.attn_output);
-        let (normed, gate) = pre_norm(
-            x.clone(),
-            &self.ffn_norm,
-            cfg.norm().epsilon,
-            self.ffn_norm_gate.as_ref(),
-            capture.gate,
-        );
+        let BlockInput {
+            cfg,
+            angles,
+            mask,
+            adapter,
+            capture_attention,
+            capture_gates,
+        } = input;
+        let eps = cfg.norm().epsilon;
+        let attn = Sublayer {
+            norm: &self.attn_norm,
+            norm_gate: self.attn_norm_gate.as_ref(),
+            residual_gate: self.attn_residual_gate.as_ref(),
+        };
+        let (x, attn_write) = attn.read(&state, eps, capture_gates);
+        let Qkv { q, k, v } = self.project(x, cfg, angles, adapter);
+        let (k, v) = cache_kv(k, v);
+        let (attended, attention) = attention(q, k, v, mask, capture_attention);
+        let y = BlockAdapters::project(adapter, Projection::O, attended, &self.attn_output);
+        let (state, attention_gate) = attn_write.apply(state, y);
+
+        let ffn = Sublayer {
+            norm: &self.ffn_norm,
+            norm_gate: self.ffn_norm_gate.as_ref(),
+            residual_gate: self.ffn_residual_gate.as_ref(),
+        };
+        let (x, ffn_write) = ffn.read(&state, eps, capture_gates);
+        let (state, mlp_gate) = ffn_write.apply(state, self.mlp(x, adapter));
         BlockOutput {
-            state: x + self.mlp(normed, adapter),
+            state,
             attention,
-            gate,
+            attention_gate,
+            mlp_gate,
         }
     }
 

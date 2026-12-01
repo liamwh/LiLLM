@@ -18,6 +18,8 @@ use super::attention::attention;
 use super::rope::rope;
 use super::*;
 
+mod widened_residual;
+
 const TOKENS: [i32; 8] = [21, 33, 497, 4, 44, 63, 93, 5];
 const POSITIONS: [i32; 8] = [0, 1, 2, 0, 4, 5, 6, 7];
 const TARGETS: [i32; 8] = [33, 497, 4, 4, 63, 93, 5, 121];
@@ -182,27 +184,73 @@ fn loss(logits: Tensor<3>, dev: &Device) -> Tensor<1> {
 }
 
 fn reference_logits(cfg: &ModelConfig, weights: &Weights, loops: u32) -> Vec<f64> {
+    reference_forward(cfg, weights, loops).0
+}
+
+fn reference_forward(cfg: &ModelConfig, weights: &Weights, loops: u32) -> (Vec<f64>, Vec<f64>) {
     let w = &weights.0;
     let s = cfg.shape();
     let [b, t, d] = [2, 4, s.d_model];
     let (hq, hk, dh, eps) = (s.n_q_heads, s.n_kv_heads, s.d_head, cfg.norm().epsilon);
     let embed = |token: &i32| &w["token_embd"][*token as usize * d..(*token as usize + 1) * d];
-    let mut hidden: Vec<f64> = TOKENS.iter().flat_map(embed).copied().collect();
+    let branches = cfg.branches().unwrap_or(1);
+    let mut hidden: Vec<f64> = TOKENS
+        .iter()
+        .flat_map(|token| (0..branches).flat_map(move |_| embed(token)))
+        .copied()
+        .collect();
     let mask: Vec<_> = mask_values()
         .into_iter()
         .map(|allowed| if allowed { 0.0 } else { f64::NEG_INFINITY })
         .collect();
     let block = |layer, x: &mut [f64]| {
-        let weight = |name| w[&format!("blocks.{layer}.{name}")].as_slice();
-        let pre_norm = |x: &[f64], gain, down, up| {
-            if let Some(rank) = cfg.gate_rank() {
-                reference::gated_norm(x, weight(gain), eps, weight(down), weight(up), rank)
-            } else {
-                reference::rms_norm(x, weight(gain), eps)
+        let weight = |name: &str| w[&format!("blocks.{layer}.{name}")].as_slice();
+        let read = |x: &[f64], sublayer: &str| {
+            let gain = weight(&format!("{sublayer}_norm"));
+            match (cfg.branches(), cfg.gate_rank()) {
+                (Some(k), Some(r)) => {
+                    let prefix = format!("{sublayer}_residual_gate");
+                    let (input, scales, _, _) = widened_residual::oracle_read(
+                        x,
+                        gain,
+                        weight(&format!("{prefix}.read.down")),
+                        weight(&format!("{prefix}.read.up")),
+                        weight(&format!("{prefix}.write")),
+                        [k, d, r],
+                        eps,
+                    );
+                    (input, Some(scales))
+                }
+                (None, Some(r)) => (
+                    reference::gated_norm(
+                        x,
+                        gain,
+                        eps,
+                        weight(&format!("{sublayer}_norm_gate.down")),
+                        weight(&format!("{sublayer}_norm_gate.up")),
+                        r,
+                    )
+                    .unwrap(),
+                    None,
+                ),
+                (_, None) => (reference::rms_norm(x, gain, eps).unwrap(), None),
             }
-            .unwrap()
         };
-        let norm = pre_norm(x, "attn_norm", "attn_norm_gate.down", "attn_norm_gate.up");
+        let write = |x: &mut [f64], y: Vec<f64>, scale: Option<Vec<f64>>| {
+            if let Some(scale) = scale {
+                for (i, dst) in x.chunks_exact_mut(d).enumerate() {
+                    let src = &y[i / branches * d..][..d];
+                    for (dst, src) in dst.iter_mut().zip(src) {
+                        *dst += scale[i] * src;
+                    }
+                }
+            } else {
+                for (dst, src) in x.iter_mut().zip(y) {
+                    *dst += src;
+                }
+            }
+        };
+        let (norm, scale) = read(x, "attn");
         let projection = |heads, name, qk: Option<&str>| {
             let raw = reference::linear(&norm, weight(name), d, heads * dh).unwrap();
             let mut split = Vec::with_capacity(raw.len());
@@ -245,10 +293,8 @@ fn reference_logits(cfg: &ModelConfig, weights: &Weights, loops: u32) -> Vec<f64
         };
         let a = reference::gqa_attention(&q, &k, &v, &mask, shape).unwrap();
         let projected = reference::linear(&a.values, weight("attn_output"), d, d).unwrap();
-        for (x, a) in x.iter_mut().zip(projected) {
-            *x += a;
-        }
-        let norm = pre_norm(x, "ffn_norm", "ffn_norm_gate.down", "ffn_norm_gate.up");
+        write(x, projected, scale);
+        let (norm, scale) = read(x, "ffn");
         let up = weight("ffn_up");
         let down = weight("ffn_down");
         let f = s.mlp.hidden;
@@ -257,9 +303,7 @@ fn reference_logits(cfg: &ModelConfig, weights: &Weights, loops: u32) -> Vec<f64
             Activation::Swiglu => reference::swiglu(&norm, weight("ffn_gate"), up, down, d, f),
         }
         .unwrap();
-        for (x, a) in x.iter_mut().zip(ff) {
-            *x += a;
-        }
+        write(x, ff, scale);
     };
     if let Some(lp) = cfg.recurrence() {
         for l in 0..lp.prelude_layers {
@@ -293,8 +337,19 @@ fn reference_logits(cfg: &ModelConfig, weights: &Weights, loops: u32) -> Vec<f64
     } else {
         "output"
     };
-    let normalized = reference::rms_norm(&hidden, &w["final_norm"], eps).unwrap();
-    reference::linear(&normalized, &w[projection], d, s.vocab_size).unwrap()
+    let collapsed: Vec<_> = hidden
+        .chunks_exact(branches * d)
+        .flat_map(|token| {
+            (0..d).map(move |channel| {
+                token[channel..].iter().step_by(d).sum::<f64>() / branches as f64
+            })
+        })
+        .collect();
+    let normalized = reference::rms_norm(&collapsed, &w["final_norm"], eps).unwrap();
+    (
+        reference::linear(&normalized, &w[projection], d, s.vocab_size).unwrap(),
+        collapsed,
+    )
 }
 
 fn reference_loss(cfg: &ModelConfig, weights: &Weights, loops: u32) -> f64 {

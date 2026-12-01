@@ -1416,6 +1416,7 @@ mod tests {
             let payload = RecurrenceDiagnosticsPayload {
                 optimizer_step: 4,
                 loop_count: 3,
+                state: None,
                 iterations: vec![
                     IterationDelta {
                         iteration: 1,

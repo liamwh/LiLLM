@@ -563,6 +563,7 @@ mod tests {
                 serde_json::to_value(RecurrenceDiagnosticsPayload {
                     optimizer_step: 1,
                     loop_count: 2,
+                    state: None,
                     iterations: vec![
                         IterationDelta {
                             iteration: 1,

@@ -1,6 +1,6 @@
 //! Configuration-specific eligibility for the portable export formats.
 
-use lillm_core::config::{Family, ModelConfig};
+use lillm_core::config::{Family, ModelConfig, PreNorm, Residual};
 use lillm_core::registry::count_unique_parameters;
 use lillm_data::tokenizer::{BpeTokenizer, PretokenizerProfile, SpecialTokens};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,14 @@ pub enum Unsupported {
         /// Rejected graph format.
         format: &'static str,
     },
+    /// Widened gated residual is supported only by native execution and the canonical bundle.
+    #[error(
+        "widened gated residual is not supported in {format}; use the canonical SafeTensors bundle with native LiLLM inference"
+    )]
+    GatedResidual {
+        /// Rejected graph format.
+        format: &'static str,
+    },
     /// Non-Qwen models are not relabelled to satisfy llama.cpp.
     #[error("GGUF requires the Qwen-compatible architecture, not {0:?}")]
     GgufArchitecture(Family),
@@ -107,13 +115,16 @@ pub fn preflight(
             expected: s.vocab_size,
         });
     }
-    if cfg.gate_rank().is_some() {
-        let format = match target {
-            ExportTarget::SafeTensors => None,
-            ExportTarget::Onnx { .. } => Some("ONNX"),
-            ExportTarget::Gguf(_) => Some("GGUF"),
-        };
-        if let Some(format) = format {
+    let graph_format = match target {
+        ExportTarget::SafeTensors => None,
+        ExportTarget::Onnx { .. } => Some("ONNX"),
+        ExportTarget::Gguf(_) => Some("GGUF"),
+    };
+    if let Some(format) = graph_format {
+        if cfg.residual() == Residual::GatedBranches {
+            return Err(Unsupported::GatedResidual { format });
+        }
+        if cfg.pre_norm() == PreNorm::Gated {
             return Err(Unsupported::GatedNorm { format });
         }
     }

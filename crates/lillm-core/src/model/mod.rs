@@ -3,6 +3,7 @@
 mod attention;
 mod block;
 mod gated_norm;
+mod gated_residual;
 pub mod kv;
 pub mod lora;
 mod mlp;
@@ -25,13 +26,14 @@ use crate::registry::{count_unique_parameters, logical_depth};
 use crate::units::ParamCount;
 
 use self::attention::causal_mask;
-use self::block::{BlockCapture, BlockOutput, TransformerBlock};
+use self::block::{BlockInput, BlockOutput, SublayerGateSample, TransformerBlock};
 use self::lora::{LoraAdapters, LoraError};
 use self::mlp::linear;
 use self::rms_norm::rms_norm;
 use self::rope::RopeAngles;
 
 pub use gated_norm::{GateSummary, LayerGateSummary};
+pub use gated_residual::{BranchGateSummary, LayerResidualGateSummary};
 pub use kv::{CacheKey, KvCache, KvCacheError, LayerPhase};
 
 /// Gaussian scale for non-embedding matrices.
@@ -124,7 +126,7 @@ pub enum ModelError {
     #[error("invalid or repeated logical layer: {0:?}")]
     CaptureLayer(LogicalLayer),
     /// A sampled gate or its activation is nonfinite, or could not be read as F32.
-    #[error("invalid GatedNorm diagnostics; expected finite FP32 samples")]
+    #[error("invalid gate diagnostics; expected finite FP32 samples")]
     GateDiagnostics,
     /// Invalid cache construction or reuse.
     #[error(transparent)]
@@ -155,9 +157,12 @@ pub struct ForwardOutput {
     pub captures: Vec<LayerCapture>,
     /// Bounded GatedNorm summaries in execution order; empty for RMS or ordinary forwards.
     pub gate_summaries: Vec<LayerGateSummary>,
+    /// Bounded per-branch read/write statistics, empty without capture or diagnostics.
+    pub residual_gate_summaries: Vec<LayerResidualGateSummary>,
 }
 
-/// Whole-batch diagnostics for one core iteration, before coda.
+/// Whole-batch diagnostics for one core iteration, before coda. Widened
+/// residuals are read out by taking the branch mean, as at the final head.
 #[derive(Debug)]
 pub struct LoopDelta {
     /// One-based iteration.
@@ -184,7 +189,7 @@ pub struct CaptureRequest {
     pub layers: Vec<LogicalLayer>,
     /// Retain attention probabilities `[B,Hq,T,T]`.
     pub want_attention: bool,
-    /// Retain the post-block hidden state `[B,T,D]`.
+    /// Retain the post-block hidden state `[B,T,D]`, averaged across branches if widened.
     pub want_hidden: bool,
 }
 
@@ -455,21 +460,23 @@ impl Model {
     ) -> Result<Tensor<3>, ModelError> {
         let r = resolve_loop_count(&self.cfg, loop_count)?;
         self.check_inputs(&tokens, &positions, &mask)?;
-        let x = self.embed(tokens);
+        let x = self.embed_residual(tokens);
         let angles = self.rotary(positions);
         let causal = causal_mask(mask, cache.cache_len(), total - cache.cache_len());
         let h = self.run(x, r, None, |index, layer, x| {
             let block = &self.blocks[layer.physical_block];
-            let (mut qkv, _) = block.project(x.clone(), &self.cfg, &angles, None, false);
-            (qkv.k, qkv.v) = cache.append(index, qkv.k, qkv.v, total);
             block
-                .finish(
+                .forward(
                     x,
-                    &self.cfg,
-                    qkv,
-                    causal.clone(),
-                    BlockCapture::default(),
-                    None,
+                    BlockInput {
+                        cfg: &self.cfg,
+                        angles: &angles,
+                        mask: causal.clone(),
+                        adapter: None,
+                        capture_attention: false,
+                        capture_gates: false,
+                    },
+                    |k, v| cache.append(index, k, v, total),
                 )
                 .state
         });
@@ -511,10 +518,11 @@ impl Model {
         }
         let angles = self.rotary(position_ids);
         let mask = causal_mask(attention_mask, 0, t);
-        let x = self.embed(token_ids);
+        let x = self.embed_residual(token_ids);
         let mut captures = Vec::with_capacity(requested.len());
         let mut deltas = Vec::with_capacity(if diagnostics { r as usize } else { 0 });
         let mut gate_samples = Vec::new();
+        let mut residual_samples = Vec::new();
         let y = self.run(
             x,
             r,
@@ -523,25 +531,42 @@ impl Model {
                 let block = &self.blocks[layer.physical_block];
                 let adapter = adapters.map(|adapters| &adapters.blocks[layer.physical_block]);
                 let selected = request.filter(|_| requested.contains(&layer));
-                let capture = BlockCapture {
-                    attention: selected.is_some_and(|r| r.want_attention),
-                    gate: diagnostics || selected.is_some(),
-                };
-                let (qkv, attention_gate) =
-                    block.project(state.clone(), &self.cfg, &angles, adapter, capture.gate);
                 let BlockOutput {
                     state,
                     attention,
-                    gate,
-                } = block.finish(state, &self.cfg, qkv, mask.clone(), capture, adapter);
-                if let (Some(attention), Some(mlp)) = (attention_gate, gate) {
-                    gate_samples.push((layer, attention, mlp));
+                    attention_gate,
+                    mlp_gate,
+                } = block.forward(
+                    state,
+                    BlockInput {
+                        cfg: &self.cfg,
+                        angles: &angles,
+                        mask: mask.clone(),
+                        adapter,
+                        capture_attention: selected.is_some_and(|r| r.want_attention),
+                        capture_gates: diagnostics || selected.is_some(),
+                    },
+                    |k, v| (k, v),
+                );
+                match (attention_gate, mlp_gate) {
+                    (Some(SublayerGateSample::Norm(a)), Some(SublayerGateSample::Norm(m))) => {
+                        gate_samples.push((layer, *a, *m));
+                    }
+                    (
+                        Some(SublayerGateSample::Residual(a)),
+                        Some(SublayerGateSample::Residual(m)),
+                    ) => {
+                        residual_samples.push((layer, *a, *m));
+                    }
+                    _ => {}
                 }
                 if let Some(request) = selected {
                     captures.push(LayerCapture {
                         layer,
                         attention,
-                        hidden: request.want_hidden.then(|| state.clone()),
+                        hidden: request
+                            .want_hidden
+                            .then(|| self.collapse_residual(state.clone())),
                     });
                 }
                 state
@@ -552,6 +577,7 @@ impl Model {
             loop_deltas: deltas,
             captures,
             gate_summaries: gated_norm::summarize(gate_samples)?,
+            residual_gate_summaries: gated_residual::summarize(residual_samples)?,
         })
     }
 
@@ -613,8 +639,27 @@ impl Model {
             .reshape([b, t, self.cfg.shape().d_model])
     }
 
+    fn embed_residual(&self, tokens: Tensor<2, Int>) -> Tensor<3> {
+        let state = self.embed(tokens);
+        match self.cfg.branches() {
+            Some(k) => gated_residual::expand(state, k),
+            None => state,
+        }
+    }
+
+    fn collapse_residual(&self, state: Tensor<3>) -> Tensor<3> {
+        match self.cfg.branches() {
+            Some(k) => gated_residual::collapse(state, k),
+            None => state,
+        }
+    }
+
     fn head(&self, state: Tensor<3>) -> Tensor<3> {
-        let normed = rms_norm(state, self.final_norm.val(), self.cfg.norm().epsilon);
+        let normed = rms_norm(
+            self.collapse_residual(state),
+            self.final_norm.val(),
+            self.cfg.norm().epsilon,
+        );
         linear(normed, self.output.as_ref().unwrap_or(&self.token_embd))
     }
 
@@ -670,7 +715,11 @@ impl Model {
                         h = visit(i, iteration, h);
                     }
                     if let (Some(prev), Some(deltas)) = (prev, deltas.as_deref_mut()) {
-                        deltas.push(loop_delta(iteration, prev, h.clone()));
+                        deltas.push(loop_delta(
+                            iteration,
+                            self.collapse_residual(prev.detach()),
+                            self.collapse_residual(h.clone().detach()),
+                        ));
                     }
                 }
                 for i in core_end..self.blocks.len() {
@@ -682,10 +731,10 @@ impl Model {
     }
 }
 
-/// F32 diagnostics, detached so inspection cannot retain the recurrence graph.
+/// F32 diagnostics on detached representations.
 fn loop_delta(iteration: u32, prev: Tensor<3>, next: Tensor<3>) -> LoopDelta {
-    let prev = prev.detach().cast(DType::F32);
-    let next = next.detach().cast(DType::F32);
+    let prev = prev.cast(DType::F32);
+    let next = next.cast(DType::F32);
     let prev_norm = prev.clone().square().sum().sqrt();
     let next_norm = next.clone().square().sum().sqrt();
     let denom = prev_norm.clone() * next_norm;

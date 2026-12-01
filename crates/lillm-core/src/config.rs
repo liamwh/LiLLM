@@ -107,6 +107,23 @@ impl PreNorm {
     }
 }
 
+/// State carried across attention and MLP sublayers.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Residual {
+    /// One ordinary residual stream.
+    #[default]
+    Standard,
+    /// Multiple branches with token-local gated reads and writes.
+    GatedBranches,
+}
+
+impl Residual {
+    fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 /// Rotary pair convention for the final tensor axis.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -261,8 +278,8 @@ impl LoopConfig {
     }
 }
 
-/// An immutable, validated architecture. The legacy wire form omits `pre_norm`
-/// for RMS, preserving the original architecture digest and checkpoint identity.
+/// An immutable, validated architecture. The legacy wire form omits RMS
+/// `pre_norm` and `standard` residual, preserving existing checkpoint identity.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(try_from = "RawConfig")]
 pub struct ModelConfig {
@@ -270,6 +287,10 @@ pub struct ModelConfig {
     family: Family,
     #[serde(skip_serializing_if = "PreNorm::is_rms")]
     pre_norm: PreNorm,
+    #[serde(skip_serializing_if = "Residual::is_standard")]
+    residual: Residual,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branches: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_rank: Option<usize>,
     shape: ShapeConfig,
@@ -321,6 +342,8 @@ impl ModelConfig {
             schema_version: 1,
             family: Family::Dense,
             pre_norm: PreNorm::Rms,
+            residual: Residual::Standard,
+            branches: None,
             gate_rank: None,
             shape: ShapeConfig {
                 vocab_size,
@@ -358,7 +381,19 @@ impl ModelConfig {
     pub fn pre_norm(&self) -> PreNorm {
         self.pre_norm
     }
-    /// Resolved rank of each GatedNorm bottleneck, absent for RMS.
+    /// Resolved residual update rule.
+    pub fn residual(&self) -> Residual {
+        self.residual
+    }
+    /// Number of widened residual branches, absent for standard residual.
+    pub fn branches(&self) -> Option<usize> {
+        self.branches
+    }
+    /// Elements per token in the residual state, including all branches.
+    pub fn residual_width(&self) -> usize {
+        self.shape.d_model * self.branches.unwrap_or(1)
+    }
+    /// Resolved bottleneck rank for GatedNorm or widened residual reads.
     pub fn gate_rank(&self) -> Option<usize> {
         self.gate_rank
     }
@@ -527,6 +562,8 @@ section! {
         required family: Family,
         optional profile: Option<Profile>,
         optional pre_norm: Option<PreNorm>,
+        optional residual: Option<Residual>,
+        optional branches: Option<usize>,
         optional gate_rank: Option<usize>,
         #[serde(default)]
         defaulted_section shape: RawShape,
@@ -866,32 +903,72 @@ impl TryFrom<RawConfig> for ModelConfig {
             }
         }
         let pre_norm = raw.pre_norm.unwrap_or_default();
-        let gate_rank = match (pre_norm, raw.gate_rank) {
-            (PreNorm::Rms, None) => None,
-            (PreNorm::Rms, Some(_)) => {
-                return Err(invalid("gate_rank", "requires pre_norm = gated"));
+        let residual = raw.residual.unwrap_or_default();
+        if qwen && residual == Residual::GatedBranches {
+            return Err(invalid("residual", "qwen-compatible requires standard"));
+        }
+        if qwen && pre_norm == PreNorm::Gated {
+            return Err(invalid("pre_norm", "qwen-compatible requires rms"));
+        }
+        let (branches, gate_width) = match (residual, raw.branches) {
+            (Residual::Standard, None) => (None, shape.d_model),
+            (Residual::Standard, Some(_)) => {
+                return Err(invalid("branches", "requires residual = gated_branches"));
             }
-            (PreNorm::Gated, _) if qwen => {
-                return Err(invalid("pre_norm", "qwen-compatible requires rms"));
-            }
-            (PreNorm::Gated, rank) => {
-                let rank = rank.unwrap_or_else(|| (shape.d_model / 8).max(1));
-                if rank == 0 {
-                    return Err(invalid("gate_rank", "must be positive"));
-                }
-                if rank.checked_mul(shape.d_model).is_none() {
+            (Residual::GatedBranches, Some(k @ (2 | 4))) => {
+                if pre_norm == PreNorm::Gated {
                     return Err(invalid(
-                        "gate_rank",
-                        "parameter matrix size overflows usize",
+                        "pre_norm",
+                        "gated_branches replaces pre-normalisation; use rms",
                     ));
                 }
-                Some(rank)
+                if recurrence.as_ref().is_some_and(|r| r.injection_learned) {
+                    return Err(invalid(
+                        "loop.injection_learned",
+                        "gated_branches supports fixed reinjection only",
+                    ));
+                }
+                let width = shape
+                    .d_model
+                    .checked_mul(k)
+                    .filter(|width| width.checked_mul(k).is_some())
+                    .ok_or_else(|| invalid("branches", "parameter matrix size overflows usize"))?;
+                (Some(k), width)
             }
+            (Residual::GatedBranches, _) => {
+                return Err(invalid(
+                    "branches",
+                    "gated_branches requires 2 or 4 branches",
+                ));
+            }
+        };
+        let gate_rank = if pre_norm == PreNorm::Gated || branches.is_some() {
+            let rank = raw.gate_rank.unwrap_or_else(|| (shape.d_model / 8).max(1));
+            if rank == 0 {
+                return Err(invalid("gate_rank", "must be positive"));
+            }
+            if rank.checked_mul(gate_width).is_none() {
+                return Err(invalid(
+                    "gate_rank",
+                    "parameter matrix size overflows usize",
+                ));
+            }
+            Some(rank)
+        } else {
+            if raw.gate_rank.is_some() {
+                return Err(invalid(
+                    "gate_rank",
+                    "requires pre_norm = gated or residual = gated_branches",
+                ));
+            }
+            None
         };
         Ok(Self {
             schema_version: 1,
             family: raw.family,
             pre_norm,
+            residual,
+            branches,
             gate_rank,
             shape,
             norm,

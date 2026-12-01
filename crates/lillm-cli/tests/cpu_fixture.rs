@@ -28,7 +28,8 @@ use lillm_registry::{CheckpointRecord, Db, ExportRecord, JobRecord, JobStatus, P
 use lillm_server::{ServerConfig, router};
 use lillm_telemetry::energy::EnergySourceKind;
 use lillm_telemetry::events::{
-    ActivationSummaryPayload, EventKind, RawEvent, TrainStepPayload, ValidationPayload,
+    ActivationSummaryPayload, ConvergenceState, DiagnosticLayer, EventKind, GateStatistics,
+    RawEvent, RecurrenceDiagnosticsPayload, TrainStepPayload, ValidationPayload,
 };
 use lillm_telemetry::ledger::{Ledger, NewApproval, Owner};
 use lillm_train::checkpoint;
@@ -267,6 +268,16 @@ async fn gated_norm_trains_and_reports_logical_layers_through_cpu_worker() {
 }
 
 #[tokio::test]
+async fn widened_residual_trains_and_reports_branch_gates_through_cpu_worker() {
+    exercise_training(Fixture::WidenedResidual).await;
+}
+
+#[tokio::test]
+async fn widened_residual_resume_restores_branch_weights_and_optimizer() {
+    exercise_training(Fixture::WidenedResidualResume).await;
+}
+
+#[tokio::test]
 async fn metrics_snapshot_preserves_single_and_multi_run_jsonl() {
     exercise_training(Fixture::Metrics).await;
 }
@@ -286,6 +297,8 @@ enum Fixture {
     Dense,
     Recurrent,
     GatedNorm,
+    WidenedResidual,
+    WidenedResidualResume,
     Metrics,
     Resume,
     NativeExports,
@@ -295,7 +308,11 @@ enum Fixture {
 async fn exercise_training(fixture: Fixture) {
     let recurrent = matches!(
         fixture,
-        Fixture::Recurrent | Fixture::Resume | Fixture::GatedNorm
+        Fixture::Recurrent
+            | Fixture::Resume
+            | Fixture::GatedNorm
+            | Fixture::WidenedResidual
+            | Fixture::WidenedResidualResume
     );
     let qwen = matches!(fixture, Fixture::ExternalExports);
     let temp = tempfile::tempdir().unwrap();
@@ -406,12 +423,22 @@ async fn exercise_training(fixture: Fixture) {
     } else {
         None
     };
-    if matches!(fixture, Fixture::Resume) {
+    let resume = matches!(fixture, Fixture::Resume | Fixture::WidenedResidualResume);
+    if resume {
         resume::configure(&mut recipe);
     }
-    if matches!(fixture, Fixture::GatedNorm) {
+    let widened = matches!(
+        fixture,
+        Fixture::WidenedResidual | Fixture::WidenedResidualResume
+    );
+    if widened || matches!(fixture, Fixture::GatedNorm) {
         let mut model = serde_json::to_value(&recipe.model).unwrap();
-        model["pre_norm"] = json!("gated");
+        if widened {
+            model["residual"] = json!("gated_branches");
+            model["branches"] = json!(2);
+        } else {
+            model["pre_norm"] = json!("gated");
+        }
         model["gate_rank"] = json!(2);
         recipe.model = ModelConfig::from_json_value(model).unwrap();
         recipe.diagnostics_every = Some(NonZeroU64::MIN);
@@ -433,7 +460,7 @@ async fn exercise_training(fixture: Fixture) {
             &tokenizer,
         ],
     );
-    if matches!(fixture, Fixture::Resume) {
+    if resume {
         resume::verify(home, &db, &ledger, worker, draft, path).await;
         return;
     }
@@ -473,8 +500,12 @@ async fn exercise_training(fixture: Fixture) {
         "same training inputs at start and finish: {before:?} -> {after:?}"
     );
     let events = attempt_events(home, &training, "metrics");
-    if matches!(fixture, Fixture::GatedNorm) {
-        check_gates(&events, recipe.model.shape().vocab_size);
+    if matches!(fixture, Fixture::GatedNorm | Fixture::WidenedResidual) {
+        check_gates(
+            &events,
+            recipe.model.shape().vocab_size,
+            recipe.model.branches(),
+        );
     }
     let reported: ValidationPayload = serde_json::from_value(
         events
@@ -549,7 +580,7 @@ async fn exercise_training(fixture: Fixture) {
     match fixture {
         Fixture::NativeExports => check_native_exports(home, &checkpoint).await,
         Fixture::ExternalExports => check_external_exports(home, &checkpoint),
-        Fixture::GatedNorm => {
+        Fixture::GatedNorm | Fixture::WidenedResidual => {
             let (_, root) = validated_export(
                 home,
                 &checkpoint,
@@ -587,7 +618,7 @@ async fn exercise_training(fixture: Fixture) {
             );
             metrics_snapshot::verify(home, &db, [training, other]).await;
         }
-        Fixture::Dense | Fixture::Recurrent | Fixture::Resume => {}
+        Fixture::Dense | Fixture::Recurrent | Fixture::Resume | Fixture::WidenedResidualResume => {}
     }
     let status = ledger.status().await.unwrap();
     assert!(status.charged_micro_eur > 0);
@@ -612,7 +643,7 @@ async fn exercise_training(fixture: Fixture) {
     }
 }
 
-fn check_gates(events: &[RawEvent], vocab: usize) {
+fn check_gates(events: &[RawEvent], vocab: usize, branches: Option<usize>) {
     let step = events
         .iter()
         .find(|row| row.kind == EventKind::TrainStep)
@@ -629,43 +660,83 @@ fn check_gates(events: &[RawEvent], vocab: usize) {
         Some(step.optimizer_step),
         "use diagnostics for the actual update"
     );
-    let gates = diagnostics.gate_summaries.unwrap();
     let depth = step.loop_count.unwrap() + 2;
+    let layers: Vec<DiagnosticLayer> = if let Some(branches) = branches {
+        assert!(
+            diagnostics.gate_summaries.is_none(),
+            "widened residual replaces standalone pre-norm"
+        );
+        let gates = diagnostics.residual_gate_summaries.unwrap();
+        for sublayer in gates.iter().flat_map(|gate| [&gate.attention, &gate.mlp]) {
+            assert_eq!(sublayer.len(), branches, "sample each residual branch");
+            for (index, stats) in sublayer.iter().enumerate() {
+                assert_eq!(stats.branch, index, "label each branch in execution order");
+                check_gate_stats(stats.read, 1.0);
+                check_gate_stats(stats.write, 2.0);
+            }
+        }
+        let recurrence = events
+            .iter()
+            .find(|row| row.kind == EventKind::RecurrenceDiagnostics)
+            .unwrap();
+        let recurrence: RecurrenceDiagnosticsPayload =
+            serde_json::from_value(recurrence.payload.clone()).unwrap();
+        assert_eq!(
+            recurrence.state,
+            Some(ConvergenceState::BranchMean),
+            "convergence labels the actual collapsed state"
+        );
+        gates.iter().map(|gate| gate.layer).collect()
+    } else {
+        let gates = diagnostics.gate_summaries.unwrap();
+        for stats in gates.iter().flat_map(|gate| [gate.attention, gate.mlp]) {
+            check_gate_stats(stats, 1.0);
+        }
+        gates.iter().map(|gate| gate.layer).collect()
+    };
     assert_eq!(
-        gates.len(),
+        layers.len(),
         depth as usize,
-        "one gate record per physical application"
+        "one gate record per block application"
     );
-    let core_iterations: Vec<_> = gates
+    let core_iterations: Vec<_> = layers
         .iter()
-        .filter(|gate| gate.layer.physical_block == 1)
-        .map(|gate| gate.layer.iteration)
+        .filter(|layer| layer.physical_block == 1)
+        .map(|layer| layer.iteration)
         .collect();
     assert_eq!(
         core_iterations,
         (1..=step.loop_count.unwrap()).collect::<Vec<_>>(),
         "shared core appears once per logical iteration"
     );
-    for stats in gates.iter().flat_map(|gate| [gate.attention, gate.mlp]) {
-        assert!(
-            (1..=256).contains(&stats.samples) && stats.p05 <= stats.p50 && stats.p50 <= stats.p95,
-            "bounded empirical distribution"
-        );
-        assert!(
-            (0.0..=1.0).contains(&stats.saturation_fraction)
-                && stats.activation_rms.is_finite()
-                && stats.activation_rms > 0.0,
-            "observed finite gate activity"
-        );
-    }
     // d=8, hq=2, hkv=1, dh=4, MLP width 12, gate rank 2, context 16.
     // Independent weight sum for one block: Q+K+V+O (192), MLP (192),
-    // two gated reads (64). Each causal matmul uses the full packed shape.
-    let per_position = 8 * vocab as u64 + u64::from(depth) * (192 + 192 + 64 + 2 * 16 * 8);
+    // two gated reads (64), or for K=2 two reads (128) and two writes (64).
+    // Each causal matmul uses the full packed shape.
+    let gate_weights = if branches.is_some() { 192 } else { 64 };
+    let per_position =
+        8 * vocab as u64 + u64::from(depth) * (192 + 192 + gate_weights + 2 * 16 * 8);
     assert_eq!(
         step.estimated_flops,
         Some((6 * step.processed_tokens * per_position) as f64),
         "reported FLOPs count both low-rank gate reads in each logical block"
+    );
+}
+
+fn check_gate_stats(stats: GateStatistics, upper: f64) {
+    assert!(
+        (1..=256).contains(&stats.samples)
+            && 0.0 <= stats.p05
+            && stats.p05 <= stats.p50
+            && stats.p50 <= stats.p95
+            && stats.p95 <= upper,
+        "bounded empirical distribution"
+    );
+    assert!(
+        (0.0..=1.0).contains(&stats.saturation_fraction)
+            && stats.activation_rms.is_finite()
+            && stats.activation_rms > 0.0,
+        "observed finite gate activity"
     );
 }
 

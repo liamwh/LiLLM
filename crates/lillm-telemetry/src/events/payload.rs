@@ -46,7 +46,7 @@ pub struct DiagnosticLayer {
     pub iteration: u32,
 }
 
-/// Distribution of sampled sigmoid gate values, not the full gate tensor.
+/// Distribution of sampled read probabilities or residual write scales.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GateStatistics {
     /// Number of sampled entries.
@@ -57,7 +57,7 @@ pub struct GateStatistics {
     pub p50: f64,
     /// Empirical 95th percentile.
     pub p95: f64,
-    /// Fraction of samples at or below 0.01 or at or above 0.99.
+    /// Fraction in the lowest or highest 1% of the gate's output range.
     pub saturation_fraction: f64,
     /// RMS of the sampled gated activation.
     pub activation_rms: f64,
@@ -74,6 +74,28 @@ pub struct GateLayerDiagnostics {
     pub mlp: GateStatistics,
 }
 
+/// Read and write telemetry for a single widened residual branch.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResidualBranchDiagnostics {
+    /// Zero-based index of the branch.
+    pub branch: usize,
+    /// Elementwise read gate in `[0,1]`, with RMS before the branch mean.
+    pub read: GateStatistics,
+    /// Scalar write scale in `[0,2]`, with RMS of the actual residual update.
+    pub write: GateStatistics,
+}
+
+/// All widened branches for both sublayers of one logical application.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResidualLayerDiagnostics {
+    /// Physical block and recurrent iteration indices.
+    pub layer: DiagnosticLayer,
+    /// Per-branch attention gates, in branch order.
+    pub attention: Vec<ResidualBranchDiagnostics>,
+    /// Per-branch MLP gates, in branch order.
+    pub mlp: Vec<ResidualBranchDiagnostics>,
+}
+
 /// Sampled activation telemetry. Legacy writers may omit these fields and
 /// keep any other diagnostics in the event's lossless payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +106,8 @@ pub struct ActivationSummaryPayload {
     pub logit_rms: Option<f64>,
     /// Per-logical-block statistics, absent for standard RMSNorm or old runs.
     pub gate_summaries: Option<Vec<GateLayerDiagnostics>>,
+    /// Residual read/write statistics, absent for standard residuals or old runs.
+    pub residual_gate_summaries: Option<Vec<ResidualLayerDiagnostics>>,
 }
 
 /// Checkpoint lineage of a resumed attempt.
@@ -378,6 +402,16 @@ pub struct PostTrainMetricsPayload {
     pub metrics: Vec<GroupValue>,
 }
 
+/// State representation used to measure recurrent convergence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConvergenceState {
+    /// A single standard residual stream.
+    Standard,
+    /// The arithmetic mean of the widened residual branches.
+    BranchMean,
+}
+
 /// Recurrent-iteration state convergence at a step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecurrenceDiagnosticsPayload {
@@ -385,6 +419,8 @@ pub struct RecurrenceDiagnosticsPayload {
     pub optimizer_step: u64,
     /// Number of recurrent iterations executed (`R`).
     pub loop_count: u32,
+    /// State representation, absent in legacy logs.
+    pub state: Option<ConvergenceState>,
     /// One entry per iteration after the first, in iteration order.
     pub iterations: Vec<IterationDelta>,
 }
