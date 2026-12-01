@@ -7,7 +7,7 @@
 # `$LILLM_HOME` state directory. The NVIDIA driver is expected to be configured
 # by the host; nothing here changes drivers, power limits or clocks.
 { self, nixpkgs }:
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, utils, ... }:
 with lib;
 let
   cfg = config.services.lillm;
@@ -28,8 +28,7 @@ in
     };
     home = mkOption {
       type = types.path;
-      default = "/var/lib/lillm";
-      description = "LILLM_HOME: registry, datasets, tokenizers, runs, exports and locks.";
+      description = "Existing project state path, also configured as LILLM_HOME for operators and bootstrap.";
     };
     bind = mkOption {
       type = types.str;
@@ -52,6 +51,13 @@ in
   };
 
   config = mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !(any (arg: arg == "--home" || hasPrefix "--home=" arg)
+          (cfg.extraServerArgs ++ cfg.extraWorkerArgs));
+        message = "Set services.lillm.home, not --home in service arguments.";
+      }
+    ];
     users.users.${cfg.user} = {
       isSystemUser = true;
       group = cfg.user;
@@ -73,10 +79,11 @@ in
       serviceConfig = {
         User = cfg.user;
         Group = cfg.user;
-        ExecStart = concatStringsSep " " ([
+        ExecStart = utils.escapeSystemdExecArgs ([
           "${pkg}/bin/lillm"
           "serve"
-          "--bind ${cfg.bind}"
+          "--bind"
+          cfg.bind
         ] ++ cfg.extraServerArgs);
         Restart = "on-failure";
         RestartSec = "2s";
@@ -97,7 +104,7 @@ in
       serviceConfig = {
         User = cfg.user;
         Group = cfg.user;
-        ExecStart = concatStringsSep " " ([ "${pkg}/bin/lillm" "worker" ] ++ cfg.extraWorkerArgs);
+        ExecStart = utils.escapeSystemdExecArgs ([ "${pkg}/bin/lillm" "worker" ] ++ cfg.extraWorkerArgs);
         Restart = "on-failure";
         RestartSec = "5s";
         # Supervisor watchdog: if the worker stops heartbeating for this long,

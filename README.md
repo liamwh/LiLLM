@@ -97,9 +97,14 @@ Register the recipe with `lillm run create --config run.toml --dataset <dataset-
 
 ### GPU development on Zeus
 
-Compile with CUDA or inspect capabilities without approval. Use the same
-configured `LILLM_HOME` as the worker for GPU tests. Before SQLx cutover,
-`scripts/gpu-run.sh --status` shows the bootstrap allowance and
+Compile with CUDA or inspect capabilities without approval. Set `LILLM_HOME`
+to the existing project state directory before starting a CUDA worker, checking
+bootstrap status or activating the SQLx ledger. With the NixOS module, use the
+same path as `services.lillm.home`. An explicit CUDA-worker `--home` must
+resolve to the same directory. Do not select or initialise another home if the
+historical ledger or outstanding reservations cannot be located.
+
+Before SQLx cutover, `scripts/gpu-run.sh --status` shows the bootstrap allowance.
 `scripts/gpu-run.sh --label cuda-smoke -- COMMAND` runs a bounded test under the
 shared lease. Use `--pause-strata` only when an authorised run needs the
 device freed. Once the production worker is ready, run

@@ -119,7 +119,16 @@ async fn run(cli: Cli) -> Result<()> {
         }
         other => other,
     };
-    let home = resolve_home(cli.home)?;
+    let home = if matches!(
+        command,
+        Command::Worker {
+            device: DeviceArg::Cuda
+        }
+    ) {
+        cuda_worker_home(cli.home, std::env::var_os("LILLM_HOME").map(PathBuf::from))?
+    } else {
+        resolve_home(cli.home)?
+    };
     if matches!(command, Command::Init) {
         let home = init_home(&home)?;
         let (db, ledger) = open(&home).await?;
@@ -657,6 +666,24 @@ fn resolve_home(cli: Option<PathBuf>) -> Result<PathBuf> {
         .ok_or_else(|| eyre!("set --home or LILLM_HOME"))
 }
 
+fn cuda_worker_home(explicit: Option<PathBuf>, configured: Option<PathBuf>) -> Result<PathBuf> {
+    let configured = configured
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| eyre!("set LILLM_HOME to the existing absolute shared LiLLM state directory before starting a CUDA worker"))?;
+    let home = configured.canonicalize().wrap_err_with(|| {
+        format!(
+            "cannot resolve configured LiLLM state directory {}",
+            configured.display()
+        )
+    })?;
+    if let Some(explicit) = explicit
+        && explicit.canonicalize()? != home
+    {
+        bail!("--home must resolve to LILLM_HOME for a CUDA worker");
+    }
+    Ok(home)
+}
+
 fn init_home(path: &Path) -> Result<PathBuf> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -934,5 +961,36 @@ async fn dispatch(context: ChildContext) -> ChildResult {
         ExportModel { .. } => inference_jobs::export_model(context).await,
         Quantise { .. } => inference_jobs::quantise(context).await,
         _ => train_jobs::dispatch(context).await,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_worker_requires_the_configured_shared_state_directory() -> Result<()> {
+        let configured = tempfile::tempdir()?;
+        let distinct = tempfile::tempdir()?;
+        let alias = distinct.path().join("alias");
+        std::os::unix::fs::symlink(configured.path(), &alias)?;
+        assert!(
+            cuda_worker_home(Some(configured.path().into()), None).is_err(),
+            "an override cannot replace the shared configuration"
+        );
+        assert!(
+            cuda_worker_home(None, Some("relative".into())).is_err(),
+            "the bootstrap wrapper does not accept a relative state directory either"
+        );
+        assert!(
+            cuda_worker_home(Some(distinct.path().into()), Some(configured.path().into())).is_err(),
+            "separate roots would give the worker a different lease and ledger"
+        );
+        assert_eq!(
+            cuda_worker_home(Some(alias), Some(configured.path().into()))?,
+            configured.path().canonicalize()?,
+            "aliases of the same configured root share one lease"
+        );
+        Ok(())
     }
 }
