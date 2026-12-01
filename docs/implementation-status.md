@@ -37,7 +37,7 @@ Defects found and fixed by these tests, each with a regression test:
 | A05 | Partial CPU | Full-state checkpoint save, load and corruption rejection pass. The real CLI worker cancelled after a verified nonterminal checkpoint. A restarted supervisor resumed that checkpoint and exactly reproduced all five recurrent training updates, final model and optimiser tensor values, counters, cursor and schedule. CUDA parity remains unverified. |
 | A06 | Partial CPU | CPU forward/backward compare with f64 oracles. The opt-in CUDA FP32 test compiled but did not run: no configured state directory for shared electricity accounting. BF16 and throughput remain unverified. See the [qualification report](research/framework-qualification.md). |
 | A07 | Partial CPU | All five presets and their committed `configs/*.toml` files match exactly (`materialised_profiles_and_exact_counts`). Loop, Qwen and recurrence profiles match only their declared axes (`committed_recurrence_profiles_match_only_the_declared_axes`). |
-| A08 | Partial CPU | `lillm-data` passes 27 tests: committed fixture corpus, pinned resumable downloads via Wiremock, exact dedup, frozen test split, sealed-shard mapping, deterministic batching and cursor replay. Real TinyStories acquisition is not run. |
+| A08 | Partial CPU | The CPU worker accepts pinned TinyStories V1. Local Hub tests verify range resume, pinned hashes, disjoint frozen splits, and cancellation before a complete corpus is published. The real upstream download has not run. |
 | A09 | Partial CPU | `saved_vocab_matches_hugging_face_literal_and_special_encoding` proves literal and control-token parity with Hugging Face `tokenizers` for both profiles; `merge_ties_are_resolved_by_symbol_ids_not_document_order` pins the hand-counted merge order. |
 | A10 | Partial CPU | Independent f64 AdamW and Muon tests pass. The variable-depth CLI fixture trained with RMS-matched Muon; step events include optimiser wall time. Semantic slicing and dedicated overhead comparisons remain open. |
 | A11 | Partial CPU | `schedules_have_explicit_boundary_indices` and the real CLI resume fixture verify WSD. The worker emitted the expected matrix LR at each update and kept the decay coefficient constant across warmup, hold and decay. Research sweeps were not run. |
@@ -59,16 +59,16 @@ Defects found and fixed by these tests, each with a regression test:
 | A27 | Open | Three matched comparison configs exist (`configs/small-loop-*.toml`, `small-dense-depth8.toml`). No executed plans or UI. |
 | A28 | Partial CPU | Ledger migrations preserve spend, holds and releases and block new jobs on inconsistent history. `lillm-activate-energy-ledger` performs the one-way cutover. Reconciled physical spend is open. |
 | A29 | Partial CPU | Dense and Loop GatedNorm pass an independent f64 oracle, central differences and saturation tests. Both gate projections update with AdamW and survive exact native resume and bundle reload. The worker records bounded statistics per logical block and produces matching cached/full-prefix generation. Mixed precision is unqualified. |
-| A30 | Open | Widened gated residual read/write, shared-count and gradient oracles and bounded training fixtures. |
+| A30 | CPU fixture verified | K=2/4 read/write against an independent f64 oracle, central differences, exact counts, shared unroll, cache, branch state size and canonical reload pass. The K=2 Loop worker fixture lowers same-batch CE and reproduces all five updates, final weights and optimiser state across cancellation and restart. |
 | A31 | Open | Hashed n-gram memory, deterministic collision metrics, split isolation and bundle/resume evidence. |
 | A32 | Open | Logical Muon slices, head splitting, Polar Express and measured timing. Existing Muon tests do not cover these. |
 | A33 | Open | Advanced fixed-batch recipes, stress diagnostics, nullable telemetry and end-to-end workflows. |
-| A34 | Partial CPU | Dense and Loop GatedNorm reload in canonical SafeTensors and explicitly reject ONNX/GGUF. Strict Qwen rejects GatedNorm. Widened residual and hashed-memory compatibility remain open. |
+| A34 | Partial CPU | Dense and Loop GatedNorm and widened residual reload from canonical SafeTensors and explicitly reject ONNX/GGUF. Strict Qwen rejects both. Hashed-memory compatibility remains open. |
 | A35 | Partial CPU | Prepared data permits all training documents by default. Deterministic shard/cursor tests exist; exact epoch and repeat/unique exposure accounting remain open. |
 | A36 | Open | Train-only curriculum scoring, ordering, transition and resume evidence. |
 | A37 | Open | EMA and checkpoint averaging, independent arithmetic, provenance and export/eval parity. |
-| A38 | Open | Matched-quality crossing and censored efficiency calculations across resources. |
-| A39 | Open | Independent architecture-aware FLOP and MFU checks and disjoint goodput accounting. |
+| A38 | Partial CPU | First-crossing calculations pass hand-calculated discrete and linear cases, noisy loss, gaps, unreachable thresholds, provenance mismatch and zero denominators. No CLI/API query reads these results from verified run trajectories yet. |
+| A39 | Partial CPU | The worker's FLOP estimate uses actual packed positions and logical depth, with an independent fixture count of read/write projections. Precision-qualified MFU and disjoint goodput accounting remain open. |
 | A40 | Open | Fixed-TPP and minimum-horizon screening with comparable validation and explicit elimination evidence. |
 | A41 | Open | Persisted statistical unigram, bigram and trigram models with independent probability, held-out metric and generation checks. |
 | A42 | Open | End-to-end CLI, API and Studio contracts and typed telemetry for the revision 4 features. |
@@ -156,12 +156,38 @@ SQLX_OFFLINE=true cargo nextest run --locked --offline -p lillm-telemetry -p lil
 13 selected tests passed, including cancellation before scanning and after
 writing temporary output.
 
+## Widened residual
+
+The K=2 Loop CPU fixture lowered same-batch CE from `5.624781` to `4.023178`.
+Independent held-out scoring matched validation CE `4.652638`, perplexity
+`104.861273` and BPB `5.369871`. The trained checkpoint generated `"  rc"`.
+The fixture checks every logical block's branch diagnostics, cached/full-prefix
+parity and SafeTensors reload. A separate cancellation fixture compares losses,
+sampled depths, schedule, tensor values and counters through exact resume.
+
+## TinyStories acquisition
+
+The pinned download needs `1,943,728,838` raw bytes and about 2.2 GB for
+acquisition and indexes, before token shards. The default 300 s worker
+deadline includes a final 30 s without new work grants. Payload alone needs
+about 58 Mbit/s over the other 270 s, before parsing or meter waits. These
+are capacity estimates, not measured throughput. Run the pinned acquisition
+only with approved electricity terms and the reconciled project ledger.
+
 ## Commands and limits
 
 - `cargo deny check` (2026-11-30): advisories, bans, licences and sources passed; duplicate-version warnings remain.
 - `rustix` 1 is approved in [ADR-032](adr/032-dependency-governance.md) for safe OS interfaces; it introduces no repository `unsafe`.
-- The `lillm` binary builds end to end. TinyStories download, post-training stages, benchmark and qualification still reject with an explicit reason.
+- Post-training stages, benchmark and qualification still reject with an explicit reason.
 
 ## Electricity
 
 Project spend is **unmeasured/unknown**, not zero. The limit is EUR 15.00 (EUR 12.00 planned, EUR 3.00 locked reserve). No approved tariff, whole-system measurement or bound, attribution policy or run limit is established for physical execution. Fixture (simulated) accounting is refused by production openers by design: any database named `registry.sqlite3` refuses writes until `Ledger::activate_project` completes. CUDA and research results remain unverified.
+
+On Zeus, neither the shell nor systemd supplied `LILLM_HOME`. No LiLLM
+worker unit or state directory was found at the checked paths. The CUDA worker
+now requires the same absolute configured home as the bootstrap wrapper.
+NixOS evaluation confirmed that both units receive the configured home and
+reject a separate `--home` in their extra arguments. CUDA execution remains
+blocked until the original state and its spend and outstanding reservations
+can be identified or reconciled.

@@ -5,6 +5,7 @@
 pub mod checkpoint;
 pub mod config;
 pub mod evaluation;
+pub mod matched_quality;
 pub mod optim;
 pub mod posttrain;
 pub mod pretrain;
