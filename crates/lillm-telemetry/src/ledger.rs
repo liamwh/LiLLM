@@ -1,5 +1,6 @@
 //! Persistent, fail-closed whole-system electricity accounting (ADR-028).
 
+mod bootstrap;
 mod intervals;
 mod storage;
 mod types;
@@ -14,11 +15,13 @@ use uuid::Uuid;
 use crate::{energy::EnergySourceKind, migration::{self, SqlMigration}};
 
 use storage::{append, check_fixture, point_entry, sqlite_u64};
+pub use bootstrap::BootstrapAutonomyStatus;
 pub use types::*;
 
 const MIGRATIONS: &[SqlMigration] = &[
     SqlMigration::new(1, "ledger", "historical_electricity_ledger", include_str!("ledger/rev1.sql")),
     SqlMigration::new(2, "ledger", "revision_2_electricity_budget", include_str!("ledger/rev2.sql")),
+    SqlMigration::new(3, "ledger", "bootstrap_electricity_import", include_str!("ledger/rev3.sql")),
 ];
 
 /// Historical ledger migrations, also used by the shared registry.
@@ -32,30 +35,35 @@ pub fn migrations() -> &'static [SqlMigration] { MIGRATIONS }
 #[derive(Clone)]
 pub struct Ledger {
     pool: SqlitePool,
+    project_database: bool,
 }
 
 impl Ledger {
     /// Opens a persistent ledger and applies its audited policy revisions.
+    /// Writes and budget checks on the canonical `registry.sqlite3` require
+    /// successful [`Self::activate_project`] first.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
-        Self::open_mode(migration::open(path).await?, false).await
+        let path = path.as_ref();
+        let project_database = bootstrap::is_project_database(path);
+        Self::open_mode(migration::open(path).await?, false, project_database).await
     }
 
     /// Creates or reopens a simulation-only database without converting real ledgers.
     pub async fn open_fixture(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
-        Self::open_mode(migration::open(path).await?, true).await
+        Self::open_mode(migration::open(path).await?, true, false).await
     }
 
     /// Creates an isolated, non-fixture in-memory ledger.
     pub async fn open_in_memory() -> Result<Self, LedgerError> {
-        Self::open_mode(migration::open_in_memory().await?, false).await
+        Self::open_mode(migration::open_in_memory().await?, false, false).await
     }
 
     /// Creates an isolated in-memory ledger for simulated sources.
     pub async fn open_fixture_in_memory() -> Result<Self, LedgerError> {
-        Self::open_mode(migration::open_in_memory().await?, true).await
+        Self::open_mode(migration::open_in_memory().await?, true, false).await
     }
 
-    async fn open_mode(pool: SqlitePool, fixture: bool) -> Result<Self, LedgerError> {
+    async fn open_mode(pool: SqlitePool, fixture: bool, project_database: bool) -> Result<Self, LedgerError> {
         if fixture {
             let applied = migration::applied(&pool).await?;
             if !applied.iter().any(|m| m.namespace == "ledger" && m.version >= 2) {
@@ -73,7 +81,9 @@ impl Ledger {
         migration::apply(&pool, migrations()).await?;
         let mut tx = pool.begin().await?;
         let state = storage::status(&mut tx).await?;
-        if fixture && !state.is_fixture { return Err(LedgerError::FixtureIsolation); }
+        if (fixture && !state.is_fixture) || (project_database && state.is_fixture) {
+            return Err(LedgerError::FixtureIsolation);
+        }
         let mixed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM energy_approvals WHERE fixture != ?1)
                  OR EXISTS(SELECT 1 FROM energy_reservations WHERE fixture != ?1)
@@ -81,12 +91,15 @@ impl Ledger {
         ).bind(state.is_fixture).fetch_one(&mut *tx).await?;
         if mixed { return Err(LedgerError::FixtureIsolation); }
         tx.commit().await?;
-        Ok(Self { pool })
+        Ok(Self { pool, project_database })
     }
 
     async fn begin_write(&self) -> Result<(Transaction<'_, Sqlite>, LedgerStatus), LedgerError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let state = storage::status(&mut tx).await?;
+        if self.project_database {
+            bootstrap::require_import(&mut tx).await?;
+        }
         if state.migration_blocked { return Err(LedgerError::MigrationBlocked); }
         Ok((tx, state))
     }
@@ -167,7 +180,9 @@ impl Ledger {
         let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM energy_reservations WHERE job_id = ?1)")
             .bind(request.job_id.to_string()).fetch_one(&mut *tx).await?;
         if duplicate { return Err(LedgerError::DuplicateJob(request.job_id)); }
-        if state.pending_unreconciled != 0 { return Err(LedgerError::PendingReconciliation); }
+        if bootstrap::has_live_pending(&mut tx, state.pending_unreconciled).await? {
+            return Err(LedgerError::PendingReconciliation);
+        }
         if request.max_micro_eur > state.budget_remaining_micro_eur { return Err(LedgerError::InsufficientBudget); }
         let committed = state.charged_micro_eur + state.held_micro_eur + request.max_micro_eur;
         if !approval.terms.allow_reserve && committed > PLANNED_MICRO_EUR { return Err(LedgerError::ExceedsPlanned); }
@@ -210,10 +225,14 @@ impl Ledger {
         if worst_case_micro_eur <= 0 { return Err(LedgerError::Invalid("next step estimate must be positive")); }
         let mut tx = self.pool.begin().await?;
         let state = storage::status(&mut tx).await?;
+        if self.project_database {
+            bootstrap::require_import(&mut tx).await?;
+        }
         let r = storage::reservation(&mut tx, id).await?;
+        let pending = bootstrap::has_live_pending(&mut tx, state.pending_unreconciled).await?;
         check_fixture(&state, r.approval.terms.is_fixture)?;
         tx.commit().await?;
-        Ok(!state.migration_blocked && state.pending_unreconciled == 0 && r.status == types::ReservationStatus::Held
+        Ok(!state.migration_blocked && !pending && r.status == types::ReservationStatus::Held
             && !r.finalized && r.approval.is_active_at(Timestamp::now())
             && worst_case_micro_eur <= r.remaining_micro_eur - r.shutdown_margin_micro_eur)
     }

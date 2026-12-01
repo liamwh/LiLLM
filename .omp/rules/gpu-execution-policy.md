@@ -1,35 +1,27 @@
 ---
-description: GPU execution policy — bounded autonomous CUDA runs go through scripts/gpu-run.sh within the EUR 1.50 development allowance; training, power-limit changes and reserve release need owner approval
-condition: '^(?![\s\S]*(?:gpu-run\.sh|--no-run))[\s\S]*(?:cargo\s+(?:nextest\s+run|run|bench|test)\b[^\n]*(?:--features[= ]\S*cuda|--all-features)|\blillm\s+(?:train|qualify|bench|eval|generate)\b|nvidia-smi\s+(?:-pl|--power-limit|-lgc|--lock-gpu-clocks|-lmc|--lock-memory-clocks|-rgc|-rmc|-pm|-r\b|--gpu-reset))'
+description: Route GPU compute through LiLLM's shared lease and electricity ledger; compile and inspect CUDA without asking
+condition: '(?:\bnvidia-smi\b[^;\n&|]*\s(?:-pl|--power-limit|-lgc|--lock-gpu-clocks|-lmc|--lock-memory-clocks|-rgc|-rmc|-pm|-r\b|--gpu-reset)(?:[=\s]|$)|\bcargo\s+(?:nextest\s+run|run|bench|test)\b(?![^;\n&|]*--no-run\b)[^;\n&|]*(?:--features[=\s]+[^;\n&|]*\bcuda\b|--all-features\b)|\blillm\s+(?:train|qualify|bench|eval|generate)\b)'
 scope: "tool:bash"
+interruptMode: never
 ---
 
-You were about to run GPU compute outside the bounded-autonomy path, or to change
-GPU power/clock settings. Re-plan with the policy below (ADR-028, owner amendment
-2026-11-30), then proceed. You do not need to ask the owner for bounded runs.
+Read [ADR-028](docs/adr/028-energy-budget.md) before starting GPU compute. CUDA
+compilation and read-only inspection do not require approval or the lease.
 
-**Free, no approval, no accounting:** CUDA-enabled compilation (`--features cuda`
-build, check, clippy, `nextest --no-run`) and read-only inspection (`nvidia-smi`
-queries, NVML probes).
-
-**Autonomous, within the EUR 1.50 development allowance:** bounded CUDA correctness
-tests, CPU/GPU parity tests, smoke tests and microbenchmarks. Run them through the
-wrapper, which takes the shared GPU lease, enforces the five-minute limit and books
-a conservative charge in a persistent ledger shared by all agents and restarts:
+Bounded CUDA correctness, parity and smoke tests and microbenchmarks need no
+per-run approval. Use the configured `LILLM_HOME`, shared GPU lease and active
+electricity ledger. Stay within the EUR 1.50 cumulative allowance and five
+minutes per invocation. Bootstrap commands, before SQLx cutover:
 
 ```sh
 scripts/gpu-run.sh --label <what> -- <command>   # --seconds N (max 300)
 scripts/gpu-run.sh --status                      # allowance remaining
 ```
 
-If the wrapper refuses (lease held, allowance exhausted), do not work around it.
-Report the blocker and continue with CPU work.
+If admission refuses, report the blocker and continue on CPU. After cutover,
+use production accounting; do not reopen bootstrap or bypass the lease.
 
-**Owner approval required:** substantial training runs, spend beyond the allowance,
-GPU power-limit or clock changes, and any release of the EUR 3 contingency reserve.
-Do not bypass the wrapper or edit the ledger to fit more runs in.
-
-**Other GPU users:** never interrupt unrelated GPU workloads. The one exception is
-the Strata workload (`strata.service`, `strata-abliterated.service`), which the
-owner permits stopping for LiLLM training. Nextest's `gpu` test group is
-supplementary; it does not replace the lease or the ledger.
+Ask before substantial training, spending beyond the allowance, changing GPU
+power or clocks, or releasing reserve. Only Zeus's two Strata services may
+be gracefully paused for authorised work. Record and restore their prior
+running state; leave other workloads alone.

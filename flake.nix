@@ -36,7 +36,7 @@
           pkgs.pkg-config
           pkgs.git
           pkgs.curl
-        ] ++ lib.optionals isLinux [ pkgs.mold ];
+        ] ++ lib.optionals isLinux [ pkgs.mold pkgs.python3 ];
 
         commonEnv = {
           ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime.so";
@@ -77,7 +77,8 @@
           };
           shellHook = ''
             echo "LiLLM CUDA shell: ${pkgs.cudaPackages.cudatoolkit.version} (toolkit); driver must be provided by the host"
-            echo "  build/test: cargo nextest run -p lillm-core --features cuda"
+            echo "  compile only: cargo nextest run -p lillm-core --features cuda --no-run"
+            echo "  bounded GPU execution: scripts/gpu-run.sh (see ADR-028)"
           '';
         };
       in

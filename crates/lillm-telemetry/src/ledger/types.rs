@@ -310,13 +310,13 @@ pub struct LedgerStatus {
     pub planned_micro_eur: i64,
     /// Sum of net booked interval and manual charges.
     pub charged_micro_eur: i64,
-    /// Sum of unspent open reservations, including those held for reconciliation.
+    /// Sum of open production reservations and permanent bootstrap holds.
     pub held_micro_eur: i64,
     /// Reserve still locked by the owner.
     pub locked_reserve_micro_eur: i64,
     /// Unheld, unlocked amount within the cap.
     pub budget_remaining_micro_eur: i64,
-    /// Number of jobs with outstanding accounting gaps.
+    /// Number of unresolved production gaps and permanent bootstrap holds.
     pub pending_unreconciled: u64,
     /// Current ledger policy revision.
     pub revision: u32,
@@ -434,6 +434,38 @@ pub enum LedgerError {
     /// State cannot be preserved under the revised budget.
     #[error("budget migration is blocked by inconsistent historical state")]
     MigrationBlocked,
+    /// I/O on a canonical bootstrap, registry or lease path failed.
+    #[error("cannot access {path}: {source}")]
+    BootstrapIo {
+        /// Filesystem path involved in cutover.
+        path: std::path::PathBuf,
+        /// Underlying filesystem error.
+        source: std::io::Error,
+    },
+    /// A cooperating process already holds the GPU flock.
+    #[error("GPU lease is busy; cannot activate production accounting")]
+    BootstrapLeaseBusy,
+    /// A prior bootstrap run has not been proved stopped.
+    #[error("bootstrap-energy.active exists; resolve the managed run before cutover")]
+    BootstrapStillActive,
+    /// The frozen bootstrap snapshot differs from the original cutover input.
+    #[error("bootstrap history differs from the frozen cutover snapshot")]
+    BootstrapChanged,
+    /// The SQLite database bound to the permanent retirement marker is unavailable.
+    #[error("retired bootstrap home requires its original registry.sqlite3")]
+    BootstrapRegistryChanged,
+    /// A TSV record is torn or violates bootstrap accounting rules.
+    #[error("invalid bootstrap history at TSV line {line}")]
+    BootstrapInvalid {
+        /// First offending line, starting at one.
+        line: usize,
+    },
+    /// The legacy balance does not fit under the current global cap.
+    #[error("bootstrap charges and holds exceed the remaining global budget")]
+    BootstrapExceedsBudget,
+    /// Accounting is not active in the canonical production database.
+    #[error("canonical ledger is not active; complete the bootstrap cutover first")]
+    BootstrapNotImported,
     /// Persisted state violates the budget invariant.
     #[error("inconsistent ledger balances")]
     CorruptState,

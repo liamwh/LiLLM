@@ -16,7 +16,7 @@ LiLLM explores the complete lifecycle: data preparation, byte-level BPE, transfo
 - Prefer transparent mathematics and independent correctness tests before optimising.
 - Train from random initialisation; pin data, dependencies and experiment provenance.
 - Compare research ideas under matched energy and tuning budgets, not merely equal tokens.
-- Stop before the project-wide €15 limit; planned expenditure €12, locked contingency €3. Agents may spend up to €1.50 of the planned amount on bounded GPU development tests (ADR-028); all other spend needs owner approval.
+- Electricity cap: EUR 15 total, EUR 12 planned, EUR 3 locked reserve. The planned amount includes EUR 1.50 for autonomous GPU development. See [ADR-028](docs/adr/028-energy-budget.md) for admission, accounting and owner approvals.
 
 ## Architecture
 
@@ -72,7 +72,23 @@ Extract the archive, enter `lillm/` and initialise Git if desired:
 git init
 ```
 
-Read the [ADR register](docs/adr/README.md) and [research bibliography](docs/research/README.md). The Cargo manifests describe an empty, dependency-free library workspace; source files are explicit placeholders, not functional implementations. Frontend package metadata is deliberately minimal. The agent will select and pin compatible dependencies and generate lockfiles and the Nix flake during implementation. Do not start a GPU job from this scaffold.
+Read the [ADR register](docs/adr/README.md) and [research bibliography](docs/research/README.md). Use `nix develop` for CPU development and `nix develop .#cuda` for the CUDA toolchain.
+
+### GPU development on Zeus
+
+Compile with CUDA or inspect capabilities without approval. Use the same
+configured `LILLM_HOME` as the worker for GPU tests. Before SQLx cutover,
+`scripts/gpu-run.sh --status` shows the bootstrap allowance and
+`scripts/gpu-run.sh --label cuda-smoke -- COMMAND` runs a bounded test under the
+shared lease. Use `--pause-strata` only when an authorised run needs the
+device freed. Once the production worker is ready, run
+`cargo run -p lillm-cli --bin lillm-activate-energy-ledger` with that same
+`LILLM_HOME`. Activation imports history and retires bootstrap permanently.
+
+Only Zeus's Strata services may be gracefully paused for authorised LiLLM GPU
+work. Restore previously running services after success, failure or
+cancellation. See the [qualification report](docs/research/framework-qualification.md)
+before running a CUDA test.
 
 ## Development tooling
 
