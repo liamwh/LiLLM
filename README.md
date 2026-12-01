@@ -6,7 +6,10 @@ An educational language model laboratory, built from random weights in Rust on o
 
 LiLLM explores the complete lifecycle: data preparation, byte-level BPE, transformer mathematics, pre-training, optimisation, evaluation, post-training, quantisation, generation and interpretability. The aim is understanding, not a production assistant or competitive benchmark score.
 
-> Repository status: **bootstrap only**. All 30 architectural decisions have been accepted; no model, trainer, web application, benchmark or budget enforcement is implemented yet. No training has been run. The implementation specification will be supplied separately.
+> The CPU worker has run the random-init training pipeline, checkpoint restart,
+> held-out evaluation and model exports on local fixtures. Studio, physical
+> electricity accounting and CUDA training are not yet verified. See the
+> [acceptance matrix](docs/implementation-status.md) for what has actually run.
 
 ## Design principles
 
@@ -56,7 +59,7 @@ The web server and worker are separate lifecycle boundaries. Model architecture 
 | `docs/research` | [Research and official references](docs/research/README.md) |
 | `docs/learning` | Future executable learning guide |
 | `tests` | Cross-crate and end-to-end testing placeholders |
-| `nix` | Future Nix flake and service configuration notes |
+| `nix` | [Development shells, Linux backend package and NixOS services](nix/README.md) |
 
 ## Research direction
 

@@ -83,6 +83,30 @@
           '';
         };
 
+        # The supervised CLI uses Linux process and lease primitives. Studio is
+        # a separately built static directory supplied to `lillm serve`.
+        backend = pkgs.rustPlatform.buildRustPackage {
+          pname = "lillm";
+          version = "0.1.0";
+          src = self;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "lillm-cli" ];
+          env.SQLX_OFFLINE = "true";
+          nativeBuildInputs = [ pkgs.makeWrapper pkgs.pkg-config ];
+          # Worker and export verification are run explicitly with nextest.
+          doCheck = false;
+          postFixup = ''
+            wrapProgram "$out/bin/lillm" \
+              --set-default ORT_DYLIB_PATH "${commonEnv.ORT_DYLIB_PATH}" \
+              --set-default LILLM_LLAMA_CPP_BIN "${commonEnv.LILLM_LLAMA_CPP_BIN}"
+          '';
+          meta = {
+            mainProgram = "lillm";
+            license = lib.licenses.asl20;
+            platforms = lib.platforms.linux;
+          };
+        };
+
         # CUDA shell for the RTX 3090 (Ampere, sm_86). The NVIDIA driver is NOT
         # provided by this shell and is never replaced: it must already be installed
         # on the host (NixOS `hardware.nvidia` or the vendor driver). CubeCL loads
@@ -110,6 +134,8 @@
           default = cpuShell;
           cpu = cpuShell;
         } // lib.optionalAttrs isLinux { cuda = cudaShell; };
+      } // lib.optionalAttrs isLinux {
+        packages.default = backend;
       })
     // {
       # NixOS service units for the control plane and the independent worker are

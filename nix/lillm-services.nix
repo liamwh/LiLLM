@@ -19,7 +19,7 @@ in
     package = mkOption {
       type = types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      description = "The lillm package providing the `lillm` binary and the static Studio assets.";
+      description = "The package providing the `lillm` binary. The default package supports CPU jobs.";
     };
     user = mkOption {
       type = types.str;

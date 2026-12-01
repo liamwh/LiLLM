@@ -1,9 +1,9 @@
 # Nix environment
 
-The flake (`flake.nix`, locked in `flake.lock`) provides a CPU development shell, a
-separately selectable Linux CUDA shell and a NixOS module for the supervised control
-plane and worker. Nothing here replaces the host NVIDIA driver or changes NixOS
-configuration automatically.
+The flake (`flake.nix`, locked in `flake.lock`) provides CPU and Linux CUDA
+development shells, a Linux CPU backend package, and a NixOS module for the
+supervised control plane and worker. Nothing here changes the host driver or
+NixOS configuration automatically.
 
 ```sh
 nix develop                 # CPU shell: rustc 1.99.1, cargo, clippy, rustfmt, cargo-nextest, bun,
@@ -11,6 +11,11 @@ nix develop                 # CPU shell: rustc 1.99.1, cargo, clippy, rustfmt, c
 nix develop .#cuda          # Linux only: adds cudaPackages cudatoolkit / nvrtc / cudart
 nix develop -c cargo nextest run -p lillm-core
 ```
+
+`nix build` builds the Linux CPU backend. `result/bin/lillm` runs the CLI,
+HTTP server and worker, and the same output contains the ledger cutover tool.
+The backend package does not contain Studio. Pass a separately built static
+directory to `lillm serve --studio /path/to/build`.
 
 Pinned inputs (see `flake.lock`): nixpkgs `e713fda5ec9fad59317d86214b1ee646a11896ea`
 (2026-11-29), `flake-utils` `cd489559845d81f673a12885576016c65cbe9363`.
@@ -34,9 +39,9 @@ exceed what the driver supports. Installing or upgrading the driver is an owner 
 
 ## CPU-only macOS
 
-`nix develop` evaluates for `aarch64-darwin` and `x86_64-darwin`; the CUDA shell is not
-offered there. The Rust workspace builds with the Burn flex CPU backend. The
-`nvml` feature must stay off (no NVIDIA driver).
+The CPU development shell evaluates for `aarch64-darwin` and `x86_64-darwin`.
+The supervised CLI and the worker package are Linux-only. The `nvml` feature
+requires an NVIDIA driver.
 
 ## Services (NixOS)
 
@@ -50,6 +55,11 @@ services.lillm = {
   bind = "127.0.0.1:8080";
 };
 ```
+
+The module uses the Linux CPU package by default. To serve a separate Studio
+build, set `extraServerArgs = [ "--studio" "/path/to/build" ];`. `home` must
+name this project's existing accounting state; enabling the units does not
+reconcile electricity history or authorise new physical work.
 
 - `lillm-server.service`: `lillm serve --bind 127.0.0.1:8080` — may restart freely.
 - `lillm-worker.service`: `lillm worker` — owns every budgeted job and the GPU lock;
