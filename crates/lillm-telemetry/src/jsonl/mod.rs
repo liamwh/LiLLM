@@ -483,6 +483,31 @@ impl JsonlLog {
         payload: &impl Serialize,
         clock: &impl Clock,
     ) -> Result<EventEnvelope<serde_json::Value>, JsonlError> {
+        self.append_line(kind, payload, clock, false, |_| ())
+            .map(|(event, ())| event)
+    }
+
+    /// Append and sync an event regardless of flush policy. The digest covers
+    /// the exact canonical line including its newline, without reserialising it.
+    pub fn append_durable_with_digest(
+        &mut self,
+        kind: EventKind,
+        payload: &impl Serialize,
+        clock: &impl Clock,
+    ) -> Result<(RawEvent, [u8; 32]), JsonlError> {
+        self.append_line(kind, payload, clock, true, |line| {
+            Sha256::digest(line).into()
+        })
+    }
+
+    fn append_line<T>(
+        &mut self,
+        kind: EventKind,
+        payload: &impl Serialize,
+        clock: &impl Clock,
+        sync: bool,
+        proof: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(RawEvent, T), JsonlError> {
         if self.poisoned {
             return Err(JsonlError::Poisoned {
                 path: self.path.clone(),
@@ -516,21 +541,22 @@ impl JsonlLog {
         }
         self.last_sequence = sequence;
         self.unflushed += 1;
-        let due = match self.policy {
-            FlushPolicy::EveryWrite => true,
-            FlushPolicy::EveryN(n) => self.unflushed >= n.max(1),
-            FlushPolicy::EveryMs(ms) => match self.last_flush_elapsed_ms {
-                None => {
-                    self.last_flush_elapsed_ms = Some(elapsed_ms);
-                    false
-                }
-                Some(last) => elapsed_ms.saturating_sub(last) >= ms,
-            },
-        };
+        let due = sync
+            || match self.policy {
+                FlushPolicy::EveryWrite => true,
+                FlushPolicy::EveryN(n) => self.unflushed >= n.max(1),
+                FlushPolicy::EveryMs(ms) => match self.last_flush_elapsed_ms {
+                    None => {
+                        self.last_flush_elapsed_ms = Some(elapsed_ms);
+                        false
+                    }
+                    Some(last) => elapsed_ms.saturating_sub(last) >= ms,
+                },
+            };
         if due {
             self.flush_at(Some(elapsed_ms))?;
         }
-        Ok(envelope)
+        Ok((envelope, proof(&line)))
     }
 
     /// Replaces the flush policy (applies from the next append).
@@ -753,6 +779,21 @@ pub fn visit_checkpoint_prefix(
     captured_len: u64,
     mut visit: impl FnMut(RawEvent),
 ) -> Result<[u8; 32], JsonlError> {
+    visit_checkpoint_prefix_hashed(file, path, stream, watermark, captured_len, |event, _| {
+        visit(event)
+    })
+}
+
+/// Like [`visit_checkpoint_prefix`], with the exact source line including its
+/// newline delivered to the visitor. The bytes are borrowed for this call only.
+pub fn visit_checkpoint_prefix_hashed(
+    file: File,
+    path: &Path,
+    stream: StreamId,
+    watermark: u64,
+    captured_len: u64,
+    mut visit: impl FnMut(RawEvent, &[u8]),
+) -> Result<[u8; 32], JsonlError> {
     let mut snapshot = ExportSnapshot::capture(file, path, stream, captured_len, &mut || false)?;
     if watermark > snapshot.scan.last_sequence {
         return Err(JsonlError::SequenceBeyondWatermark {
@@ -768,7 +809,7 @@ pub fn visit_checkpoint_prefix(
             prefix = Some(records.digest.clone().finalize().into());
         }
         if event.sequence <= watermark {
-            visit(event);
+            visit(event, &records.buf);
         }
     }
     prefix.ok_or_else(|| {
@@ -1377,6 +1418,55 @@ mod tests {
         assert_eq!(parsed[1].payload, second.payload);
         assert!(lines[0].contains("\"kind\":\"lifecycle\""));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn durable_line_digest_matches_checkpoint_visitor_under_buffered_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = test_stream(1, StreamKind::Metrics);
+        let (mut log, _) = open_log(dir.path(), &stream);
+        let clock = ManualClock::new(test_start());
+        log.set_flush_policy(FlushPolicy::EveryN(100));
+        let (event, expected) = log
+            .append_durable_with_digest(EventKind::TrainStep, &train_step_fixture(9), &clock)
+            .unwrap();
+        assert_eq!(
+            log.watermark(),
+            event.sequence,
+            "receipt event must be durable before its ACK"
+        );
+        let prefix_bytes = read_bytes(log.path());
+        assert_eq!(
+            expected,
+            <[u8; 32]>::from(Sha256::digest(&prefix_bytes)),
+            "hash exact bytes including the newline"
+        );
+        log.append(EventKind::TrainStep, &train_step_fixture(10), &clock)
+            .unwrap();
+        log.flush().unwrap();
+        let file = File::open(log.path()).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut visited = Vec::new();
+        let actual = visit_checkpoint_prefix_hashed(
+            file,
+            log.path(),
+            stream,
+            event.sequence,
+            len,
+            |event, line| {
+                visited.push((event.sequence, <[u8; 32]>::from(Sha256::digest(line))));
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            actual, expected,
+            "later appended records must not change a pinned digest"
+        );
+        assert_eq!(
+            visited,
+            [(event.sequence, expected)],
+            "no unpinned line may enter the receipt join"
+        );
     }
 
     #[test]
