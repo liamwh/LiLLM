@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::optim::GradientsParams;
@@ -6,9 +7,10 @@ use burn::prelude::Tensor;
 use burn::tensor::{DType, TensorData};
 use lillm_core::model::{Model, lora::LoraAdapters};
 use lillm_core::units::ParamCount;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+use crate::checkpoint::{self, Manifest, Metadata, PendingCheckpoint, Stage};
 use crate::config::Sha256Digest;
 use crate::optim::{Assignment, Group, GroupedOptimizer};
 
@@ -85,6 +87,15 @@ pub struct LoraTrainer {
     adapters: LoraAdapters,
     optimizer: GroupedOptimizer,
     optimisation: StageOptimisation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NativeAdapterState<S> {
+    base_checkpoint: Sha256Digest,
+    base_weights: Sha256Digest,
+    adapter: LoraConfig,
+    trainer: S,
 }
 
 impl LoraTrainer {
@@ -207,7 +218,7 @@ impl LoraTrainer {
 
     /// One scheduled AdamW update using the same response-only NLL as full SFT.
     pub fn step(&mut self, batch: &ResponseBatch, rate: f64) -> Result<SftStep, PosttrainError> {
-        let loss = ce(self.logits(batch)?, batch)?;
+        let loss = self.response_objective(batch)?;
         let [mean] = read_metrics([loss.loss])?;
         let grads = GradientsParams::from_grads(loss.sum_nll.backward(), &self.adapters);
         let (next, update) = self.optimizer.step(
@@ -223,6 +234,75 @@ impl LoraTrainer {
             response_tokens: loss.n_valid,
             update,
         })
+    }
+
+    /// Masked response-only cross-entropy on the unmerged decoder.
+    pub fn response_objective(
+        &self,
+        batch: &ResponseBatch,
+    ) -> Result<lillm_core::loss::CeOutput, PosttrainError> {
+        ce(self.logits(batch)?, batch)
+    }
+
+    /// Restore native factors and their AdamW moments onto this exact frozen
+    /// base. The separately published merged decoder never enters training.
+    pub fn restore_native<S: DeserializeOwned>(
+        mut self,
+        path: &Path,
+    ) -> Result<(Self, S, Manifest), PosttrainError> {
+        let device = self.base.device();
+        let manifest = checkpoint::verify(path)?;
+        if manifest.metadata.stage != Stage::Lora || &manifest.metadata.model != self.base.config()
+        {
+            return Err(PosttrainError::Artefact(
+                "checkpoint is not a compatible LoRA state",
+            ));
+        }
+        let state: NativeAdapterState<S> = checkpoint::read_state(path)?;
+        if state.base_checkpoint != self.base_checkpoint
+            || state.base_weights != self.base_weights
+            || &state.adapter != self.adapters.config()
+        {
+            return Err(PosttrainError::Artefact(
+                "native factors require their exact base and target mapping",
+            ));
+        }
+        let adapters = checkpoint::restore_adapter(path, self.adapters, &manifest)?;
+        let assignments = self
+            .optimizer
+            .membership()
+            .iter()
+            .map(|m| m.assignment.clone());
+        let mut optimizer =
+            GroupedOptimizer::new(&adapters, self.optimisation.optimizer(), assignments)?;
+        checkpoint::restore_optimizer(path, &device, &mut optimizer, &manifest)?;
+        self.adapters = adapters;
+        self.optimizer = optimizer;
+        Ok((self, state.trainer, manifest))
+    }
+
+    /// Stage a merged decoder for inference and independent factors plus
+    /// optimiser state for exact resume against the unmodified base.
+    pub fn stage_checkpoint<S: Serialize>(
+        &self,
+        root: &Path,
+        metadata: Metadata,
+        state: &S,
+    ) -> Result<PendingCheckpoint, PosttrainError> {
+        let state = NativeAdapterState {
+            base_checkpoint: self.base_checkpoint,
+            base_weights: self.base_weights,
+            adapter: self.adapters.config().clone(),
+            trainer: state,
+        };
+        Ok(checkpoint::stage_lora(
+            root,
+            metadata,
+            &self.merged()?,
+            &self.adapters,
+            &self.optimizer,
+            &state,
+        )?)
     }
 
     /// A normal, non-autodiff decoder with `W + (alpha/r) B A` in its weights.

@@ -1,5 +1,4 @@
-//! The `lillm.events.v1` Arrow schema: column layout, row encoding and
-//! decoding, and the Parquet writer properties.
+//! Versioned Arrow schemas for event rows and Parquet writer properties.
 //!
 //! Column order: eight identity columns (`run_id`, `attempt_id`, `stream`,
 //! `sequence`, `timestamp`, `elapsed_ms`, `kind`, `schema_version`), then the
@@ -31,7 +30,9 @@ use crate::events::{
 };
 
 /// Name of the Arrow schema, also stored as schema metadata.
-pub const SCHEMA_NAME: &str = "lillm.events.v1";
+pub const SCHEMA_NAME: &str = "lillm.events.v2";
+const LEGACY_SCHEMA_NAME: &str = "lillm.events.v1";
+const LEGACY_METRIC_COUNT: usize = 34;
 
 /// Identity column names in order.
 pub const IDENTITY_COLUMNS: [&str; 8] = [
@@ -48,9 +49,6 @@ pub const IDENTITY_COLUMNS: [&str; 8] = [
 /// Total number of columns.
 pub const COLUMN_COUNT: usize = IDENTITY_COLUMNS.len() + METRIC_COLUMNS.len() + 1;
 
-/// Index of the `payload_json` column.
-pub const PAYLOAD_JSON_INDEX: usize = COLUMN_COUNT - 1;
-
 fn arrow_type(ty: MetricType) -> DataType {
     match ty {
         MetricType::UInt16 => DataType::UInt16,
@@ -64,6 +62,21 @@ fn arrow_type(ty: MetricType) -> DataType {
 
 /// The versioned Arrow schema.
 pub fn arrow_schema() -> SchemaRef {
+    event_schema(SCHEMA_NAME, METRIC_COLUMNS)
+}
+
+pub(super) fn schema_by_name(name: &str) -> Option<SchemaRef> {
+    match name {
+        SCHEMA_NAME => Some(arrow_schema()),
+        LEGACY_SCHEMA_NAME => Some(event_schema(
+            LEGACY_SCHEMA_NAME,
+            &METRIC_COLUMNS[..LEGACY_METRIC_COUNT],
+        )),
+        _ => None,
+    }
+}
+
+fn event_schema(name: &str, metrics: &[crate::events::MetricColumn]) -> SchemaRef {
     let mut fields = vec![
         Field::new("run_id", DataType::Utf8, false),
         Field::new("attempt_id", DataType::Utf8, false),
@@ -74,16 +87,16 @@ pub fn arrow_schema() -> SchemaRef {
         Field::new("kind", DataType::Utf8, false),
         Field::new("schema_version", DataType::UInt16, false),
     ];
-    for column in METRIC_COLUMNS {
+    for column in metrics {
         fields.push(Field::new(column.name, arrow_type(column.ty), true));
     }
     fields.push(Field::new(PAYLOAD_JSON_COLUMN, DataType::Utf8, false));
-    let metadata = HashMap::from([("lillm.schema".to_owned(), SCHEMA_NAME.to_owned())]);
+    let metadata = HashMap::from([("lillm.schema".to_owned(), name.to_owned())]);
     Arc::new(Schema::new(fields).with_metadata(metadata))
 }
 
 /// Plain-JSON description of the schema stored in the export manifest:
-/// `{"name": "lillm.events.v1", "fields": [{"name", "type", "nullable"}…]}`.
+/// `{"name": "lillm.events.v2", "fields": [{"name", "type", "nullable"}…]}`.
 pub fn arrow_schema_json() -> serde_json::Value {
     let schema = arrow_schema();
     let fields: Vec<serde_json::Value> = schema
@@ -205,16 +218,22 @@ impl Row {
     }
 }
 
-/// Decodes row `i` of a record batch that has the `lillm.events.v1` schema.
+/// Decodes row `i` of a supported LiLLM event record batch.
 pub fn row_at(batch: &RecordBatch, i: usize) -> Result<Row, ParquetError> {
     let decode = |reason: String| ParquetError::Decode { reason };
     let columns = batch.columns();
-    if columns.len() != COLUMN_COUNT {
+    let metric_count = if columns.len() == COLUMN_COUNT {
+        METRIC_COLUMNS.len()
+    } else if columns.len() == IDENTITY_COLUMNS.len() + LEGACY_METRIC_COUNT + 1 {
+        // Arrow record batches need not retain file-level metadata. The
+        // readback path checks the exact version marker and schema first.
+        LEGACY_METRIC_COUNT
+    } else {
         return Err(decode(format!(
-            "expected {COLUMN_COUNT} columns, found {}",
+            "unsupported LiLLM column count {}",
             columns.len()
         )));
-    }
+    };
     let text = |col: usize| -> Result<String, ParquetError> {
         columns[col]
             .as_string_opt::<i32>()
@@ -234,11 +253,11 @@ pub fn row_at(batch: &RecordBatch, i: usize) -> Result<Row, ParquetError> {
         .filter(|a| !a.is_null(i))
         .map(|a| a.value(i))
         .ok_or_else(|| decode("schema_version column is not a non-null UInt16 array".to_owned()))?;
-    let metrics = METRIC_COLUMNS
-        .iter()
-        .enumerate()
-        .map(|(j, _)| metric_at(&columns[IDENTITY_COLUMNS.len() + j], i))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut metrics = Vec::with_capacity(METRIC_COLUMNS.len());
+    for array in &columns[IDENTITY_COLUMNS.len()..IDENTITY_COLUMNS.len() + metric_count] {
+        metrics.push(metric_at(array, i)?);
+    }
+    metrics.resize(METRIC_COLUMNS.len(), None);
     Ok(Row {
         run_id: text(0)?,
         attempt_id: text(1)?,
@@ -249,7 +268,7 @@ pub fn row_at(batch: &RecordBatch, i: usize) -> Result<Row, ParquetError> {
         kind: text(6)?,
         schema_version,
         metrics,
-        payload_json: text(PAYLOAD_JSON_INDEX)?,
+        payload_json: text(IDENTITY_COLUMNS.len() + metric_count)?,
     })
 }
 

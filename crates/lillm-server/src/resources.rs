@@ -4,7 +4,9 @@ use std::path::Path;
 use axum::Json;
 use axum::extract::State;
 use lillm_core::config::{Family, ModelConfig};
-use lillm_core::registry::{count_unique_parameters, parameter_layout};
+use lillm_core::registry::{
+    NgramCost, count_trainable_parameters, count_unique_parameters, ngram_cost, parameter_layout,
+};
 use lillm_data::dataset::{CorpusManifest, Split, sample_split};
 use lillm_data::tokenizer::BpeTokenizer;
 use lillm_inference::capability::{ExportTarget, GgufPrecision, preflight};
@@ -30,6 +32,8 @@ pub(crate) struct ModelInspection {
     digest: String,
     family: String,
     parameter_count: u64,
+    trainable_parameter_count: u64,
+    ngram_cost: Option<NgramCostView>,
     context_tokens: usize,
     physical_layers: u32,
     max_inference_loops: Option<u32>,
@@ -43,6 +47,33 @@ struct TensorShape {
     shape: Vec<usize>,
     parameter_count: u64,
     aliases: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct NgramCostView {
+    table_parameters: u64,
+    reserved_parameters: u64,
+    projection_parameters: u64,
+    weight_bytes_fp32: u64,
+    adamw_table_state_bytes_fp32: u64,
+    adamw_state_bytes_fp32: u64,
+    hybrid_state_bytes_fp32: u64,
+    embedding_read_bytes_fp32_per_token: u64,
+}
+
+impl From<NgramCost> for NgramCostView {
+    fn from(cost: NgramCost) -> Self {
+        Self {
+            table_parameters: cost.table_parameters.get(),
+            reserved_parameters: cost.reserved_parameters.get(),
+            projection_parameters: cost.projection_parameters.get(),
+            weight_bytes_fp32: cost.weight_bytes_fp32,
+            adamw_table_state_bytes_fp32: cost.adamw_table_state_bytes_fp32,
+            adamw_state_bytes_fp32: cost.adamw_state_bytes_fp32,
+            hybrid_state_bytes_fp32: cost.hybrid_state_bytes_fp32,
+            embedding_read_bytes_fp32_per_token: cost.embedding_read_bytes_fp32_per_token,
+        }
+    }
 }
 
 fn inspect(config: ModelConfig) -> ApiResult<Json<ModelInspection>> {
@@ -78,6 +109,12 @@ fn inspect(config: ModelConfig) -> ApiResult<Json<ModelInspection>> {
         parameter_count: count_unique_parameters(&config)
             .map_err(ApiError::internal)?
             .get(),
+        trainable_parameter_count: count_trainable_parameters(&config)
+            .map_err(ApiError::internal)?
+            .get(),
+        ngram_cost: ngram_cost(&config)
+            .map_err(ApiError::internal)?
+            .map(NgramCostView::from),
         context_tokens: shape.context_length,
         physical_layers: shape.n_layers,
         max_inference_loops: config.recurrence().map(|config| config.max_inference_loops),

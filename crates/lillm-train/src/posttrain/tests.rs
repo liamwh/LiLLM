@@ -211,6 +211,70 @@ fn full_sft_masks_label_gradients_and_updates_model() {
     );
 }
 
+#[test]
+fn full_sft_native_resume_restores_adamw_and_rejects_another_recipe() {
+    use lillm_core::units::OptimizerStep;
+    use uuid::Uuid;
+
+    use crate::checkpoint::{CheckpointKind, Lineage, Metadata};
+    use crate::config::{DataIdentity, Precision};
+
+    let device = Device::flex().autodiff();
+    let base = model(9, 1, &device);
+    let config = optimiser();
+    let batch = one_batch(&device);
+    let mut continuous = FullTrainer::new(base.clone(), config).unwrap();
+    continuous.sft_step(&batch, 0.5).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let metadata = Metadata {
+        stage: Stage::Sft,
+        kind: CheckpointKind::Periodic,
+        lineage: Lineage {
+            run_id: Uuid::now_v7(),
+            job_id: Uuid::now_v7(),
+            attempt: 1,
+            parent: None,
+        },
+        model: base.config().clone(),
+        recipe_digest: Sha256Digest::of(b"fixed test recipe"),
+        data: DataIdentity {
+            dataset: Sha256Digest::of(b"fixed test data"),
+            tokenizer: Sha256Digest::of(b"fixed test tokenizer"),
+        },
+        precision: Precision::F32,
+        step: OptimizerStep::new(1),
+    };
+    let saved = checkpoint::stage_model(
+        root.path(),
+        metadata,
+        continuous.model(),
+        continuous.optimizer(),
+        &1_u64,
+    )
+    .unwrap()
+    .publish()
+    .unwrap();
+    let (mut resumed, _, _) =
+        FullTrainer::restore_native::<u64>(&saved.path, base.clone(), config).unwrap();
+    let expected = continuous.sft_step(&batch, 0.75).unwrap();
+    let actual = resumed.sft_step(&batch, 0.75).unwrap();
+    assert_eq!(
+        expected.update.update_l2, actual.update.update_l2,
+        "resume keeps AdamW moments"
+    );
+    assert_eq!(
+        model_fingerprint(continuous.model()).unwrap(),
+        model_fingerprint(resumed.model()).unwrap(),
+        "the next update after native restore is bitwise identical"
+    );
+    let mut incompatible = config;
+    incompatible.adamw.beta2 = 0.99;
+    assert!(
+        FullTrainer::restore_native::<u64>(&saved.path, base, incompatible).is_err(),
+        "resume cannot use differently configured AdamW state"
+    );
+}
+
 #[derive(Default)]
 struct Tracked(bool);
 impl ModuleVisitor for Tracked {

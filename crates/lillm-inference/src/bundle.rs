@@ -12,7 +12,7 @@ use burn::prelude::{Device, Tensor};
 use burn::tensor::{DType, TensorData};
 use lillm_core::config::ModelConfig;
 use lillm_core::model::{InitConfig, Model};
-use lillm_core::registry::{ParamSpec, count_unique_parameters, parameter_layout};
+use lillm_core::registry::{ParamKind, ParamSpec, count_unique_parameters, parameter_layout};
 use lillm_core::units::OptimizerStep;
 use lillm_data::tokenizer::{BpeTokenizer, SpecialToken};
 use safetensors::tensor::{self, Dtype, SafeTensors, TensorView, View};
@@ -441,6 +441,14 @@ fn validate_weights<'a>(
         {
             return Err(invalid(format!(
                 "invalid dtype, shape or finite values for {}",
+                spec.name
+            )));
+        }
+        if spec.kind == ParamKind::NgramTable
+            && floats(&tensor).take(spec.shape[1]).any(|x| x != 0.0)
+        {
+            return Err(invalid(format!(
+                "reserved row zero must be zero in {}",
                 spec.name
             )));
         }

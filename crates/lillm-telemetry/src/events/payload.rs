@@ -96,6 +96,56 @@ pub struct ResidualLayerDiagnostics {
     pub mlp: Vec<ResidualBranchDiagnostics>,
 }
 
+/// Stable hash algorithm recorded in hashed-memory diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NgramHashKind {
+    /// Fixed-width 64-bit FNV-1a.
+    Fnv1a64,
+}
+
+/// Access counts for one order within a bounded training sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NgramOrderDiagnostics {
+    /// Bigram or trigram.
+    pub order: u8,
+    /// Usable buckets, excluding row zero.
+    pub buckets: u32,
+    /// Number of valid lookups, including repeated keys.
+    pub valid_hits: u64,
+    /// Slots masked because of padding, a boundary or short history.
+    pub masked_hits: u64,
+    /// Distinct valid n-gram keys, excluding repetitions.
+    pub distinct_ngrams: u64,
+    /// Number of nonzero buckets accessed.
+    pub occupied_buckets: u64,
+    /// Distinct keys minus occupied buckets.
+    pub collision_keys: u64,
+    /// Nonzero bucket ID and access count, ordered by bucket.
+    pub bucket_hits: Vec<(u32, u64)>,
+}
+
+/// Hash settings and a bounded sample. This event stores no token sequences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NgramDiagnosticsPayload {
+    /// Stable hash algorithm.
+    pub hash_algorithm: NgramHashKind,
+    /// Version of byte framing and bucket mapping.
+    pub hash_version: u32,
+    /// Fixed seed of the hash.
+    pub seed: u64,
+    /// Width of one table row.
+    pub width: usize,
+    /// Maximum sampled input positions.
+    pub sample_limit: usize,
+    /// Actual positions sampled, including padding.
+    pub sampled_positions: usize,
+    /// Each enabled order in concatenation order.
+    pub orders: Vec<NgramOrderDiagnostics>,
+}
+
 /// Sampled activation telemetry. Legacy writers may omit these fields and
 /// keep any other diagnostics in the event's lossless payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -108,6 +158,8 @@ pub struct ActivationSummaryPayload {
     pub gate_summaries: Option<Vec<GateLayerDiagnostics>>,
     /// Residual read/write statistics, absent for standard residuals or old runs.
     pub residual_gate_summaries: Option<Vec<ResidualLayerDiagnostics>>,
+    /// Bounded hashed-memory traffic and collision counts, absent when disabled.
+    pub ngram: Option<NgramDiagnosticsPayload>,
 }
 
 /// Checkpoint lineage of a resumed attempt.
@@ -234,6 +286,34 @@ pub struct TrainAggregatePayload {
     pub clipped_steps: u64,
 }
 
+/// Denominator policy for a digest of raw bytes actually scored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByteCoveragePolicy {
+    /// Ordered, loss-selected natural target bytes. Synthetic controls are excluded.
+    ScoredNaturalTargetsV1,
+}
+
+/// Proof of the exact raw byte coverage of one held-out observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawEvaluationCoverage {
+    /// SHA-256 of the policy domain, immutable split identity and scored bytes.
+    pub sha256: String,
+    /// Policy applied to the held-out target stream.
+    pub policy: ByteCoveragePolicy,
+}
+
+/// Cumulative committed training work at an in-run validation observation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationTrainingProgress {
+    /// Cumulative valid loss-bearing training tokens, excluding rolled-back work.
+    pub valid_tokens: u64,
+    /// Estimated model forward/backward FLOPs at the actual packed dimensions.
+    pub estimated_model_flops: f64,
+}
+
 /// Evaluation on one split at a given step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidationPayload {
@@ -245,12 +325,16 @@ pub struct ValidationPayload {
     pub ce_nats: f64,
     /// `exp(ce_nats)`; `None` when it overflows or is undefined.
     pub perplexity: Option<f64>,
-    /// Bits per byte of raw text, `ce_nats × n_valid_tokens / (ln 2 × raw_bytes)`.
+    /// Natural target NLL divided by `ln 2 × raw_bytes`, excluding synthetic controls.
     pub bpb: Option<f64>,
     /// Tokens that contribute to the loss.
     pub n_valid_tokens: u64,
     /// Raw UTF-8 bytes of the evaluated text.
     pub raw_bytes: Option<u64>,
+    /// Proof of which natural target bytes contributed to BPB, absent in legacy logs.
+    pub raw_coverage: Option<RawEvaluationCoverage>,
+    /// Committed training work at the evaluation, absent on standalone eval jobs.
+    pub training_progress: Option<EvaluationTrainingProgress>,
     /// Number of evaluated documents.
     pub documents: Option<u64>,
     /// Share of the split that was evaluated, in percent.

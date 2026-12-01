@@ -15,13 +15,18 @@ use lillm_train::worker::ChildContext;
 
 pub(crate) use self::registration::{create_pretrain_run, inspect_prepared};
 pub(crate) use self::runtime::{validate_benchmark, validate_evaluation};
-pub(crate) use self::stages::validate_stage;
+pub(crate) use self::stages::{create_stage_run, validate_stage};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Operations implemented by the training child dispatcher.
-pub(crate) const KINDS: &[JobKind] = &[JobKind::Pretrain, JobKind::Evaluate];
+pub(crate) const KINDS: &[JobKind] = &[
+    JobKind::Pretrain,
+    JobKind::Evaluate,
+    JobKind::Sft,
+    JobKind::Lora,
+];
 
 fn invalid(message: impl Into<String>) -> Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into()).into()
@@ -45,11 +50,13 @@ pub(crate) async fn dispatch(ctx: ChildContext) -> Result<()> {
                 validate_benchmark(&config_toml, envelope.device).map(|_| ())
             }
             JobSpec::Qualify { .. } => Err(invalid("qualification is not wired yet")),
-            JobSpec::Sft { config_toml, .. } | JobSpec::Lora { config_toml, .. }
-            | JobSpec::Dpo { config_toml, .. } | JobSpec::Grpo { config_toml, .. }
-            | JobSpec::Distill { config_toml, .. } => {
+            JobSpec::Sft { run_id, config_toml, resume_checkpoint_id }
+            | JobSpec::Lora { run_id, config_toml, resume_checkpoint_id } => {
                 let kind = attempt.ctx.claim().record.kind;
-                validate_stage(&config_toml, kind, envelope.device).map(|_| ())
+                stages::run_stage(&mut attempt, run_id, kind, &config_toml, resume_checkpoint_id, envelope.device)
+            }
+            JobSpec::Dpo { .. } | JobSpec::Grpo { .. } | JobSpec::Distill { .. } => {
+                Err(invalid("DPO, GRPO and distillation are not available as worker jobs"))
             }
             other => Err(invalid(format!("unsupported training operation {}", other.kind_name()))),
         };

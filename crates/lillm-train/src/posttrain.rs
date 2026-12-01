@@ -13,13 +13,16 @@ pub use self::grpo::{GrpoConfig, GrpoTrainer};
 pub use self::lora::{LoraArtifact, LoraTrainer};
 pub use lillm_core::model::lora::{LoraConfig, Projection};
 
+use std::path::Path;
+
 use burn::module::Module;
 use burn::optim::GradientsParams;
 use burn::prelude::Tensor;
 use lillm_core::loss::{CeOutput, LossError, masked_cross_entropy};
 use lillm_core::model::{Model, ModelError, lora::LoraError};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::checkpoint::{self, CheckpointError, Manifest, Stage};
 use crate::config::Sha256Digest;
 use crate::optim::{
     AdamW, GroupedOptimizer, MatrixOptimizer, OptimError, OptimizerConfig, UpdateStats,
@@ -56,6 +59,9 @@ pub enum PosttrainError {
     /// Optimiser validation or update failure.
     #[error(transparent)]
     Optimiser(#[from] OptimError),
+    /// Native checkpoint verification, persistence or restore failure.
+    #[error(transparent)]
+    Checkpoint(#[from] CheckpointError),
 }
 
 /// Per-stage AdamW recipe, independent of the pretraining optimiser and state.
@@ -89,12 +95,18 @@ impl StageOptimisation {
                 "training model must be on an autodiff device",
             ));
         }
+        self.validate()?;
+        check_depth(model, self.loop_count)
+    }
+
+    /// Check the optimiser recipe without constructing a decoder.
+    pub fn validate(self) -> Result<(), PosttrainError> {
         if !self.max_grad_norm.is_finite() || self.max_grad_norm <= 0.0 {
             return Err(PosttrainError::Config(
                 "max_grad_norm must be finite and positive",
             ));
         }
-        check_depth(model, self.loop_count)
+        Ok(self.optimizer().validate()?)
     }
 
     fn optimizer(self) -> OptimizerConfig {
@@ -163,6 +175,32 @@ impl FullTrainer {
             optim,
             config,
         })
+    }
+
+    /// Restore the full decoder and AdamW moments, not the pretraining optimiser.
+    /// The caller checks the returned run lineage and objective-specific cursor.
+    pub fn restore_native<S: DeserializeOwned>(
+        path: &Path,
+        model: Model,
+        config: StageOptimisation,
+    ) -> Result<(Self, S, Manifest), PosttrainError> {
+        config.check(&model)?;
+        let manifest = checkpoint::verify(path)?;
+        if manifest.metadata.stage != Stage::Sft || &manifest.metadata.model != model.config() {
+            return Err(PosttrainError::Config(
+                "checkpoint is not a compatible full SFT state",
+            ));
+        }
+        let model = checkpoint::restore_model(path, model, &manifest)?;
+        let mut trainer = Self::new(model, config)?;
+        checkpoint::restore_optimizer(
+            path,
+            &trainer.model.device(),
+            &mut trainer.optim,
+            &manifest,
+        )?;
+        let state = checkpoint::read_state(path)?;
+        Ok((trainer, state, manifest))
     }
 
     /// Current policy/student weights, suitable for checkpointing.

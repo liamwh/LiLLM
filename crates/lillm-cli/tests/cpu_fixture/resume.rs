@@ -256,7 +256,7 @@ fn directory(home: &Path, cp: &CheckpointRecord) -> PathBuf {
 // Burn records bind optimiser tensors to parameter IDs, which legitimately
 // differ between separately initialised runs. Compare all names, sizes,
 // dtypes, counters and tensor bytes, not the unrelated per-run identities.
-fn assert_packs_match(expected: &Path, actual: &Path) {
+pub(super) fn assert_packs_match(expected: &Path, actual: &Path) {
     let expected = Reader::from_file_exact(expected).unwrap();
     let actual = Reader::from_file_exact(actual).unwrap();
     assert_eq!(
@@ -290,14 +290,14 @@ fn fixture_owner() -> Owner {
     Owner::new("isolated CLI integration test").unwrap()
 }
 
-struct Meter {
+pub(super) struct Meter {
     path: PathBuf,
     staged: PathBuf,
     cumulative_joules: u64,
 }
 
 impl Meter {
-    async fn activate(home: &Path, ledger: &Ledger) -> (Self, Uuid) {
+    pub(super) async fn activate(home: &Path, ledger: &Ledger) -> (Self, Uuid) {
         let mut meter = Self {
             path: home.join("wall-feed.json"),
             staged: home.join("wall-feed.tmp"),
@@ -335,7 +335,7 @@ impl Meter {
         time
     }
 
-    async fn grant_next(&mut self, ledger: &Ledger, job: Uuid) {
+    pub(super) async fn grant_next(&mut self, ledger: &Ledger, job: Uuid) {
         let latest = |entries: Vec<lillm_telemetry::ledger::LedgerEntry>| {
             entries
                 .into_iter()
@@ -370,7 +370,7 @@ impl Meter {
         .expect("worker must account each permitted interval");
     }
 
-    async fn settle(&mut self, db: &Db, job: Uuid) -> JobRecord {
+    pub(super) async fn settle(&mut self, db: &Db, job: Uuid) -> JobRecord {
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
                 let record = db.jobs().get(job).await.unwrap().unwrap();

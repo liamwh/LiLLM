@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use lillm_registry::JobKind;
 use lillm_registry::specs::DeviceSelection;
 use lillm_telemetry::units::MicroEuros;
 use uuid::Uuid;
@@ -369,6 +370,22 @@ pub enum Train {
     Grpo(Stage),
     Distill(Stage),
 }
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum SupervisedStage {
+    Sft,
+    Lora,
+}
+
+impl From<SupervisedStage> for JobKind {
+    fn from(stage: SupervisedStage) -> Self {
+        match stage {
+            SupervisedStage::Sft => Self::Sft,
+            SupervisedStage::Lora => Self::Lora,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Run {
     /// Validate and register an immutable pretraining recipe without starting compute.
@@ -379,6 +396,15 @@ pub enum Run {
         dataset: Uuid,
         #[arg(long)]
         tokenizer: Uuid,
+    },
+    /// Register a CPU SFT or LoRA branch from a verified pretraining checkpoint.
+    CreateStage {
+        #[arg(long, value_enum)]
+        stage: SupervisedStage,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        checkpoint: Uuid,
     },
     Status {
         id: Uuid,
@@ -458,8 +484,32 @@ pub struct Generate {
 
 #[derive(Subcommand)]
 pub enum Experiment {
-    Plan { id: Uuid },
-    Compare { id: Uuid },
+    Plan {
+        id: Uuid,
+    },
+    /// List an experiment's runs, or compare the committed validation of two runs.
+    Compare {
+        #[arg(required_unless_present = "baseline")]
+        id: Option<Uuid>,
+        /// Baseline run for a matched-quality comparison.
+        #[arg(long, conflicts_with = "id", requires_all = ["candidate", "threshold_bpb"])]
+        baseline: Option<Uuid>,
+        /// Candidate run for a matched-quality comparison.
+        #[arg(long, requires = "baseline")]
+        candidate: Option<Uuid>,
+        /// Replay using this baseline checkpoint instead of the current head.
+        #[arg(long, requires = "baseline")]
+        baseline_head: Option<Uuid>,
+        /// Replay using this candidate checkpoint instead of the current head.
+        #[arg(long, requires = "candidate")]
+        candidate_head: Option<Uuid>,
+        /// Predeclared score on the common validation bytes. Lower is better.
+        #[arg(long, requires = "baseline")]
+        threshold_bpb: Option<f64>,
+        /// Use linear interpolation within the first adjacent known bracket.
+        #[arg(long, requires = "baseline")]
+        linear: bool,
+    },
 }
 
 #[cfg(test)]

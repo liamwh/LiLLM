@@ -188,3 +188,87 @@ fn cached_generation_matches_reference_prefill_after_depth_change() {
         .expect("cancel before the first forward");
     assert_eq!(stop.stop, StopReason::Cancelled, "cancelled before prefill");
 }
+
+#[test]
+fn ngram_cancelled_prefill_never_emits_and_new_session_replays() {
+    let cfg = ModelConfig::from_toml_str(
+        "schema_version=1\nfamily=\"dense\"\nprofile=\"micro\"\nngram_memory=\"hashed\"\
+         \n[shape]\nvocab_size=263\nn_layers=1\ncontext_length=4\
+         \n[ngram]\nbuckets=[7,11]\nwidth=3",
+    )
+    .expect("valid hashed fixture");
+    let device = Device::flex();
+    let model = Model::new(&cfg, &InitConfig::default(), &device).expect("initialised model");
+    let tokenizer = byte_tokenizer();
+    let generator = Generator {
+        model: &model,
+        tokenizer: &tokenizer,
+        device: &device,
+        model_digest: "model",
+        tokenizer_digest: "tokenizer",
+    };
+    let prompt = generator.continuation_prompt("ab");
+    let reference = settings(2);
+    let mut cached = reference;
+    cached.prefix = PrefixMode::Cached {
+        max_cache_bytes: 4096,
+    };
+    let mut checks = 0;
+    let stopped = generator
+        .generate(
+            &prompt,
+            cached,
+            || {
+                checks += 1;
+                checks == 2
+            },
+            |_| Err(io::Error::other("cancelled prefill emitted a token")),
+        )
+        .expect("post-forward cancellation is a normal stop");
+    assert_eq!(
+        checks, 2,
+        "cancellation is checked on both sides of prefill"
+    );
+    assert_eq!(
+        stopped.stop,
+        StopReason::Cancelled,
+        "no token sampled after cancellation"
+    );
+    assert!(
+        stopped.token_ids.is_empty(),
+        "cancelled prefill published nothing"
+    );
+    let shape = cfg.shape();
+    let kv_only = prompt.len() * shape.n_kv_heads * shape.d_head * 2 * DType::F32.size();
+    assert!(
+        stopped.cache_bytes > kv_only,
+        "reported resident size includes the n-gram tail"
+    );
+
+    let replay = |config| {
+        generator
+            .generate(&prompt, config, || false, |_| Ok(()))
+            .expect("fresh session after cancellation")
+    };
+    let full = replay(reference);
+    let fresh = replay(cached);
+    assert_eq!(
+        fresh.token_ids, full.token_ids,
+        "fresh cache prefills from the supplied prompt"
+    );
+    assert_eq!(
+        fresh.stop, full.stop,
+        "cached and uncached sessions respect the same context"
+    );
+
+    cached.prefix = PrefixMode::Cached {
+        max_cache_bytes: kv_only,
+    };
+    assert!(
+        matches!(
+            generator.generate(&prompt, cached, || false, |_| Ok(())),
+            Err(GenerationError::CacheLimit(bytes)) if bytes == kv_only
+        ),
+        "a budget for only KV cannot fit the affected cache",
+    );
+}

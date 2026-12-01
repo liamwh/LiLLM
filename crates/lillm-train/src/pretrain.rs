@@ -15,6 +15,7 @@ use lillm_core::loss::{LossError, masked_cross_entropy};
 use lillm_core::model::{
     ForwardInput, ForwardOutput, LayerGateSummary, LayerResidualGateSummary, Model, ModelError,
 };
+use lillm_core::ngram::{NgramDiagnostics, NgramDiagnosticsError, NgramReport};
 use lillm_core::registry::training_flops;
 use lillm_core::units::OptimizerStep;
 use lillm_data::batching::{BatchConfig, BatchCursor, Batcher};
@@ -73,6 +74,11 @@ pub trait BatchSource {
 
     /// Verified immutable split and tokenizer identity for this source.
     fn identity(&self) -> DataIdentity;
+    /// Validated raw split identity and its reversible tokenizer. Sources that
+    /// cannot attest the natural target bytes must leave this absent.
+    fn scored_text(&self) -> Option<(Sha256Digest, &BpeTokenizer)> {
+        None
+    }
     /// Reject mismatched provenance, sampler recipe or out-of-range positions.
     fn validate_cursor(&self, cursor: &Self::Cursor) -> Result<(), SourceError>;
     /// Read one micro-batch without committing the returned next cursor.
@@ -83,18 +89,20 @@ pub trait BatchSource {
 /// Adapter from production shard batches to the training/evaluation iterator.
 /// The byte table records natural text lengths once per vocabulary entry;
 /// synthetic target tokens never contribute to cross-tokenizer BPB.
-pub struct ShardSource {
+pub struct ShardSource<'a> {
     batcher: Batcher,
     identity: DataIdentity,
     byte_lengths: Vec<u32>,
+    raw_split: Sha256Digest,
+    tokenizer: &'a BpeTokenizer,
 }
 
-impl ShardSource {
+impl<'a> ShardSource<'a> {
     /// Bind the checked shard manifest, canonical tokenizer and batch plan.
     pub fn new(
         shards: ShardSet,
         plan: BatchConfig,
-        tokenizer: &BpeTokenizer,
+        tokenizer: &'a BpeTokenizer,
     ) -> Result<Self, SourceError> {
         let token_digest = tokenizer.digest()?;
         if token_digest != shards.manifest().tokenizer_sha256
@@ -109,6 +117,7 @@ impl ShardSource {
             dataset: Sha256Digest::from(shards.digest()),
             tokenizer: Sha256Digest::from(token_digest),
         };
+        let raw_split = shards.manifest().source_documents_sha256.parse()?;
         let byte_lengths = (0..tokenizer.vocab_size())
             .map(|id| {
                 let id = u16::try_from(id).map_err(|_| TrainError::CounterOverflow)?;
@@ -127,6 +136,8 @@ impl ShardSource {
             batcher: Batcher::new(shards, plan)?,
             identity,
             byte_lengths,
+            raw_split,
+            tokenizer,
         })
     }
 
@@ -136,11 +147,15 @@ impl ShardSource {
     }
 }
 
-impl BatchSource for ShardSource {
+impl BatchSource for ShardSource<'_> {
     type Cursor = BatchCursor;
 
     fn identity(&self) -> DataIdentity {
         self.identity
+    }
+
+    fn scored_text(&self) -> Option<(Sha256Digest, &BpeTokenizer)> {
+        Some((self.raw_split, self.tokenizer))
     }
 
     fn validate_cursor(&self, cursor: &BatchCursor) -> Result<(), SourceError> {
@@ -376,6 +391,8 @@ pub struct Diagnostics {
     pub gate_summaries: Vec<LayerGateSummary>,
     /// Sampled read and write gates per logical block and residual branch.
     pub residual_gate_summaries: Vec<LayerResidualGateSummary>,
+    /// Exact collisions and bucket frequencies on a capped training micro-batch prefix.
+    pub ngram: Option<NgramReport>,
 }
 
 /// Actual metrics of one committed optimiser update.
@@ -508,6 +525,9 @@ pub enum TrainError {
     /// Batch contents or contract are invalid.
     #[error("invalid batch: {0}")]
     Batch(&'static str),
+    /// Invalid packed metadata for sampled hashed-memory diagnostics.
+    #[error(transparent)]
+    NgramDiagnostics(#[from] NgramDiagnosticsError),
     /// Nonfinite computation; safe checkpoint state was not advanced.
     #[error("nonfinite {0}")]
     Nonfinite(&'static str),
@@ -985,8 +1005,23 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                 counts.processed,
                 loop_count,
             );
-            let tensors = batch.into_tensors(&self.device, loop_count);
             let capture = want_diagnostics && i == 0;
+            let ngram = if capture {
+                NgramDiagnostics::new(&self.config.model)
+                    .map(|mut sampler| {
+                        sampler.observe(
+                            &batch.input_ids,
+                            &batch.position_ids,
+                            &batch.segment_ids,
+                            [batch.rows, batch.sequence_len],
+                        )?;
+                        Ok::<_, NgramDiagnosticsError>(sampler.finish())
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let tensors = batch.into_tensors(&self.device, loop_count);
             let mut output = if capture {
                 self.model.forward_with_diagnostics(tensors.input)?
             } else {
@@ -994,7 +1029,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             };
             let finite = output.logits.clone().inner().is_finite().all().float();
             if capture {
-                pending.diagnostics = Some(Box::new(diagnostics(&mut output)?));
+                pending.diagnostics = Some(Box::new(diagnostics(&mut output, ngram)?));
             }
             let loss = masked_cross_entropy(output.logits, tensors.targets, tensors.mask)?;
             if loss.n_valid != counts.valid.get() {
@@ -1071,7 +1106,9 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                 || best.report.processed_tokens != report.processed_tokens
                 || best.report.batches != report.batches
                 || best.report.exhausted != report.exhausted
-                || best.report.raw_bytes != report.raw_bytes)
+                || best.report.raw_bytes != report.raw_bytes
+                || (best.report.raw_coverage.is_some()
+                    && best.report.raw_coverage != report.raw_coverage))
         {
             return Err(TrainError::Provenance(
                 "held-out evaluation coverage changed within this run",
@@ -1341,7 +1378,10 @@ fn nominal_flops(
     matmul + attention
 }
 
-fn diagnostics(output: &mut ForwardOutput) -> Result<Diagnostics, TrainError> {
+fn diagnostics(
+    output: &mut ForwardOutput,
+    ngram: Option<NgramReport>,
+) -> Result<Diagnostics, TrainError> {
     let mut values = Vec::with_capacity(1 + 2 * output.loop_deltas.len());
     values.push(output.logits.clone().inner().square().mean().sqrt());
     for delta in &output.loop_deltas {
@@ -1366,5 +1406,6 @@ fn diagnostics(output: &mut ForwardOutput) -> Result<Diagnostics, TrainError> {
         loop_deltas,
         gate_summaries: std::mem::take(&mut output.gate_summaries),
         residual_gate_summaries: std::mem::take(&mut output.residual_gate_summaries),
+        ngram,
     })
 }

@@ -45,6 +45,8 @@ use tower::ServiceExt;
 
 #[path = "cpu_fixture/metrics_snapshot.rs"]
 mod metrics_snapshot;
+#[path = "cpu_fixture/post_training.rs"]
+mod post_training;
 #[path = "cpu_fixture/resume.rs"]
 mod resume;
 
@@ -173,6 +175,15 @@ fn recipe(prepared: &Value) -> TrainConfig {
     }
 }
 
+#[derive(Debug)]
+struct OracleReport {
+    nll: f64,
+    text_nll: f64,
+    tokens: u64,
+    bytes: u64,
+    raw_coverage: String,
+}
+
 // Independent f64 log-sum-exp on the actual frozen source and native logits.
 // Segment equality masks packed neighbours; Model adds the causal mask.
 fn oracle(
@@ -181,7 +192,7 @@ fn oracle(
     cp: &CheckpointRecord,
     split: Split,
     loop_count: Option<u32>,
-) -> (f64, u64, u64) {
+) -> OracleReport {
     let data_root = home
         .join("datasets")
         .join(run.dataset_id.to_string())
@@ -191,6 +202,7 @@ fn oracle(
     let tokenizer =
         BpeTokenizer::load(home.join("tokenizers").join(run.tokenizer_id.to_string())).unwrap();
     let set = ShardSet::open(&data_root).unwrap();
+    let split_digest = hex::decode(&set.manifest().source_documents_sha256).unwrap();
     let plan = BatchConfig {
         rows: NonZeroUsize::MIN,
         sequence_len: NonZeroUsize::new(16).unwrap(),
@@ -220,7 +232,8 @@ fn oracle(
         .unwrap()
         .logits
         .into_data();
-    let (mut nll, mut tokens, mut bytes) = (0.0, 0, 0);
+    let (mut nll, mut text_nll, mut tokens) = (0.0, 0.0, 0);
+    let mut scored = Vec::new();
     for ((logits, id), valid) in output
         .as_slice::<f32>()
         .unwrap()
@@ -231,7 +244,7 @@ fn oracle(
         if valid {
             let id = u16::try_from(id).unwrap();
             let max = f64::from(logits.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-            nll += logits
+            let token_nll = logits
                 .iter()
                 .map(|&logit| (f64::from(logit) - max).exp())
                 .sum::<f64>()
@@ -239,12 +252,29 @@ fn oracle(
                 + max
                 - f64::from(logits[usize::from(id)]);
             tokens += 1;
-            bytes += tokenizer
-                .token_bytes(id)
-                .map_or(0, |text| text.len() as u64);
+            nll += token_nll;
+            if let Some(piece) = tokenizer.token_bytes(id) {
+                scored.extend_from_slice(piece);
+                text_nll += token_nll;
+            }
         }
     }
-    (nll, tokens, bytes)
+    let raw_coverage = Sha256Digest::of(
+        &[
+            b"lillm-natural-target-coverage-v1".as_slice(),
+            &split_digest,
+            &scored,
+        ]
+        .concat(),
+    )
+    .to_string();
+    OracleReport {
+        nll,
+        text_nll,
+        tokens,
+        bytes: scored.len() as u64,
+        raw_coverage,
+    }
 }
 
 #[tokio::test]
@@ -278,6 +308,16 @@ async fn widened_residual_resume_restores_branch_weights_and_optimizer() {
 }
 
 #[tokio::test]
+async fn ngram_memory_trains_and_reports_collisions_through_cpu_worker() {
+    exercise_training(Fixture::Ngram).await;
+}
+
+#[tokio::test]
+async fn ngram_memory_resumes_with_exact_table_and_optimizer_state() {
+    exercise_training(Fixture::NgramResume).await;
+}
+
+#[tokio::test]
 async fn metrics_snapshot_preserves_single_and_multi_run_jsonl() {
     exercise_training(Fixture::Metrics).await;
 }
@@ -299,8 +339,11 @@ enum Fixture {
     GatedNorm,
     WidenedResidual,
     WidenedResidualResume,
+    Ngram,
+    NgramResume,
     Metrics,
     Resume,
+    PostTraining,
     NativeExports,
     ExternalExports,
 }
@@ -313,8 +356,11 @@ async fn exercise_training(fixture: Fixture) {
             | Fixture::GatedNorm
             | Fixture::WidenedResidual
             | Fixture::WidenedResidualResume
+            | Fixture::Ngram
+            | Fixture::NgramResume
     );
     let qwen = matches!(fixture, Fixture::ExternalExports);
+    let post_training = matches!(fixture, Fixture::PostTraining);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let _: Value = cli(home, &["init"]);
@@ -402,7 +448,7 @@ async fn exercise_training(fixture: Fixture) {
             "--tokenizer",
             &tokenizer,
             "--seq-len",
-            "16",
+            if post_training { "192" } else { "16" },
             "--max-doc-tokens",
             "1024",
             "--max-documents",
@@ -414,6 +460,12 @@ async fn exercise_training(fixture: Fixture) {
         &["data", "inspect", &dataset, "--tokenizer", &tokenizer],
     );
     let mut recipe = recipe(&data["prepared"]);
+    if post_training {
+        let mut model = serde_json::to_value(&recipe.model).unwrap();
+        model["shape"]["context_length"] = json!(192);
+        recipe.model = ModelConfig::from_json_value(model).unwrap();
+        recipe.limits.max_steps = OptimizerStep::new(2);
+    }
     if qwen {
         configure_qwen(&mut recipe);
     }
@@ -423,7 +475,10 @@ async fn exercise_training(fixture: Fixture) {
     } else {
         None
     };
-    let resume = matches!(fixture, Fixture::Resume | Fixture::WidenedResidualResume);
+    let resume = matches!(
+        fixture,
+        Fixture::Resume | Fixture::WidenedResidualResume | Fixture::NgramResume
+    );
     if resume {
         resume::configure(&mut recipe);
     }
@@ -441,6 +496,15 @@ async fn exercise_training(fixture: Fixture) {
         }
         model["gate_rank"] = json!(2);
         recipe.model = ModelConfig::from_json_value(model).unwrap();
+        recipe.diagnostics_every = Some(NonZeroU64::MIN);
+    }
+    let ngram = matches!(fixture, Fixture::Ngram | Fixture::NgramResume);
+    if ngram {
+        let mut model = serde_json::to_value(&recipe.model).unwrap();
+        model["ngram_memory"] = json!("hashed");
+        model["ngram"] = json!({"orders": [2,3], "buckets": [2,2], "width": 4});
+        recipe.model = ModelConfig::from_json_value(model).unwrap();
+        recipe.optimizer.embedding.rate.peak_decay = 0.001;
         recipe.diagnostics_every = Some(NonZeroU64::MIN);
     }
     assert_ne!(recipe.data.dataset, recipe.validation.unwrap().data.dataset);
@@ -484,6 +548,10 @@ async fn exercise_training(fixture: Fixture) {
         recipe.limits.max_steps.get(),
         "checkpoint records all requested updates"
     );
+    if post_training {
+        post_training::verify(home, &db, &ledger, &run, &checkpoint).await;
+        return;
+    }
     let initial = db
         .registry()
         .list_checkpoints(Page::default())
@@ -494,9 +562,9 @@ async fn exercise_training(fixture: Fixture) {
         .unwrap();
     let before = oracle(home, &run, &initial, Split::Train, loop_count);
     let after = oracle(home, &run, &checkpoint, Split::Train, loop_count);
-    assert_eq!((before.1, before.2), (after.1, after.2));
+    assert_eq!((before.tokens, before.bytes), (after.tokens, after.bytes));
     assert!(
-        after.0 < before.0,
+        after.nll < before.nll,
         "same training inputs at start and finish: {before:?} -> {after:?}"
     );
     let events = attempt_events(home, &training, "metrics");
@@ -507,6 +575,10 @@ async fn exercise_training(fixture: Fixture) {
             recipe.model.branches(),
         );
     }
+    if ngram {
+        check_ngram(&events);
+        check_ngram_updates(home, &initial, &checkpoint);
+    }
     let reported: ValidationPayload = serde_json::from_value(
         events
             .into_iter()
@@ -516,12 +588,20 @@ async fn exercise_training(fixture: Fixture) {
             .payload,
     )
     .unwrap();
-    let (nll, tokens, bytes) = oracle(home, &run, &checkpoint, Split::Validation, loop_count);
+    let reference = oracle(home, &run, &checkpoint, Split::Validation, loop_count);
     assert_eq!(
         (reported.n_valid_tokens, reported.raw_bytes),
-        (tokens, Some(bytes))
+        (reference.tokens, Some(reference.bytes))
     );
-    let ce = nll / tokens as f64;
+    assert_eq!(
+        reported
+            .raw_coverage
+            .as_ref()
+            .map(|proof| proof.sha256.as_str()),
+        Some(reference.raw_coverage.as_str()),
+        "coverage binds the actual scored natural bytes and frozen split"
+    );
+    let ce = reference.nll / reference.tokens as f64;
     assert!(
         (reported.ce_nats - ce).abs() < 1e-5,
         "independent CE {ce}: {reported:?}"
@@ -531,7 +611,10 @@ async fn exercise_training(fixture: Fixture) {
         "independent perplexity"
     );
     assert!(
-        (reported.bpb.unwrap() - nll / (std::f64::consts::LN_2 * bytes as f64)).abs() < 1e-5,
+        (reported.bpb.unwrap()
+            - reference.text_nll / (std::f64::consts::LN_2 * reference.bytes as f64))
+            .abs()
+            < 1e-5,
         "independent BPB"
     );
     let checkpoint_id = checkpoint.id.to_string();
@@ -580,7 +663,7 @@ async fn exercise_training(fixture: Fixture) {
     match fixture {
         Fixture::NativeExports => check_native_exports(home, &checkpoint).await,
         Fixture::ExternalExports => check_external_exports(home, &checkpoint),
-        Fixture::GatedNorm | Fixture::WidenedResidual => {
+        Fixture::GatedNorm | Fixture::WidenedResidual | Fixture::Ngram => {
             let (_, root) = validated_export(
                 home,
                 &checkpoint,
@@ -588,7 +671,7 @@ async fn exercise_training(fixture: Fixture) {
             );
             assert!(
                 VerifiedBundle::open(root).is_ok(),
-                "native reader reloads trained gate tensors"
+                "native reader reloads trained gate or memory tensors"
             );
         }
         Fixture::Metrics => {
@@ -618,7 +701,12 @@ async fn exercise_training(fixture: Fixture) {
             );
             metrics_snapshot::verify(home, &db, [training, other]).await;
         }
-        Fixture::Dense | Fixture::Recurrent | Fixture::Resume | Fixture::WidenedResidualResume => {}
+        Fixture::Dense
+        | Fixture::Recurrent
+        | Fixture::Resume
+        | Fixture::WidenedResidualResume
+        | Fixture::NgramResume
+        | Fixture::PostTraining => {}
     }
     let status = ledger.status().await.unwrap();
     assert!(status.charged_micro_eur > 0);
@@ -634,12 +722,103 @@ async fn exercise_training(fixture: Fixture) {
     {
         eprintln!(
             "same-batch training CE {:.6} -> {:.6}; validation CE {:.6}, PPL {:.6}, BPB {:.6}; generated {text:?}",
-            before.0 / before.1 as f64,
-            after.0 / after.1 as f64,
+            before.nll / before.tokens as f64,
+            after.nll / after.tokens as f64,
             ce,
             ce.exp(),
             reported.bpb.unwrap()
         );
+    }
+}
+
+fn check_ngram(events: &[RawEvent]) {
+    let step = events
+        .iter()
+        .find(|row| row.kind == EventKind::TrainStep)
+        .unwrap();
+    let metrics: TrainStepPayload = serde_json::from_value(step.payload.clone()).unwrap();
+    let rate = |group| {
+        metrics
+            .lr
+            .iter()
+            .find(|value| value.group == group)
+            .unwrap()
+            .value
+    };
+    let wd = |group| {
+        metrics
+            .weight_decay
+            .iter()
+            .find(|value| value.group == group)
+            .unwrap()
+            .value
+    };
+    assert_eq!(rate("ngram_table").to_bits(), rate("embedding").to_bits());
+    assert_eq!(wd("ngram_table"), 0.0, "table parameters must not decay");
+    assert!(
+        wd("embedding") > 0.0,
+        "ordinary embeddings keep separate decay"
+    );
+    let summary = events
+        .iter()
+        .find(|row| row.kind == EventKind::ActivationSummary)
+        .unwrap();
+    let diagnostics: ActivationSummaryPayload =
+        serde_json::from_value(summary.payload.clone()).unwrap();
+    let report = diagnostics.ngram.unwrap();
+    assert_eq!(report.sampled_positions, 16);
+    assert_eq!(report.orders.len(), 2);
+    for (index, table) in report.orders.iter().enumerate() {
+        assert_eq!(usize::from(table.order), index + 2);
+        assert_eq!(table.buckets, 2);
+        let visits = table
+            .bucket_hits
+            .iter()
+            .map(|&(bucket, hits)| {
+                assert!((1..=2).contains(&bucket));
+                hits
+            })
+            .sum::<u64>();
+        assert_eq!(table.valid_hits, visits);
+        assert_eq!(table.masked_hits + visits, 16);
+        let occupied = table.bucket_hits.len() as u64;
+        assert_eq!(table.occupied_buckets, occupied);
+        assert!(
+            table.distinct_ngrams > occupied,
+            "tiny fixture should exercise real collisions"
+        );
+        assert_eq!(table.collision_keys, table.distinct_ngrams - occupied);
+    }
+}
+
+fn check_ngram_updates(home: &Path, initial: &CheckpointRecord, trained: &CheckpointRecord) {
+    let tensors = |checkpoint: &CheckpointRecord| {
+        let path = home
+            .join("checkpoints")
+            .join(&checkpoint.path_digest)
+            .join("model.bpk");
+        burn_pack::Reader::from_file_exact(&path)
+            .unwrap()
+            .into_tensors()
+            .unwrap()
+            .into_iter()
+            .filter_map(|tensor| {
+                let (name, _, _, _, data) = tensor.into_parts().unwrap();
+                name.starts_with("ngram.").then(|| (name, data.to_vec()))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = tensors(initial);
+    let after = tensors(trained);
+    for name in ["ngram.bigram", "ngram.trigram", "ngram.projection"] {
+        assert_ne!(before[name], after[name], "{name} did not learn");
+        if name != "ngram.projection" {
+            assert_eq!(
+                after[name][..16],
+                [0; 16],
+                "row zero must stay zero after optimiser updates"
+            );
+        }
     }
 }
 

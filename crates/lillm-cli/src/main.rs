@@ -17,7 +17,7 @@ use clap::Parser;
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use lillm_core::{
     config::ModelConfig,
-    registry::{count_unique_parameters, parameter_layout},
+    registry::{count_trainable_parameters, count_unique_parameters, ngram_cost, parameter_layout},
 };
 use lillm_data::tokenizer::BpeTokenizer;
 use lillm_inference::{
@@ -427,10 +427,12 @@ async fn run(cli: Cli) -> Result<()> {
                 submission,
             } = stage;
             let config_toml = read_text(&config)?;
+            train_jobs::validate_stage(&config_toml, kind, submission.device.into())
+                .map_err(|error| eyre!("validate post-training recipe: {error}"))?;
             submit(
                 &db,
                 &ledger,
-                stage_spec(kind, run_id, config_toml)?,
+                stage_spec(kind, run_id, config_toml, None)?,
                 submission,
                 compact,
             )
@@ -450,6 +452,22 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
             .map_err(|error| eyre!("register pretraining recipe: {error}"))?;
+            print(&record, compact)
+        }
+        Command::Run(Run::CreateStage {
+            stage,
+            config,
+            checkpoint,
+        }) => {
+            let record = train_jobs::create_stage_run(
+                &home,
+                &registry,
+                stage.into(),
+                read_text(&config)?,
+                checkpoint,
+            )
+            .await
+            .map_err(|error| eyre!("register post-training recipe: {error}"))?;
             print(&record, compact)
         }
         Command::Run(Run::Status { id }) => print(
@@ -493,21 +511,18 @@ async fn run(cli: Cli) -> Result<()> {
             let resume_checkpoint_id = run
                 .last_checkpoint_id
                 .ok_or_else(|| eyre!("run {id} has no checkpoint to resume"))?;
-            if run.kind != JobKind::Pretrain {
-                bail!("exact resume is only available for pretraining checkpoints");
-            }
-            submit(
-                &db,
-                &ledger,
+            let spec = if run.kind == JobKind::Pretrain {
                 JobSpec::Pretrain {
                     run_id: id,
                     config_toml: run.config_toml,
                     resume_checkpoint_id: Some(resume_checkpoint_id),
-                },
-                submission,
-                compact,
-            )
-            .await
+                }
+            } else {
+                train_jobs::validate_stage(&run.config_toml, run.kind, submission.device.into())
+                    .map_err(|error| eyre!("validate post-training recipe: {error}"))?;
+                stage_spec(run.kind, id, run.config_toml, Some(resume_checkpoint_id))?
+            };
+            submit(&db, &ledger, spec, submission, compact).await
         }
         Command::Metrics(Metrics::Export {
             run,
@@ -630,7 +645,33 @@ async fn run(cli: Cli) -> Result<()> {
                 .ok_or_else(|| eyre!("experiment {id} not found"))?,
             compact,
         ),
-        Command::Experiment(Experiment::Compare { id }) => {
+        Command::Experiment(Experiment::Compare {
+            id: None,
+            baseline: Some(baseline),
+            candidate: Some(candidate),
+            threshold_bpb: Some(threshold_bpb),
+            baseline_head,
+            candidate_head,
+            linear,
+        }) => {
+            let query = lillm_server::ComparisonQuery {
+                baseline,
+                candidate,
+                baseline_head,
+                candidate_head,
+                threshold_bpb,
+                rule: if linear {
+                    lillm_server::MatchRule::Linear
+                } else {
+                    lillm_server::MatchRule::Observed
+                },
+            };
+            print(
+                &lillm_server::compare_pretrain_runs(&db, &home, query).await?,
+                compact,
+            )
+        }
+        Command::Experiment(Experiment::Compare { id: Some(id), .. }) => {
             let experiment = registry
                 .get_experiment(id)
                 .await?
@@ -772,6 +813,7 @@ fn print_model(model: &ModelConfig, compact: bool) -> Result<()> {
     })).collect::<Vec<_>>();
     print(
         &json!({"config": model, "digest": model.digest(), "unique_parameters": count_unique_parameters(model)?,
+        "trainable_parameters": count_trainable_parameters(model)?, "ngram_cost": ngram_cost(model)?,
         "logical_depth": lillm_core::registry::logical_depth(model), "parameters": groups}),
         compact,
     )
@@ -861,30 +903,27 @@ async fn wait_for(db: &Db, id: Uuid, compact: bool) -> Result<()> {
     }
 }
 
-fn stage_spec(kind: JobKind, run_id: Uuid, config_toml: String) -> Result<JobSpec> {
+fn stage_spec(
+    kind: JobKind,
+    run_id: Uuid,
+    config_toml: String,
+    resume_checkpoint_id: Option<Uuid>,
+) -> Result<JobSpec> {
     Ok(match kind {
-        JobKind::Pretrain => bail!("pretraining needs its own recipe"),
         JobKind::Sft => JobSpec::Sft {
             run_id,
             config_toml,
+            resume_checkpoint_id,
         },
         JobKind::Lora => JobSpec::Lora {
             run_id,
             config_toml,
+            resume_checkpoint_id,
         },
-        JobKind::Dpo => JobSpec::Dpo {
-            run_id,
-            config_toml,
-        },
-        JobKind::Grpo => JobSpec::Grpo {
-            run_id,
-            config_toml,
-        },
-        JobKind::Distill => JobSpec::Distill {
-            run_id,
-            config_toml,
-        },
-        other => bail!("job kind {other:?} is not a training stage"),
+        other => bail!(
+            "{} has no post-training worker implementation",
+            other.as_str()
+        ),
     })
 }
 

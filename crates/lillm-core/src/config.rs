@@ -124,6 +124,80 @@ impl Residual {
     }
 }
 
+/// Whether to augment token embeddings with causal hashed n-gram memory.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NgramMemory {
+    /// Plain token embeddings.
+    #[default]
+    Off,
+    /// Independent hashed tables and one input projection.
+    Hashed,
+}
+
+impl NgramMemory {
+    fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
+/// Fixed-width hash family used for the bucket mapping.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NgramHash {
+    /// FNV-1a with a 64-bit state and little-endian inputs.
+    #[default]
+    Fnv1a64,
+}
+
+/// Site of the single projected memory addition.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NgramInjection {
+    /// Add to the token embedding before the first dense or prelude block.
+    #[default]
+    Input,
+}
+
+/// Materialised hashed memory configuration. `buckets` is aligned with
+/// `orders` and counts usable rows, excluding reserved zero rows.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct HashedNgramConfig {
+    /// Enabled orders in ascending order, also the concatenation order.
+    pub orders: Vec<u8>,
+    /// Usable buckets per order.
+    pub buckets: Vec<u32>,
+    /// Number of elements in each embedding row.
+    pub width: usize,
+    /// Stable hash algorithm.
+    pub hash_algorithm: NgramHash,
+    /// Version of the byte framing and bucket mapping.
+    pub hash_version: u32,
+    /// Explicit experiment seed; independent of weight initialisation.
+    pub seed: u64,
+    /// Site of the memory addition.
+    pub injection: NgramInjection,
+    /// Version of the causal history and injection convention.
+    pub injection_version: u32,
+}
+
+impl HashedNgramConfig {
+    pub(crate) fn tables(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
+        self.orders
+            .iter()
+            .copied()
+            .zip(self.buckets.iter().copied())
+    }
+
+    pub(crate) fn projection_width(&self) -> usize {
+        self.orders.len() * self.width
+    }
+
+    pub(crate) fn max_order(&self) -> usize {
+        if self.orders.contains(&3) { 3 } else { 2 }
+    }
+}
+
 /// Rotary pair convention for the final tensor axis.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -279,7 +353,7 @@ impl LoopConfig {
 }
 
 /// An immutable, validated architecture. The legacy wire form omits RMS
-/// `pre_norm` and `standard` residual, preserving existing checkpoint identity.
+/// `pre_norm`, `standard` residual, and disabled n-gram memory.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(try_from = "RawConfig")]
 pub struct ModelConfig {
@@ -293,6 +367,10 @@ pub struct ModelConfig {
     branches: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_rank: Option<usize>,
+    #[serde(skip_serializing_if = "NgramMemory::is_off")]
+    ngram_memory: NgramMemory,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ngram: Option<HashedNgramConfig>,
     shape: ShapeConfig,
     norm: NormConfig,
     embeddings: EmbeddingsConfig,
@@ -345,6 +423,8 @@ impl ModelConfig {
             residual: Residual::Standard,
             branches: None,
             gate_rank: None,
+            ngram_memory: NgramMemory::Off,
+            ngram: None,
             shape: ShapeConfig {
                 vocab_size,
                 d_model,
@@ -396,6 +476,10 @@ impl ModelConfig {
     /// Resolved bottleneck rank for GatedNorm or widened residual reads.
     pub fn gate_rank(&self) -> Option<usize> {
         self.gate_rank
+    }
+    /// Hashed memory settings, present only when explicitly enabled.
+    pub fn ngram_memory(&self) -> Option<&HashedNgramConfig> {
+        self.ngram.as_ref()
     }
     /// Resolved model dimensions and block options.
     pub fn shape(&self) -> &ShapeConfig {
@@ -565,6 +649,8 @@ section! {
         optional residual: Option<Residual>,
         optional branches: Option<usize>,
         optional gate_rank: Option<usize>,
+        optional ngram_memory: Option<NgramMemory>,
+        optional_section ngram: Option<RawNgram>,
         #[serde(default)]
         defaulted_section shape: RawShape,
         #[serde(default)]
@@ -573,6 +659,77 @@ section! {
         defaulted_section embeddings: RawEmbeddings,
         #[serde(rename = "loop")]
         optional_section recurrence as "loop": Option<RawLoop>,
+    }
+}
+
+section! {
+    #[derive(Default)]
+    RawNgram {
+        optional orders: Option<Vec<u8>>,
+        optional buckets: Option<Vec<u32>>,
+        optional width: Option<usize>,
+        optional hash_algorithm: Option<NgramHash>,
+        optional hash_version: Option<u32>,
+        optional seed: Option<u64>,
+        optional injection: Option<NgramInjection>,
+        optional injection_version: Option<u32>,
+    }
+}
+
+impl RawNgram {
+    fn resolve(self, d_model: usize) -> Result<HashedNgramConfig, ConfigError> {
+        let orders = self.orders.unwrap_or_else(|| vec![2, 3]);
+        if !matches!(orders.as_slice(), [2] | [3] | [2, 3]) {
+            return Err(invalid("ngram.orders", "must be [2], [3], or [2, 3]"));
+        }
+        let buckets = self.buckets.unwrap_or_else(|| vec![4096; orders.len()]);
+        if buckets.len() != orders.len()
+            || buckets
+                .iter()
+                .any(|&count| !(1..=i32::MAX as u32).contains(&count))
+        {
+            return Err(invalid(
+                "ngram.buckets",
+                "must have one count in 1..=i32::MAX per enabled order",
+            ));
+        }
+        let width = self.width.unwrap_or(64);
+        if width == 0
+            || orders
+                .len()
+                .checked_mul(width)
+                .and_then(|n| n.checked_mul(d_model))
+                .is_none()
+            || buckets
+                .iter()
+                .any(|&count| (count as usize + 1).checked_mul(width).is_none())
+        {
+            return Err(invalid(
+                "ngram.width",
+                "must be positive and fit table and projection dimensions",
+            ));
+        }
+        let hash_version = self.hash_version.unwrap_or(1);
+        if hash_version != 1 {
+            return Err(invalid("ngram.hash_version", "only version 1 is supported"));
+        }
+        let injection_version = self.injection_version.unwrap_or(1);
+        if injection_version != 1 {
+            return Err(invalid(
+                "ngram.injection_version",
+                "only version 1 is supported",
+            ));
+        }
+        Ok(HashedNgramConfig {
+            orders,
+            buckets,
+            width,
+            hash_algorithm: self.hash_algorithm.unwrap_or_default(),
+            hash_version,
+            seed: self.seed.unwrap_or_default(),
+            injection: self.injection.unwrap_or_default(),
+            injection_version,
+        })
     }
 }
 
@@ -963,6 +1120,19 @@ impl TryFrom<RawConfig> for ModelConfig {
             }
             None
         };
+        let ngram_memory = raw.ngram_memory.unwrap_or_default();
+        let ngram = match (ngram_memory, raw.ngram) {
+            (NgramMemory::Off, None) => None,
+            (NgramMemory::Off, Some(_)) => {
+                return Err(invalid("ngram", "requires ngram_memory = hashed"));
+            }
+            (NgramMemory::Hashed, _) if qwen => {
+                return Err(invalid("ngram_memory", "qwen-compatible requires off"));
+            }
+            (NgramMemory::Hashed, settings) => {
+                Some(settings.unwrap_or_default().resolve(shape.d_model)?)
+            }
+        };
         Ok(Self {
             schema_version: 1,
             family: raw.family,
@@ -970,6 +1140,8 @@ impl TryFrom<RawConfig> for ModelConfig {
             residual,
             branches,
             gate_rank,
+            ngram_memory,
+            ngram,
             shape,
             norm,
             embeddings: EmbeddingsConfig {

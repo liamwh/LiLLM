@@ -1,11 +1,14 @@
 //! Inference-only key/value history, addressed by logical layer.
 
+use std::mem::{size_of, size_of_val};
+
 use burn::module::ParamId;
 use burn::prelude::{Device, Tensor};
 use burn::tensor::DType;
 use thiserror::Error;
 
 use crate::config::ModelConfig;
+use crate::ngram::History;
 
 use super::{LogicalLayer, ModelError, resolve_loop_count};
 
@@ -78,6 +81,7 @@ pub struct KvCache {
     dtype: DType,
     device: Device,
     binding: Option<ParamId>,
+    ngram_history: Vec<History>,
 }
 
 impl KvCache {
@@ -125,22 +129,35 @@ impl KvCache {
         let depth = cfg.recurrence().map_or(s.n_layers, |lp| {
             lp.prelude_layers + lp.core_layers * r + lp.coda_layers
         }) as usize;
+        let history_rows = if cfg.ngram_memory().is_some() {
+            batch
+        } else {
+            0
+        };
+        let max_capacity = [
+            batch,
+            depth,
+            s.n_kv_heads,
+            s.d_head,
+            s.context_length,
+            2,
+            dtype.size(),
+        ]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul);
         if batch == 0
-            || [
-                batch,
-                depth,
-                s.n_kv_heads,
-                s.d_head,
-                s.context_length,
-                2,
-                dtype.size(),
-            ]
-            .into_iter()
-            .try_fold(1usize, usize::checked_mul)
-            .is_none()
+            || max_capacity
+                .zip(Self::ngram_history_bytes(cfg, batch))
+                .and_then(|(kv, history)| kv.checked_add(history))
+                .is_none()
         {
             return Err(KvCacheError::Capacity.into());
         }
+        let mut ngram_history = Vec::new();
+        ngram_history
+            .try_reserve_exact(history_rows)
+            .map_err(|_| KvCacheError::Capacity)?;
+        ngram_history.resize(history_rows, History::default());
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(depth)
@@ -187,6 +204,7 @@ impl KvCache {
             dtype,
             device: device.clone(),
             binding: None,
+            ngram_history,
         })
     }
 
@@ -214,12 +232,24 @@ impl KvCache {
         self.len = 0;
         self.capacity = 0;
         self.binding = None;
+        self.ngram_history.fill(History::default());
         for slot in &mut self.slots {
             slot.tensors = None;
         }
     }
 
-    /// Allocated K/V bytes, excluding metadata and any caller-held snapshots.
+    /// Fixed n-gram history bytes reserved for this architecture and batch.
+    /// Returns `None` if the byte size overflows `usize`.
+    pub fn ngram_history_bytes(cfg: &ModelConfig, batch: usize) -> Option<usize> {
+        batch.checked_mul(if cfg.ngram_memory().is_some() {
+            size_of::<History>()
+        } else {
+            0
+        })
+    }
+
+    /// Resident K/V and n-gram history bytes, excluding other metadata and
+    /// caller-held snapshots.
     pub fn bytes(&self) -> usize {
         self.capacity
             * self.batch
@@ -228,6 +258,7 @@ impl KvCache {
             * self.slots.len()
             * 2
             * self.dtype.size()
+            + size_of_val(self.ngram_history.as_slice())
     }
 
     /// Return the layer's phase and K/V prefix views, if that layer has a history.
@@ -265,6 +296,10 @@ impl KvCache {
             Some(total) if total <= self.limit => Ok(total),
             _ => Err(KvCacheError::ContextLimit),
         }
+    }
+
+    pub(super) fn ngram_history(&mut self) -> &mut [History] {
+        &mut self.ngram_history
     }
 
     pub(super) fn append(

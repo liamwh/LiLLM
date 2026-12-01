@@ -2,7 +2,7 @@
 //! row A22).
 //!
 //! JSONL is canonical; the Parquet file is a regenerable derived artefact
-//! with the explicit typed schema `lillm.events.v1` ([`arrow_schema`]).
+//! with the current typed schema `lillm.events.v2` ([`arrow_schema`]).
 //! Nothing here writes to the source logs.
 //!
 //! # Behaviour
@@ -68,10 +68,10 @@ use crate::jsonl::{ExportSnapshot, JsonlError};
 pub use schema::{Row, arrow_schema, arrow_schema_json, row_at};
 
 /// Schema version of the export (manifest layout and Arrow schema).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Revision of the exporter logic, recorded in the manifest and footer.
-pub const EXPORTER_REVISION: &str = "2";
+pub const EXPORTER_REVISION: &str = "3";
 
 /// Batch/row-group bound used when a request leaves `max_batch_rows` at `0`.
 pub const DEFAULT_MAX_BATCH_ROWS: usize = 8192;
@@ -780,7 +780,7 @@ pub fn hash_opened(
 }
 
 /// Reads a Parquet file back with the independent `parquet::arrow` reader
-/// and validates it: schema equal to `lillm.events.v1`, every column chunk
+/// and validates it: a supported LiLLM event schema, every column chunk
 /// Zstandard, decoded row count equal to the footer count, and the first and
 /// last rows internally consistent ([`Row::is_consistent`]).
 pub fn read_back(path: &Path) -> Result<ReadBack, ParquetError> {
@@ -806,11 +806,18 @@ fn read_back_with(
     // (the footer also carries the exporter revision). Compare the fields
     // exactly and require the declared schema marker in both places.
     let schema: Schema = builder.schema().as_ref().clone();
-    let declared = arrow_schema();
-    if schema.fields() != declared.fields()
-        || schema.metadata().get("lillm.schema").map(String::as_str) != Some(schema::SCHEMA_NAME)
+    let marker = schema
+        .metadata()
+        .get("lillm.schema")
+        .map(String::as_str)
+        .ok_or_else(|| fail("Arrow schema does not declare a LiLLM event version".to_owned()))?;
+    let declared = schema::schema_by_name(marker)
+        .ok_or_else(|| fail(format!("unsupported LiLLM event schema {marker}")))?;
+    if schema.fields() != declared.fields() || (expected.is_some() && marker != schema::SCHEMA_NAME)
     {
-        return Err(fail(format!("schema differs from {}", schema::SCHEMA_NAME)));
+        return Err(fail(format!(
+            "schema differs from declared LiLLM event schema {marker}"
+        )));
     }
     let metadata = builder.metadata().clone();
     let footer_schema = builder
@@ -819,7 +826,7 @@ fn read_back_with(
         .key_value_metadata()
         .and_then(|pairs| pairs.iter().find(|pair| pair.key == "lillm.schema"))
         .map(|pair| pair.value.as_deref());
-    if footer_schema != Some(Some(schema::SCHEMA_NAME)) {
+    if footer_schema != Some(Some(marker)) {
         return Err(fail(
             "footer does not declare the LiLLM event schema".to_owned(),
         ));
@@ -1050,7 +1057,7 @@ mod tests {
             std::fs::metadata(&outcome.parquet_path).unwrap().len()
         );
         assert_eq!(manifest.arrow_schema_json, arrow_schema_json());
-        assert_eq!(manifest.arrow_schema_json["name"], "lillm.events.v1");
+        assert_eq!(manifest.arrow_schema_json["name"], "lillm.events.v2");
         let src = &manifest.sources[0];
         assert_eq!(
             (src.inclusive_watermark, src.records, src.is_active_snapshot),
@@ -1171,6 +1178,62 @@ mod tests {
     }
 
     #[test]
+    fn legacy_snapshot_remains_readable_without_new_evidence_columns() {
+        use parquet::basic::ZstdLevel;
+        use parquet::file::{metadata::KeyValue, properties::WriterProperties};
+
+        let dir = tempfile::tempdir().unwrap();
+        let stream = test_stream(1, StreamKind::Metrics);
+        let log = write_steps(dir.path(), &stream, 1, true);
+        let event = EventReader::open_stream(log, stream)
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut rows = schema::RowBuffer::default();
+        rows.push(Row::from_event(StreamKind::Metrics, &event, 0).unwrap());
+        let batch = rows.take_batch(arrow_schema()).unwrap();
+
+        let name = "lillm.events.v1";
+        let legacy = schema::schema_by_name(name).unwrap();
+        let payload = batch.num_columns() - 1;
+        let keep = legacy.fields().len() - 1;
+        let columns = batch.columns()[..keep]
+            .iter()
+            .chain([batch.column(payload)])
+            .cloned()
+            .collect();
+        let batch = RecordBatch::try_new(legacy.clone(), columns).unwrap();
+        let parquet = dir.path().join("legacy.parquet");
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                "lillm.schema".into(),
+                name.to_owned(),
+            )]))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&parquet).unwrap(), legacy, Some(properties))
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let report = read_back(&parquet).unwrap();
+        assert_eq!(report.rows, 1);
+        assert!(
+            report.first_rows_check,
+            "legacy identity and tagged payload remain valid"
+        );
+        let decoded = read_rows(&parquet);
+        assert_eq!(
+            decoded[0].metric("cost_micro_eur"),
+            Some(&MetricValue::UInt64(1_234_567))
+        );
+        assert_eq!(decoded[0].metric("raw_coverage_sha256"), None);
+    }
+
+    #[test]
     fn multi_run_schema_evolution_nulls_and_stable_ordering() {
         let dir = tempfile::tempdir().unwrap();
         let run_a = test_stream(1, StreamKind::Metrics);
@@ -1270,6 +1333,14 @@ mod tests {
                     bpb: Some(0.75),
                     n_valid_tokens: 99,
                     raw_bytes: None,
+                    raw_coverage: Some(crate::events::RawEvaluationCoverage {
+                        sha256: "a1".repeat(32),
+                        policy: crate::events::ByteCoveragePolicy::ScoredNaturalTargetsV1,
+                    }),
+                    training_progress: Some(crate::events::EvaluationTrainingProgress {
+                        valid_tokens: 9_007_199_254_740_993,
+                        estimated_model_flops: 123.5,
+                    }),
                     documents: Some(4),
                     coverage_pct: None,
                     samples_per_second: None,
@@ -1306,6 +1377,23 @@ mod tests {
             Some(&MetricValue::Utf8("completed".into()))
         );
         assert_eq!(rows[1].metric("split"), None);
+        assert_eq!(
+            rows[0].metric("raw_coverage_sha256"),
+            Some(&MetricValue::Utf8("a1".repeat(32)))
+        );
+        assert_eq!(
+            rows[0].metric("byte_coverage_policy"),
+            Some(&MetricValue::Utf8("scored_natural_targets_v1".into()))
+        );
+        assert_eq!(
+            rows[0].metric("cumulative_valid_tokens"),
+            Some(&MetricValue::UInt64(9_007_199_254_740_993))
+        );
+        assert_eq!(
+            rows[0].metric("cumulative_model_flops"),
+            Some(&MetricValue::Float64(123.5))
+        );
+        assert_eq!(rows[1].metric("cumulative_model_flops"), None);
         assert_eq!(
             rows[0].payload_json.parse::<serde_json::Value>().unwrap()["payload"]["n_valid_tokens"],
             json!(99)

@@ -43,7 +43,7 @@ Defects found and fixed by these tests, each with a regression test:
 | A11 | Partial CPU | `schedules_have_explicit_boundary_indices` and the real CLI resume fixture verify WSD. The worker emitted the expected matrix LR at each update and kept the decay coefficient constant across warmup, hold and decay. Research sweeps were not run. |
 | A12 | Partial CPU | `unequal_microbatches_match_concatenation_and_flush_at_exhaustion` and `clipping_rejects_nonfinite_gradients_without_mutating_slots` pass. |
 | A13 | CPU fixture verified | `cpu_fixture_through_cli_worker` imported the fixture, trained BPE on train only, prepared all three splits, trained from random weights with AdamW, persisted the metrics and generated `"  eed"` from the saved checkpoint. Same-batch training CE fell from 5.608897 to 3.845372. |
-| A14 | Partial CPU | SFT, LoRA, DPO, GRPO and distillation each have oracle and real-update tests that pass (`lillm-train posttrain::tests`, `posttrain::grpo::tests`). None is wired into the worker yet. |
+| A14 | Partial CPU | Full SFT and LoRA SFT run through the worker from the same verified pretraining checkpoint. The fixture checks held-out scoring against an unchanged control, native adapter/resume parity, independent merge and generation. DPO, GRPO and distillation have library update tests but no worker dispatch yet. |
 | A15 | Partial CPU | The real worker published INT8 and signed packed INT4 SafeTensors. Both were reloaded and scored against FP32 on the same frozen raw test bytes. API and CLI refused same-size corruption. Studio and wider research comparisons remain open. |
 | A16 | Partial CPU | Sampling order, seed replay, sign-aware penalty, UTF-8 streaming, stop reasons, cancellation and cached-versus-full-prefix parity across depths 1, 3 and 4 pass (`lillm-inference sampling::tests`, `generation::tests`). |
 | A17 | Partial CPU | The CLI fixture checks held-out CE 4.570322, perplexity 96.575249 and BPB 5.274866 against an independent f64 log-sum-exp on the frozen validation batch. Multi-run matched-quality and cost comparisons remain open. |
@@ -60,14 +60,14 @@ Defects found and fixed by these tests, each with a regression test:
 | A28 | Partial CPU | Ledger migrations preserve spend, holds and releases and block new jobs on inconsistent history. `lillm-activate-energy-ledger` performs the one-way cutover. Reconciled physical spend is open. |
 | A29 | Partial CPU | Dense and Loop GatedNorm pass an independent f64 oracle, central differences and saturation tests. Both gate projections update with AdamW and survive exact native resume and bundle reload. The worker records bounded statistics per logical block and produces matching cached/full-prefix generation. Mixed precision is unqualified. |
 | A30 | CPU fixture verified | K=2/4 read/write against an independent f64 oracle, central differences, exact counts, shared unroll, cache, branch state size and canonical reload pass. The K=2 Loop worker fixture lowers same-batch CE and reproduces all five updates, final weights and optimiser state across cancellation and restart. |
-| A31 | Open | Hashed n-gram memory, deterministic collision metrics, split isolation and bundle/resume evidence. |
+| A31 | CPU fixture verified | Dense/Loop hash vectors, segment and future isolation, duplicate gradients, reserved rows, cache reset and native reload pass. The Loop worker learns both tables and the projection, records collisions on training slots, keeps row zero fixed, and resumes weights and optimiser state exactly. |
 | A32 | Open | Logical Muon slices, head splitting, Polar Express and measured timing. Existing Muon tests do not cover these. |
 | A33 | Open | Advanced fixed-batch recipes, stress diagnostics, nullable telemetry and end-to-end workflows. |
-| A34 | Partial CPU | Dense and Loop GatedNorm and widened residual reload from canonical SafeTensors and explicitly reject ONNX/GGUF. Strict Qwen rejects both. Hashed-memory compatibility remains open. |
+| A34 | Partial CPU | Dense and Loop GatedNorm, widened residual and hashed memory reload from canonical SafeTensors. External graph exports reject these native variants; strict Qwen rejects their configurations. Full variant workflows in Studio remain open. |
 | A35 | Partial CPU | Prepared data permits all training documents by default. Deterministic shard/cursor tests exist; exact epoch and repeat/unique exposure accounting remain open. |
 | A36 | Open | Train-only curriculum scoring, ordering, transition and resume evidence. |
 | A37 | Open | EMA and checkpoint averaging, independent arithmetic, provenance and export/eval parity. |
-| A38 | Partial CPU | First-crossing calculations pass hand-calculated discrete and linear cases, noisy loss, gaps, unreachable thresholds, provenance mismatch and zero denominators. No CLI/API query reads these results from verified run trajectories yet. |
+| A38 | Partial CPU | CLI and HTTP compare validation on the same proven raw bytes. The two-run fixture independently checks valid tokens and estimated FLOPs at the crossing, verifies the checkpoint watermarks and digests, and replays the same result after a later event is appended. Wall time, energy and cost remain unavailable without aligned accounting evidence; shared-checkpoint adaptation comparisons are not exposed. |
 | A39 | Partial CPU | The worker's FLOP estimate uses actual packed positions and logical depth, with an independent fixture count of read/write projections. Precision-qualified MFU and disjoint goodput accounting remain open. |
 | A40 | Open | Fixed-TPP and minimum-horizon screening with comparable validation and explicit elimination evidence. |
 | A41 | Open | Persisted statistical unigram, bigram and trigram models with independent probability, held-out metric and generation checks. |
@@ -165,6 +165,14 @@ The fixture checks every logical block's branch diagnostics, cached/full-prefix
 parity and SafeTensors reload. A separate cancellation fixture compares losses,
 sampled depths, schedule, tensor values and counters through exact resume.
 
+## Hashed n-gram memory
+
+The hashed-memory Loop fixture lowered same-batch CE from `5.592329` to
+`3.773582`. Its validation BPB was `5.260818` and it generated `"  is"`.
+The fixture verifies that training updates both tables and the projection,
+that reserved rows stay zero, and that exact restart restores the tables and
+optimiser state. It does not show improvement over a matched control.
+
 ## TinyStories acquisition
 
 The pinned download needs `1,943,728,838` raw bytes and about 2.2 GB for
@@ -178,7 +186,7 @@ only with approved electricity terms and the reconciled project ledger.
 
 - `cargo deny check` (2026-11-30): advisories, bans, licences and sources passed; duplicate-version warnings remain.
 - `rustix` 1 is approved in [ADR-032](adr/032-dependency-governance.md) for safe OS interfaces; it introduces no repository `unsafe`.
-- Post-training stages, benchmark and qualification still reject with an explicit reason.
+- DPO, GRPO, distillation, benchmark and qualification remain unavailable through the worker.
 
 ## Electricity
 

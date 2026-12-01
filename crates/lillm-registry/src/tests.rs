@@ -1391,6 +1391,102 @@ async fn queue_lifecycle_projects_current_primary_across_recovery_and_restart() 
 }
 
 #[tokio::test]
+async fn staged_checkpoint_rename_requires_live_fence_and_current_head() {
+    let db = Db::open_in_memory().await.unwrap();
+    let fixture = registry_fixture(&db).await;
+    let queue = db.jobs();
+    let registry = db.registry();
+    let claim = queue.claim_next(&worker(46, false)).await.unwrap().unwrap();
+    let stale = ClaimedJob {
+        fence: claim.fence + 1,
+        ..claim.clone()
+    };
+    let checkpoint = CheckpointRecord {
+        id: Uuid::now_v7(),
+        ..fixture.checkpoint.clone()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let pending = root.path().join("pending");
+    let published = root.path().join("published");
+    let commit = || std::fs::rename(&pending, &published);
+    std::fs::write(&pending, b"checkpoint payload").unwrap();
+    assert!(
+        matches!(
+            registry.for_attempt(&stale)
+                .publish_staged_run_checkpoint(&checkpoint, None, &published, commit).await,
+            Err(RegistryError::StaleFence(id)) if id == claim.record.id
+        ),
+        "a stale claim cannot publish the checkpoint"
+    );
+    let live = registry.for_attempt(&claim);
+    assert!(
+        !live
+            .publish_staged_run_checkpoint(
+                &checkpoint,
+                Some(fixture.checkpoint.id),
+                &published,
+                commit,
+            )
+            .await
+            .unwrap(),
+        "even a live claim must publish against the exact run head"
+    );
+    assert!(
+        pending.is_file() && !published.exists(),
+        "rejections do not invoke the rename"
+    );
+    assert!(
+        matches!(
+            live.publish_staged_run_checkpoint(&checkpoint, None, &published, || {
+                std::fs::rename(root.path().join("missing"), &published)
+            })
+            .await,
+            Err(RegistryError::Filesystem { .. })
+        ),
+        "rename errors abort publication"
+    );
+    assert_eq!(
+        registry
+            .get_run(fixture.run.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_checkpoint_id,
+        None,
+        "rejected publications did not change the head"
+    );
+    assert!(
+        registry
+            .get_checkpoint(checkpoint.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the insert rolled back"
+    );
+    assert!(
+        live.publish_staged_run_checkpoint(&checkpoint, None, &published, commit)
+            .await
+            .unwrap(),
+        "the live claim moves the file and exposes its row and head together"
+    );
+    assert_eq!(
+        std::fs::read(&published).unwrap(),
+        b"checkpoint payload",
+        "the committed bytes are visible"
+    );
+    assert_eq!(
+        registry
+            .get_run(fixture.run.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_checkpoint_id,
+        Some(checkpoint.id),
+        "the head points at the committed file"
+    );
+}
+
+#[tokio::test]
 async fn queue_lifecycle_cancelled_resume_requires_verified_current_native_checkpoint() {
     let db = Db::open_in_memory().await.unwrap();
     let fixture = registry_fixture(&db).await;

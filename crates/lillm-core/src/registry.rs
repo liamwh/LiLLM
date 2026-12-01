@@ -1,5 +1,7 @@
 //! Architecture-only parameter layout and nominal compute accounting.
 
+use serde::Serialize;
+
 use crate::config::{Activation, ConfigError, ModelConfig, TrainingLoops, invalid};
 use crate::units::ParamCount;
 
@@ -8,6 +10,10 @@ use crate::units::ParamCount;
 pub enum ParamKind {
     /// Input token table or output head.
     Embedding,
+    /// N-gram lookup table with a reserved row, AdamW and zero decay.
+    NgramTable,
+    /// Bias-free projection of concatenated n-gram lookups.
+    NgramProjection,
     /// Attention projection weight.
     AttentionMatrix,
     /// Feed-forward projection weight.
@@ -23,9 +29,9 @@ pub enum ParamKind {
 /// Default hybrid optimizer group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimGroup {
-    /// Embeddings, layer gains, norm and residual gate projections and scalars.
+    /// Embeddings, n-gram tables, gains, gate projections and scalars.
     AdamW,
-    /// Attention and MLP matrices.
+    /// Attention, MLP and n-gram memory projections.
     Muon,
 }
 
@@ -54,7 +60,10 @@ pub struct ParamSpec {
 /// `2*K*d*r + K*K*d` gate weights for widened residual. Shared blocks appear
 /// once irrespective of loop depth.
 pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError> {
-    use ParamKind::{AttentionMatrix, Embedding, MlpMatrix, NormGateMatrix, NormScale, Scalar};
+    use ParamKind::{
+        AttentionMatrix, Embedding, MlpMatrix, NgramProjection, NgramTable, NormGateMatrix,
+        NormScale, Scalar,
+    };
     let s = cfg.shape();
     let d = s.d_model;
     let kv = s.n_kv_heads * s.d_head;
@@ -74,8 +83,8 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
             shape: shape.to_vec(),
             count: ParamCount::new(count),
             optimizer_group: match kind {
-                AttentionMatrix | MlpMatrix => OptimGroup::Muon,
-                Embedding | NormScale | NormGateMatrix | Scalar => OptimGroup::AdamW,
+                AttentionMatrix | MlpMatrix | NgramProjection => OptimGroup::Muon,
+                Embedding | NgramTable | NormScale | NormGateMatrix | Scalar => OptimGroup::AdamW,
             },
             aliases: alias.into_iter().map(str::to_owned).collect(),
         });
@@ -140,10 +149,31 @@ pub fn parameter_layout(cfg: &ModelConfig) -> Result<Vec<ParamSpec>, ConfigError
     if cfg.recurrence().is_some_and(|r| r.injection_learned) {
         add("loop_injection_alpha".into(), Scalar, &[1], None)?;
     }
+    if let Some(memory) = cfg.ngram_memory() {
+        for (order, buckets) in memory.tables() {
+            let name = if order == 2 {
+                "ngram.bigram"
+            } else {
+                "ngram.trigram"
+            };
+            add(
+                name.into(),
+                NgramTable,
+                &[buckets as usize + 1, memory.width],
+                None,
+            )?;
+        }
+        add(
+            "ngram.projection".into(),
+            NgramProjection,
+            &[d, memory.projection_width()],
+            None,
+        )?;
+    }
     Ok(layout)
 }
 
-/// Count the unique trainable elements, including norm scales and learned alpha.
+/// Count distinct stored parameter elements, including masked n-gram rows.
 pub fn count_unique_parameters(cfg: &ModelConfig) -> Result<ParamCount, ConfigError> {
     let s = cfg.shape();
     let d = s.d_model as u128;
@@ -167,10 +197,74 @@ pub fn count_unique_parameters(cfg: &ModelConfig) -> Result<ParamCount, ConfigEr
     let block = matrices + norm;
     let embeddings = if cfg.embeddings().tied { 1 } else { 2 } * s.vocab_size as u128 * d;
     let alpha = u128::from(cfg.recurrence().is_some_and(|r| r.injection_learned));
-    let total = block * u128::from(s.n_layers) + embeddings + d + alpha;
+    let [tables, _, projection] = ngram_elements(cfg);
+    let total = block * u128::from(s.n_layers) + embeddings + d + alpha + tables + projection;
     u64::try_from(total)
         .map(ParamCount::new)
         .map_err(|_| invalid("shape", "unique parameter count overflows u64"))
+}
+
+/// Count distinct elements that can learn, excluding reserved n-gram rows.
+pub fn count_trainable_parameters(cfg: &ModelConfig) -> Result<ParamCount, ConfigError> {
+    let [_, reserved, _] = ngram_elements(cfg);
+    Ok(ParamCount::new(
+        count_unique_parameters(cfg)?.get() - reserved as u64,
+    ))
+}
+
+fn ngram_elements(cfg: &ModelConfig) -> [u128; 3] {
+    cfg.ngram_memory().map_or([0; 3], |memory| {
+        let rows: u128 = memory
+            .tables()
+            .map(|(_, buckets)| u128::from(buckets) + 1)
+            .sum();
+        [
+            rows * memory.width as u128,
+            memory.projection_width() as u128,
+            memory.projection_width() as u128 * cfg.shape().d_model as u128,
+        ]
+    })
+}
+
+/// Extra FP32 storage and table traffic for hashed n-gram memory. Optimiser
+/// moments are dense, including reserved rows. No host model offload is assumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NgramCost {
+    /// Elements in all lookup tables, including reserved rows.
+    pub table_parameters: ParamCount,
+    /// Elements in the masked row zero of each table.
+    pub reserved_parameters: ParamCount,
+    /// Elements in the one bias-free projection.
+    pub projection_parameters: ParamCount,
+    /// Bytes for all added FP32 parameter tensors.
+    pub weight_bytes_fp32: u64,
+    /// Two dense FP32 moments for the lookup tables, under either optimiser.
+    pub adamw_table_state_bytes_fp32: u64,
+    /// Bytes of added moments under all-AdamW.
+    pub adamw_state_bytes_fp32: u64,
+    /// Bytes of added moments under AdamW tables and one Muon projection moment.
+    pub hybrid_state_bytes_fp32: u64,
+    /// F32 row bytes read by the forward gathers per executed input slot.
+    pub embedding_read_bytes_fp32_per_token: u64,
+}
+
+/// Account for extra n-gram weights, dense state and forward embedding reads.
+pub fn ngram_cost(cfg: &ModelConfig) -> Result<Option<NgramCost>, ConfigError> {
+    let [tables, reserved, projection] = ngram_elements(cfg);
+    if tables == 0 {
+        return Ok(None);
+    }
+    let narrow = |n| u64::try_from(n).map_err(|_| invalid("ngram", "FP32 size overflows u64"));
+    Ok(Some(NgramCost {
+        table_parameters: ParamCount::new(narrow(tables)?),
+        reserved_parameters: ParamCount::new(narrow(reserved)?),
+        projection_parameters: ParamCount::new(narrow(projection)?),
+        weight_bytes_fp32: narrow(4 * (tables + projection))?,
+        adamw_table_state_bytes_fp32: narrow(8 * tables)?,
+        adamw_state_bytes_fp32: narrow(8 * (tables + projection))?,
+        hybrid_state_bytes_fp32: narrow(8 * tables + 4 * projection)?,
+        embedding_read_bytes_fp32_per_token: narrow(4 * reserved)?,
+    }))
 }
 
 /// Block applications at fixed training depth, or at the maximum sampled training depth.
@@ -218,9 +312,10 @@ pub fn flops_estimate(cfg: &ModelConfig, tokens: u64) -> FlopsEstimate {
 /// forward product and two reverse products. The QK and AV products each cost
 /// `6 * tokens * positions * n_q_heads * d_head * depth`. `tokens` includes
 /// padding and `depth` counts logical applications, not unique blocks. The
-/// vocabulary projection is included even when its weights are tied. Masks,
-/// embedding lookup, pointwise operators, norms and optimiser work aren't
-/// counted as skipped or included in the projection estimate.
+/// vocabulary projection is included even when its weights are tied. Hashed
+/// memory adds one projection per position before any block or residual-branch
+/// expansion. Masks, embedding lookup (see [`ngram_cost`]), pointwise
+/// operators, norms and optimiser work aren't included.
 pub fn training_flops(cfg: &ModelConfig, tokens: u64, positions: usize, depth: u32) -> (f64, f64) {
     let s = cfg.shape();
     let d = s.d_model as f64;
@@ -238,10 +333,13 @@ pub fn training_flops(cfg: &ModelConfig, tokens: u64, positions: usize, depth: u
     });
     let block_weights =
         2.0 * d * (q + kv) + ffn_projections * d * s.mlp.hidden as f64 + gate_weights;
+    let ngram_projection = cfg
+        .ngram_memory()
+        .map_or(0.0, |memory| d * memory.projection_width() as f64);
     let repeated = f64::from(depth);
     let scale = 6.0 * tokens as f64;
     (
-        scale * (repeated * block_weights + s.vocab_size as f64 * d),
+        scale * (repeated * block_weights + s.vocab_size as f64 * d + ngram_projection),
         2.0 * scale * positions as f64 * q * repeated,
     )
 }

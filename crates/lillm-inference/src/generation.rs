@@ -20,7 +20,7 @@ pub enum PrefixMode {
     Full,
     /// Prefill once and append one token at a time.
     Cached {
-        /// Maximum projected resident KV storage, excluding transient tensors.
+        /// Maximum projected resident K/V and n-gram history storage.
         max_cache_bytes: usize,
     },
 }
@@ -88,7 +88,7 @@ pub struct GenerationSummary {
     pub elapsed: Duration,
     /// Completion tokens per elapsed second, when defined.
     pub tokens_per_second: Option<f64>,
-    /// Maximum resident K/V tensor bytes observed, not peak allocator usage.
+    /// Maximum resident K/V and n-gram history bytes observed, not peak allocator usage.
     pub cache_bytes: usize,
 }
 
@@ -200,7 +200,9 @@ impl Generator<'_> {
                     .len()
                     .saturating_add(config.max_new_tokens)
                     .min(shape.context_length);
-                if requested > prompt.len() {
+                if requested == prompt.len() {
+                    None
+                } else {
                     let mut max_positions = prompt.len();
                     while max_positions < requested - 1 {
                         max_positions = max_positions.saturating_mul(2).min(shape.context_length);
@@ -214,24 +216,27 @@ impl Generator<'_> {
                         DType::F32.size(),
                     ]
                     .into_iter()
-                    .try_fold(1, usize::checked_mul);
+                    .try_fold(1, usize::checked_mul)
+                    .zip(KvCache::ngram_history_bytes(self.model.config(), 1))
+                    .and_then(|(kv, history)| kv.checked_add(history));
                     if bytes.is_none_or(|bytes| bytes > max_cache_bytes) {
                         return Err(GenerationError::CacheLimit(max_cache_bytes));
                     }
+                    Some(KvCache::new_keyed(
+                        self.model.config(),
+                        1,
+                        CacheKey {
+                            model_digest: self.model_digest.into(),
+                            tokenizer_digest: self.tokenizer_digest.into(),
+                            loop_count: config.loop_count,
+                        },
+                        DType::F32,
+                        self.device,
+                    )?)
                 }
-                Some(KvCache::new_keyed(
-                    self.model.config(),
-                    1,
-                    CacheKey {
-                        model_digest: self.model_digest.into(),
-                        tokenizer_digest: self.tokenizer_digest.into(),
-                        loop_count: config.loop_count,
-                    },
-                    DType::F32,
-                    self.device,
-                )?)
             }
         };
+        let mut cache_bytes = 0;
         let mut summary = decode(
             prompt,
             shape.context_length,
@@ -250,11 +255,18 @@ impl Generator<'_> {
                     config.loop_count,
                     cache.as_mut(),
                 )?;
-                Ok((!cancelled()).then_some(logits))
+                cache_bytes = cache.as_ref().map_or(0, KvCache::bytes);
+                if cancelled() {
+                    if let Some(cache) = &mut cache {
+                        cache.reset();
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(logits))
             },
             emit,
         )?;
-        summary.cache_bytes = cache.as_ref().map_or(0, KvCache::bytes);
+        summary.cache_bytes = cache_bytes;
         Ok(summary)
     }
 }

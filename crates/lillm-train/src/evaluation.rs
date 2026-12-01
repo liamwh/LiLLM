@@ -6,11 +6,13 @@ use burn::module::Module;
 use burn::prelude::{Bool, Device, Tensor};
 use burn::tensor::{DType, TensorData, activation::log_softmax};
 use lillm_core::model::Model;
+use lillm_data::tokenizer::BpeTokenizer;
 use lillm_data::units::TokenCount;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::config::check_depth;
-use crate::pretrain::{BatchSource, Control, StopReason, TrainError};
+use crate::config::{Sha256Digest, check_depth};
+use crate::pretrain::{Batch, BatchSource, Control, StopReason, TrainError};
 
 /// Evaluation never changes the training iterator, optimiser or RNG stream.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +47,9 @@ pub struct EvaluationReport {
     pub raw_bytes: Option<u64>,
     /// `text_sum_nll / (ln(2) * raw_bytes)`, absent without raw-byte provenance.
     pub bits_per_byte: Option<f64>,
+    /// Ordered scored natural target bytes bound to their immutable source
+    /// split and byte policy. Legacy and unproven coverage is absent.
+    pub raw_coverage: Option<Sha256Digest>,
     /// Number of micro-batches scored.
     pub batches: u64,
     /// Source returned end-of-stream before the batch cap, so coverage is complete.
@@ -86,6 +91,12 @@ pub fn evaluate<S: BatchSource>(
     let mut cursor = start.clone();
     let mut totals = Totals::default();
     let mut exhausted = false;
+    let mut coverage = source.scored_text().map(|(raw_split, _)| {
+        let mut hash = Sha256::new();
+        hash.update(b"lillm-natural-target-coverage-v1");
+        hash.update(raw_split.as_bytes());
+        hash
+    });
     for _ in 0..options.max_batches.get() {
         if let Control::Stop(reason) = authorize()? {
             return Ok(EvaluationOutcome::Stopped(reason));
@@ -101,6 +112,12 @@ pub fn evaluate<S: BatchSource>(
             return Err(TrainError::Batch(
                 "evaluation mixed batches with and without raw-byte provenance",
             ));
+        }
+        if let Some(hash) = &mut coverage {
+            let (_, tokenizer) = source.scored_text().ok_or(TrainError::Provenance(
+                "scored text provenance changed during evaluation",
+            ))?;
+            hash_scored_bytes(hash, tokenizer, &batch)?;
         }
         let [rows, positions] = [batch.rows, batch.sequence_len];
         let natural = batch.byte_lengths.as_ref().map(|bytes| {
@@ -127,9 +144,44 @@ pub fn evaluate<S: BatchSource>(
         totals.batches += 1;
         cursor = next;
     }
+    let raw_coverage = coverage
+        .filter(|_| totals.bytes != 0)
+        .map(|hash| Sha256Digest::from(<[u8; 32]>::from(hash.finalize())));
     totals
-        .report(exhausted, options.loop_count)
+        .report(exhausted, options.loop_count, raw_coverage)
         .map(EvaluationOutcome::Complete)
+}
+
+// Concatenate natural piece bytes, not token IDs or per-token hashes:
+// different tokenisations of the same ordered labelled bytes compare equally.
+fn hash_scored_bytes(
+    hash: &mut Sha256,
+    tokenizer: &BpeTokenizer,
+    batch: &Batch,
+) -> Result<(), TrainError> {
+    let lengths = batch.byte_lengths.as_deref().ok_or(TrainError::Provenance(
+        "scored text provenance requires per-target byte lengths",
+    ))?;
+    for (&token, &len) in batch.target_ids.iter().zip(lengths) {
+        if len == 0 {
+            continue;
+        }
+        let Some(piece) = u16::try_from(token)
+            .ok()
+            .and_then(|id| tokenizer.token_bytes(id))
+        else {
+            return Err(TrainError::Provenance(
+                "natural target has no reversible bytes",
+            ));
+        };
+        if piece.len() != len as usize {
+            return Err(TrainError::Provenance(
+                "natural target byte count disagrees with tokenizer",
+            ));
+        }
+        hash.update(piece);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -149,6 +201,7 @@ impl Totals {
         self,
         exhausted: bool,
         loop_count: Option<u32>,
+        raw_coverage: Option<Sha256Digest>,
     ) -> Result<EvaluationReport, TrainError> {
         if self.valid == TokenCount::ZERO {
             return Err(TrainError::Batch("evaluation selected no targets"));
@@ -170,6 +223,7 @@ impl Totals {
             raw_bytes: has_raw.then_some(self.bytes),
             bits_per_byte: (self.bytes != 0)
                 .then(|| self.text_sum_nll / (std::f64::consts::LN_2 * self.bytes as f64)),
+            raw_coverage,
             batches: self.batches,
             exhausted,
             loop_count,

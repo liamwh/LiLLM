@@ -540,6 +540,16 @@ async fn validate_spec(db: &Db, spec: &JobSpec, kind: JobKind) -> ApiResult<Opti
             run_id,
             config_toml,
             resume_checkpoint_id,
+        }
+        | JobSpec::Sft {
+            run_id,
+            config_toml,
+            resume_checkpoint_id,
+        }
+        | JobSpec::Lora {
+            run_id,
+            config_toml,
+            resume_checkpoint_id,
         } => {
             parse_config(config_toml)?;
             let run = registry
@@ -575,41 +585,11 @@ async fn validate_spec(db: &Db, spec: &JobSpec, kind: JobKind) -> ApiResult<Opti
             }
             return Ok(Some(*run_id));
         }
-        JobSpec::Sft {
-            run_id,
-            config_toml,
-        }
-        | JobSpec::Lora {
-            run_id,
-            config_toml,
-        }
-        | JobSpec::Dpo {
-            run_id,
-            config_toml,
-        }
-        | JobSpec::Grpo {
-            run_id,
-            config_toml,
-        }
-        | JobSpec::Distill {
-            run_id,
-            config_toml,
-        } => {
-            parse_config(config_toml)?;
-            let run = registry
-                .get_run(*run_id)
-                .await?
-                .ok_or_else(|| ApiError::missing("Register the run before submitting its job"))?;
-            if run.kind != kind
-                || run.config_toml != *config_toml
-                || run.status != JobStatus::Queued
-            {
-                return Err(ApiError::conflict(
-                    "run_conflict",
-                    "Submission does not match a queued registered run and configuration",
-                ));
-            }
-            return Ok(Some(*run_id));
+        JobSpec::Dpo { .. } | JobSpec::Grpo { .. } | JobSpec::Distill { .. } => {
+            return Err(ApiError::unavailable(
+                "worker_unavailable",
+                "DPO, GRPO and distillation are not available as worker jobs",
+            ));
         }
         JobSpec::Evaluate {
             run_id,

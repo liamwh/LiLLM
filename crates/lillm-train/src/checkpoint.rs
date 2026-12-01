@@ -172,6 +172,42 @@ pub struct Published {
     pub manifest: Manifest,
 }
 
+/// Complete, synced checkpoint that is still private until its final rename.
+pub struct PendingCheckpoint {
+    dir: tempfile::TempDir,
+    published: Published,
+    bytes: u64,
+}
+
+impl PendingCheckpoint {
+    /// Final identity and manifest, for preparing a fenced registry write.
+    #[must_use]
+    pub fn publication(&self) -> &Published {
+        &self.published
+    }
+
+    /// Combined length of the manifest and all payloads.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Commit by an atomic no-replace rename and parent-directory sync.
+    /// Call inside the registry's live-claim publication fence.
+    pub fn publish(self) -> io::Result<Published> {
+        let Self { dir, published, .. } = self;
+        rename_no_replace(dir.path(), &published.path)?;
+        let root = published.path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "checkpoint has no parent directory",
+            )
+        })?;
+        File::open(root)?.sync_all()?;
+        Ok(published)
+    }
+}
+
 /// Durable publication or validated restoration failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointError {
@@ -222,12 +258,25 @@ pub fn publish<M: Module, S: Serialize>(
     optimizer: &GroupedOptimizer,
     state: &S,
 ) -> Result<Published, CheckpointError> {
+    let pending = stage_model(root, metadata, model, optimizer, state)?;
+    let path = pending.publication().path.clone();
+    at(&path, pending.publish())
+}
+
+/// Prepare full native model and optimiser records without exposing them.
+pub fn stage_model<M: Module, S: Serialize>(
+    root: &Path,
+    metadata: Metadata,
+    model: &M,
+    optimizer: &GroupedOptimizer,
+    state: &S,
+) -> Result<PendingCheckpoint, CheckpointError> {
     if metadata.stage == Stage::Lora {
         return Err(CheckpointError::Invalid(
             "LoRA requires separate adapter and merged decoder records",
         ));
     }
-    publish_records(
+    stage_records(
         root,
         metadata,
         model.clone().into_record(),
@@ -237,24 +286,22 @@ pub fn publish<M: Module, S: Serialize>(
     )
 }
 
-/// Publish trainable adapter tensors, their optimiser state and the merged
-/// decoder as distinct records. Exact LoRA resume also needs the immutable
-/// unmerged parent model identified by the objective-specific lineage/state.
-pub fn publish_lora<M: Module, S: Serialize>(
+/// Prepare separate decoder and adapter records without exposing them.
+pub(crate) fn stage_lora<M: Module, S: Serialize>(
     root: &Path,
     metadata: Metadata,
     merged: &Model,
     adapters: &M,
     optimizer: &GroupedOptimizer,
     state: &S,
-) -> Result<Published, CheckpointError> {
+) -> Result<PendingCheckpoint, CheckpointError> {
     if metadata.stage != Stage::Lora || metadata.model != *merged.config() {
         return Err(CheckpointError::Invalid(
             "LoRA stage or merged architecture mismatch",
         ));
     }
     let merged_parameters = decoder_membership(merged)?;
-    publish_records(
+    stage_records(
         root,
         metadata,
         merged.clone().into_record(),
@@ -264,14 +311,14 @@ pub fn publish_lora<M: Module, S: Serialize>(
     )
 }
 
-fn publish_records<S: Serialize>(
+fn stage_records<S: Serialize>(
     root: &Path,
     metadata: Metadata,
     model: ModuleRecord,
     adapters: Option<(ModuleRecord, Vec<Membership>)>,
     optimizer: &GroupedOptimizer,
     state: &S,
-) -> Result<Published, CheckpointError> {
+) -> Result<PendingCheckpoint, CheckpointError> {
     if metadata.precision != Precision::F32 {
         return Err(CheckpointError::Invalid("unsupported checkpoint precision"));
     }
@@ -314,15 +361,25 @@ fn publish_records<S: Serialize>(
     };
     validate_pack(&dir.join(WEIGHTS), decoder_parameters(&manifest))?;
     write_json(&dir.join(MANIFEST), &manifest)?;
-    let digest = fingerprint(&dir.join(MANIFEST))?.sha256;
-    let final_path = root.join(digest.to_string());
+    let fingerprint = fingerprint(&dir.join(MANIFEST))?;
+    let bytes = [
+        files.model.bytes,
+        files.optimizer.bytes,
+        files.state.bytes,
+        files.adapters.map_or(0, |file| file.bytes),
+    ]
+    .into_iter()
+    .try_fold(fingerprint.bytes, u64::checked_add)
+    .ok_or(CheckpointError::Invalid("checkpoint byte count overflow"))?;
     sync_dir(dir)?;
-    rename_no_replace(dir, &final_path)?;
-    sync_dir(root)?;
-    Ok(Published {
-        path: final_path,
-        digest,
-        manifest,
+    Ok(PendingCheckpoint {
+        dir: stage,
+        published: Published {
+            path: root.join(fingerprint.sha256.to_string()),
+            digest: fingerprint.sha256,
+            manifest,
+        },
+        bytes,
     })
 }
 
@@ -397,9 +454,7 @@ pub fn load_native<M: Module, S: DeserializeOwned>(
 ) -> Result<(M, GroupedOptimizer, S, Manifest), CheckpointError> {
     let manifest = verify(path)?;
     let model = if manifest.files.adapters.is_some() {
-        let record = path.join(ADAPTERS);
-        validate_pack(&record, &manifest.parameters)?;
-        model.try_load_record(ModuleRecord::load(record)?)?
+        restore_adapter(path, model, &manifest)?
     } else {
         restore_model(path, model, &manifest)?
     };
@@ -420,6 +475,16 @@ pub(crate) fn restore_model<M: Module>(
 ) -> Result<M, CheckpointError> {
     validate_pack(&path.join(WEIGHTS), decoder_parameters(manifest))?;
     Ok(model.try_load_record(ModuleRecord::load(path.join(WEIGHTS))?)?)
+}
+
+pub(crate) fn restore_adapter<M: Module>(
+    path: &Path,
+    adapters: M,
+    manifest: &Manifest,
+) -> Result<M, CheckpointError> {
+    let record = path.join(ADAPTERS);
+    validate_pack(&record, &manifest.parameters)?;
+    Ok(adapters.try_load_record(ModuleRecord::load(record)?)?)
 }
 
 pub(crate) fn restore_optimizer(
@@ -633,18 +698,18 @@ fn sync_dir(dir: &Path) -> Result<(), CheckpointError> {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_no_replace(from: &Path, to: &Path) -> Result<(), CheckpointError> {
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    at(
-        to,
-        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from),
-    )
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn rename_no_replace(from: &Path, to: &Path) -> Result<(), CheckpointError> {
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     if to.symlink_metadata().is_ok() {
-        return Err(CheckpointError::Invalid("destination already exists"));
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "checkpoint destination already exists",
+        ));
     }
-    at(to, fs::rename(from, to))
+    fs::rename(from, to)
 }

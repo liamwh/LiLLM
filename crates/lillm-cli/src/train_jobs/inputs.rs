@@ -153,7 +153,7 @@ impl Prepared {
         rows: NonZeroU64,
         seed: u64,
         epochs: NonZeroUsize,
-    ) -> Result<ShardSource> {
+    ) -> Result<ShardSource<'_>> {
         self.tokenizer.check(model, identity.tokenizer)?;
         let seq = self.collection.seq_len as usize;
         if seq != model.shape().context_length {

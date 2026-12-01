@@ -740,6 +740,48 @@ impl SnapshotRecords<'_> {
     }
 }
 
+/// Visit a checkpoint's committed stream prefix from an already opened descriptor.
+///
+/// Capture the file length and enforce the caller's byte cap before calling.
+/// The returned SHA-256 covers only the requested prefix, including newlines.
+/// A caller must discard results collected by `visit` if validation fails.
+pub fn visit_checkpoint_prefix(
+    file: File,
+    path: &Path,
+    stream: StreamId,
+    watermark: u64,
+    captured_len: u64,
+    mut visit: impl FnMut(RawEvent),
+) -> Result<[u8; 32], JsonlError> {
+    let mut snapshot = ExportSnapshot::capture(file, path, stream, captured_len, &mut || false)?;
+    if watermark > snapshot.scan.last_sequence {
+        return Err(JsonlError::SequenceBeyondWatermark {
+            path: path.to_path_buf(),
+            requested: watermark,
+            watermark: snapshot.scan.last_sequence,
+        });
+    }
+    let mut prefix = (watermark == 0).then(|| Sha256::digest([]).into());
+    let mut records = snapshot.read();
+    while let Some(event) = records.next()? {
+        if event.sequence == watermark {
+            prefix = Some(records.digest.clone().finalize().into());
+        }
+        if event.sequence <= watermark {
+            visit(event);
+        }
+    }
+    prefix.ok_or_else(|| {
+        JsonlError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "checkpoint watermark is absent from the committed stream",
+            ),
+        )
+    })
+}
+
 struct ReaderState {
     file: File,
     expected: Option<StreamId>,

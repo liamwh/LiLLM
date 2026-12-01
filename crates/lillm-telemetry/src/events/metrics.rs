@@ -1,4 +1,4 @@
-//! Typed analytics columns of the `lillm.events.v1` Parquet schema and their
+//! Typed analytics columns of the LiLLM Parquet schemas and their
 //! extraction from event payloads (spec §2.3.1, A22).
 //!
 //! # Rules
@@ -115,6 +115,10 @@ pub const METRIC_COLUMNS: &[MetricColumn] = &[
     col("split", MetricType::Utf8),
     col("phase", MetricType::Utf8),
     col("stop_reason", MetricType::Utf8),
+    col("raw_coverage_sha256", MetricType::Utf8),
+    col("byte_coverage_policy", MetricType::Utf8),
+    col("cumulative_valid_tokens", MetricType::UInt64),
+    col("cumulative_model_flops", MetricType::Float64),
 ];
 
 /// Name of the lossless payload column.
@@ -178,6 +182,31 @@ pub fn extract_metric(
     column: &str,
 ) -> Result<Option<MetricValue>, EventError> {
     let spec = metric_column(column).ok_or_else(|| EventError::UnknownColumn(column.to_owned()))?;
+    let nested = match column {
+        "raw_coverage_sha256" => Some(("raw_coverage", "sha256")),
+        "byte_coverage_policy" => Some(("raw_coverage", "policy")),
+        "cumulative_valid_tokens" => Some(("training_progress", "valid_tokens")),
+        "cumulative_model_flops" => Some(("training_progress", "estimated_model_flops")),
+        _ => None,
+    };
+    if let Some((parent, field)) = nested {
+        let value = if kind == EventKind::Validation {
+            match payload.get(parent) {
+                Some(Value::Object(fields)) => fields.get(field),
+                None | Some(Value::Null) => None,
+                Some(other) => {
+                    return Err(EventError::TypeMismatch {
+                        column: column.to_owned(),
+                        expected: "an object or null",
+                        found: describe(other),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        return convert(value, spec);
+    }
     let field = if kind == EventKind::TrainStep && column == "ce_nats" {
         "train_ce_nats"
     } else {

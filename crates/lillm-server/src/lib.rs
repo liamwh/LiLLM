@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod comparison;
 mod energy;
 mod errors;
 mod events;
@@ -12,6 +13,7 @@ mod records;
 mod resources;
 mod wire;
 
+pub use comparison::{ComparisonQuery, ComparisonReport, MatchRule, compare_pretrain_runs};
 pub use errors::AdmissionError;
 pub use jobs::admit_job;
 
@@ -173,6 +175,7 @@ fn api_routes() -> OpenApiRouter<State> {
         ))
         .routes(routes!(records::dry_run_experiment))
         .routes(routes!(records::get_experiment))
+        .routes(routes!(comparison::matched_quality))
         .routes(routes!(records::list_checkpoints))
         .routes(routes!(records::get_checkpoint))
         .routes(routes!(records::list_exports))

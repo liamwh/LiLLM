@@ -382,7 +382,15 @@ fn widened_cache_matches_full_prefix_without_storing_branches() {
     let cfg = config(4, 3, Some(true));
     let model = Model::new(&cfg, &init(55), &device).unwrap();
     let tokens = token_tensor(&device, &TOKENS, [2, 4]);
-    let state = model.embed_residual(tokens.clone());
+    let positions = token_tensor(&device, &POSITIONS, [2, 4]);
+    let state = model
+        .embed_residual(
+            tokens.clone(),
+            &positions,
+            &Tensor::ones([2, 1, 4, 4], &device),
+            &mut [],
+        )
+        .unwrap();
     let embedding = read_floats(model.embed(tokens.clone()));
     assert_eq!(
         state.dims(),

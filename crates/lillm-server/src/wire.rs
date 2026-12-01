@@ -190,15 +190,20 @@ enum JobInputSpec {
     Pretrain {
         run_id: Uuid,
         config_toml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_checkpoint_id: Option<Uuid>,
     },
     Sft {
         run_id: Uuid,
         config_toml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     Lora {
         run_id: Uuid,
         config_toml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     Dpo {
         run_id: Uuid,
@@ -309,10 +314,12 @@ mod tests {
             JobSpec::Sft {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: None,
             },
             JobSpec::Lora {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: Some(id),
             },
             JobSpec::Dpo {
                 run_id: id,

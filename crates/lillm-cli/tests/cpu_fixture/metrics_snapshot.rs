@@ -1,18 +1,20 @@
 use std::fs;
 use std::path::Path;
 
-use axum::body::to_bytes;
-use axum::http::StatusCode;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
 use lillm_registry::specs::{JobEnvelope, JobSpec};
 use lillm_registry::{Db, ExportStatus, JobRecord};
 use lillm_server::{ServerConfig, router};
-use lillm_telemetry::events::{RawEvent, StreamKind};
+use lillm_telemetry::events::{EventKind, RawEvent, StreamId, StreamKind, TrainStepPayload};
+use lillm_telemetry::jsonl::{EventClock, JsonlLog};
 use lillm_telemetry::parquet_export::{ExportManifest, PARQUET_FILE_NAME, read_back};
 use lillm_train::config::Sha256Digest;
 use serde_json::Value;
+use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{download, job};
+use super::{cli, download, job};
 
 pub(super) async fn verify(home: &Path, db: &Db, jobs: [JobRecord; 2]) {
     let runs = jobs.each_ref().map(|job| job.run_id.unwrap());
@@ -142,4 +144,165 @@ pub(super) async fn verify(home: &Path, db: &Db, jobs: [JobRecord; 2]) {
             "API manifest exposes the snapshot row count"
         );
     }
+    check_matched_quality(&app, home, db, runs).await;
+}
+
+async fn comparison(app: &axum::Router, runs: [Uuid; 2], query: &str) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/experiments/matched-quality?baseline={}&candidate={}&{query}",
+                runs[0], runs[1]
+            ))
+            .header("host", "127.0.0.1:8080")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "comparison response: {}",
+        String::from_utf8_lossy(&body)
+    );
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn check_matched_quality(app: &axum::Router, home: &Path, db: &Db, runs: [Uuid; 2]) {
+    let report = comparison(app, runs, "threshold_bpb=10").await;
+    let mut checkpoints = [Uuid::nil(); 2];
+    for (index, id) in runs.into_iter().enumerate() {
+        let run = db.registry().get_run(id).await.unwrap().unwrap();
+        let checkpoint = db
+            .registry()
+            .get_checkpoint(run.last_checkpoint_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt = checkpoint.attempt_id;
+        let stream = StreamId::new(id, attempt, StreamKind::Metrics);
+        let directory = home
+            .join("runs")
+            .join(id.to_string())
+            .join("attempts")
+            .join(attempt.to_string());
+        let bytes = fs::read(stream.path_in(&directory)).unwrap();
+        let watermark = checkpoint.metrics_json["metrics_sequence"]
+            .as_u64()
+            .unwrap();
+        let mut prefix = 0;
+        let mut tokens = 0;
+        let mut flops = 0.0;
+        let mut reached = None;
+        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+            let event: RawEvent = serde_json::from_slice(line).unwrap();
+            if event.sequence > watermark {
+                break;
+            }
+            prefix += line.len();
+            if reached.is_some() {
+                continue;
+            }
+            match event.kind {
+                EventKind::TrainStep => {
+                    let step: TrainStepPayload = serde_json::from_value(event.payload).unwrap();
+                    tokens += step.valid_tokens;
+                    flops += step.estimated_flops.unwrap();
+                }
+                EventKind::Validation
+                    if event.payload["bpb"].as_f64().is_some_and(|q| q <= 10.0) =>
+                {
+                    reached = Some((event.sequence, event.payload));
+                }
+                _ => {}
+            }
+        }
+        let (sequence, mut validation) = reached.unwrap();
+        let arm = if index == 0 { "baseline" } else { "candidate" };
+        assert_eq!(
+            report["axes"][0][arm]["value"].as_f64(),
+            Some(tokens as f64)
+        );
+        assert_eq!(report["axes"][0][arm]["reached"]["sequence"], sequence);
+        assert_eq!(report["axes"][2][arm]["value"].as_f64(), Some(flops));
+        assert_eq!(
+            report["sources"][index]["streams"][0]["inclusive_watermark"],
+            watermark
+        );
+        assert_eq!(
+            report["sources"][index]["streams"][0]["prefix_sha256"],
+            Sha256Digest::of(&bytes[..prefix]).to_string()
+        );
+        assert_eq!(
+            fs::read(stream.path_in(&directory)).unwrap(),
+            bytes,
+            "comparison does not rewrite telemetry"
+        );
+        checkpoints[index] = checkpoint.id;
+        if index == 1 {
+            // Simulate a durable log record that arrived after the chosen
+            // checkpoint. It is not part of this comparison's source prefix.
+            validation["bpb"] = serde_json::json!(0.0);
+            let (mut log, _) = JsonlLog::open(&directory, &stream).unwrap();
+            log.append(
+                EventKind::Validation,
+                &validation,
+                &EventClock::new(jiff::Timestamp::now()),
+            )
+            .unwrap();
+            log.close().unwrap();
+        }
+    }
+    assert_eq!(report["axes"][0]["efficiency_gain"].as_f64(), Some(1.0));
+    for axis in [1, 3, 4] {
+        assert_eq!(report["axes"][axis]["baseline"]["status"], "unavailable");
+        assert!(
+            report["axes"][axis]["efficiency_gain"].is_null(),
+            "no aligned wall receipt"
+        );
+    }
+    let pinned = format!(
+        "baseline_head={}&candidate_head={}",
+        checkpoints[0], checkpoints[1]
+    );
+    let replay = comparison(app, runs, &format!("{pinned}&threshold_bpb=10")).await;
+    assert_eq!(
+        replay, report,
+        "later log bytes leave sealed comparison evidence unchanged"
+    );
+    let from_cli: Value = cli(
+        home,
+        &[
+            "experiment",
+            "compare",
+            "--baseline",
+            &runs[0].to_string(),
+            "--candidate",
+            &runs[1].to_string(),
+            "--baseline-head",
+            &checkpoints[0].to_string(),
+            "--candidate-head",
+            &checkpoints[1].to_string(),
+            "--threshold-bpb",
+            "10",
+        ],
+    );
+    assert_eq!(
+        from_cli, report,
+        "CLI and API read the same pinned evidence"
+    );
+    let censored = comparison(app, runs, &format!("{pinned}&threshold_bpb=0")).await;
+    assert_eq!(
+        censored["axes"][0]["candidate"]["reason"], "threshold_not_reached",
+        "noncheckpointed validation must not create a crossing"
+    );
+    let linear = comparison(app, runs, &format!("{pinned}&threshold_bpb=10&rule=linear")).await;
+    assert_eq!(
+        linear["axes"][0]["baseline"]["reason"], "missing_bracket",
+        "a first recorded evaluation can establish an upper bound but not an interpolation"
+    );
 }

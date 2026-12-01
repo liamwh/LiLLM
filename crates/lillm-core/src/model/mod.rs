@@ -7,6 +7,7 @@ mod gated_residual;
 pub mod kv;
 pub mod lora;
 mod mlp;
+mod ngram;
 mod rms_norm;
 mod rope;
 
@@ -22,6 +23,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::config::{ConfigError, Injection, ModelConfig};
+use crate::ngram::History;
 use crate::registry::{count_unique_parameters, logical_depth};
 use crate::units::ParamCount;
 
@@ -29,6 +31,7 @@ use self::attention::causal_mask;
 use self::block::{BlockInput, BlockOutput, SublayerGateSample, TransformerBlock};
 use self::lora::{LoraAdapters, LoraError};
 use self::mlp::linear;
+use self::ngram::{NgramInput, NgramLayer};
 use self::rms_norm::rms_norm;
 use self::rope::RopeAngles;
 
@@ -86,12 +89,23 @@ fn normal_param(
     std: f64,
     device: &Device,
 ) -> Param<Tensor<2>> {
+    normal_param_with_zero_prefix(rng, dims, std, device, 0)
+}
+
+fn normal_param_with_zero_prefix(
+    rng: &mut ChaCha20Rng,
+    dims: [usize; 2],
+    std: f64,
+    device: &Device,
+    zero_prefix: usize,
+) -> Param<Tensor<2>> {
     let std = std as f32;
-    let weights = (0..dims[0] * dims[1])
-        .map(|_| {
+    let weights = (0..zero_prefix)
+        .map(|_| 0.0)
+        .chain((zero_prefix..dims[0] * dims[1]).map(|_| {
             let standard: f32 = StandardNormal.sample(rng);
             standard * std
-        })
+        }))
         .collect();
     Param::from_tensor(Tensor::from_data(TensorData::new(weights, dims), device))
 }
@@ -119,6 +133,9 @@ pub enum ModelError {
     /// A token ID is outside the vocabulary, or a position is negative.
     #[error("token ID or position ID is outside the supported range")]
     Index,
+    /// N-gram token, position or mask metadata could not be transferred.
+    #[error("could not read causal n-gram metadata")]
+    NgramMetadata,
     /// Attention/hidden capture cannot retain a training graph.
     #[error("layer capture requires a non-autodiff model (call valid())")]
     CaptureAutodiff,
@@ -140,6 +157,9 @@ pub struct ForwardInput {
     pub token_ids: Tensor<2, Int>,
     /// Nonnegative rotary positions `[B,T]`, which may reset between segments.
     pub position_ids: Tensor<2, Int>,
+    /// With hashed memory, the diagonal marks valid queries and the nearest
+    /// preceding entries mark same-segment access. A position discontinuity
+    /// starts fresh even if the mask allows access to earlier keys.
     /// True permits attention `[B,1,T,T]`; causality is enforced independently.
     pub attention_mask: Tensor<4, Bool>,
     /// Required runtime count for Loop; absent for the two dense families.
@@ -227,6 +247,7 @@ pub struct Model {
     final_norm: Param<Tensor<1>>,
     output: Option<Param<Tensor<2>>>,
     loop_injection_alpha: Option<Param<Tensor<1>>>,
+    ngram: Option<NgramLayer>,
     #[module(skip)]
     cfg: Arc<ModelConfig>,
     #[module(skip)]
@@ -280,12 +301,16 @@ impl Model {
             .recurrence()
             .filter(|r| r.injection_learned)
             .map(|r| Param::from_tensor(Tensor::full([1], r.injection_alpha, device)));
+        let ngram = cfg
+            .ngram_memory()
+            .map(|memory| NgramLayer::new(memory, s.d_model, init, &mut rng, device));
         Ok(Self {
             token_embd,
             blocks,
             final_norm,
             output,
             loop_injection_alpha,
+            ngram,
             cfg: Arc::new(cfg.clone()),
             architecture_digest: cfg.digest().into(),
         })
@@ -460,7 +485,7 @@ impl Model {
     ) -> Result<Tensor<3>, ModelError> {
         let r = resolve_loop_count(&self.cfg, loop_count)?;
         self.check_inputs(&tokens, &positions, &mask)?;
-        let x = self.embed_residual(tokens);
+        let x = self.embed_residual(tokens, &positions, &mask, cache.ngram_history())?;
         let angles = self.rotary(positions);
         let causal = causal_mask(mask, cache.cache_len(), total - cache.cache_len());
         let h = self.run(x, r, None, |index, layer, x| {
@@ -516,9 +541,9 @@ impl Model {
                 }
             }
         }
+        let x = self.embed_residual(token_ids, &position_ids, &attention_mask, &mut [])?;
         let angles = self.rotary(position_ids);
         let mask = causal_mask(attention_mask, 0, t);
-        let x = self.embed_residual(token_ids);
         let mut captures = Vec::with_capacity(requested.len());
         let mut deltas = Vec::with_capacity(if diagnostics { r as usize } else { 0 });
         let mut gate_samples = Vec::new();
@@ -609,6 +634,10 @@ impl Model {
         if tokens.device() != device || positions.device() != device || mask.device() != device {
             return Err(ModelError::Device);
         }
+        // The hashed path checks indices in its metadata readback.
+        if self.ngram.is_some() {
+            return Ok(());
+        }
         let invalid = tokens
             .clone()
             .lower_elem(0)
@@ -639,12 +668,38 @@ impl Model {
             .reshape([b, t, self.cfg.shape().d_model])
     }
 
-    fn embed_residual(&self, tokens: Tensor<2, Int>) -> Tensor<3> {
-        let state = self.embed(tokens);
-        match self.cfg.branches() {
+    fn embed_residual(
+        &self,
+        tokens: Tensor<2, Int>,
+        positions: &Tensor<2, Int>,
+        mask: &Tensor<4, Bool>,
+        history: &mut [History],
+    ) -> Result<Tensor<3>, ModelError> {
+        let memory = self
+            .ngram
+            .as_ref()
+            .zip(self.cfg.ngram_memory())
+            .map(|(layer, cfg)| {
+                layer.project(
+                    cfg,
+                    NgramInput {
+                        tokens: &tokens,
+                        positions,
+                        mask,
+                        vocab_size: self.cfg.shape().vocab_size,
+                    },
+                    history,
+                )
+            })
+            .transpose()?;
+        let mut state = self.embed(tokens);
+        if let Some(memory) = memory {
+            state = state + memory;
+        }
+        Ok(match self.cfg.branches() {
             Some(k) => gated_residual::expand(state, k),
             None => state,
-        }
+        })
     }
 
     fn collapse_residual(&self, state: Tensor<3>) -> Tensor<3> {

@@ -714,6 +714,50 @@ impl<'db> Registry<'db> {
             return Ok(false);
         }
         let mut tx = self.begin_write().await?;
+        if !Self::write_run_checkpoint(&mut tx, record, previous).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Publish an already validated checkpoint under an active claim and
+    /// atomically advance this run's head. A stale claim or head never invokes
+    /// the filesystem callback. The callback may only rename and sync; if a
+    /// crash occurs after the rename but before SQLite commits, the directory
+    /// is unregistered and cannot be selected as a source.
+    pub async fn publish_staged_run_checkpoint(
+        &self,
+        record: &CheckpointRecord,
+        previous: Option<Uuid>,
+        path: &Path,
+        publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<bool, RegistryError> {
+        if self.attempt.is_none_or(|claim| {
+            claim.record.run_id != Some(record.run_id) || claim.record.id != record.job_id
+        }) || !record.verified
+        {
+            return Ok(false);
+        }
+        let mut tx = self.begin_publish().await?;
+        if !Self::write_run_checkpoint(&mut tx, record, previous).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        publish().map_err(|source| RegistryError::Filesystem {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn write_run_checkpoint(
+        tx: &mut Transaction<'static, Sqlite>,
+        record: &CheckpointRecord,
+        previous: Option<Uuid>,
+    ) -> Result<bool, RegistryError> {
         sqlx::query(
             "INSERT INTO checkpoints (id, run_id, attempt_id, job_id, optimizer_step, kind,
              path_digest, bytes, metrics_json, parent_checkpoint_id, created_at, verified)
@@ -731,7 +775,7 @@ impl<'db> Registry<'db> {
         .bind(record.parent_checkpoint_id.encode())
         .bind(record.created_at.encode())
         .bind(record.verified.encode())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         let updated = sqlx::query(
             "UPDATE runs SET last_checkpoint_id = ?2 WHERE id = ?1 AND last_checkpoint_id IS ?3",
@@ -739,14 +783,9 @@ impl<'db> Registry<'db> {
         .bind(record.run_id.encode())
         .bind(record.id.encode())
         .bind(previous.encode())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        if updated.rows_affected() != 1 {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        tx.commit().await?;
-        Ok(true)
+        Ok(updated.rows_affected() == 1)
     }
 
     /// Record the current fenced run's derived result without changing its lifecycle.

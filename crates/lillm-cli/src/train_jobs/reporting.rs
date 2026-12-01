@@ -4,7 +4,8 @@ use std::time::Instant;
 use jiff::Timestamp;
 use lillm_registry::{CheckpointRecord, Db, Registry, RunRecord};
 use lillm_telemetry::events::{
-    CheckpointPayload, ConvergenceState, EventKind, GroupValue, IterationDelta, LifecyclePayload,
+    ByteCoveragePolicy, CheckpointPayload, ConvergenceState, EvaluationTrainingProgress, EventKind,
+    GroupValue, IterationDelta, LifecyclePayload, RawEvaluationCoverage,
     RecurrenceDiagnosticsPayload, StreamId, StreamKind, TrainStepPayload, ValidationPayload,
 };
 use lillm_telemetry::jsonl::{EventClock, JsonlLog};
@@ -73,6 +74,10 @@ impl Attempt {
         };
         this.event(EventKind::Lifecycle, &LifecyclePayload::new("started"))?;
         Ok(this)
+    }
+
+    pub(super) fn metrics_sequence(&self) -> u64 {
+        self.metrics.last_sequence()
     }
 
     pub(super) fn begin_publication(&mut self, run: &RunRecord) {
@@ -164,7 +169,7 @@ impl Attempt {
             kind: checkpoint_kind(meta.kind).into(),
             path_digest: digest.to_string(),
             bytes: checkpoint_bytes(&published.path, &published.manifest)?,
-            metrics_json: json!({"metrics_sequence": self.metrics.last_sequence(), "latest_train_step": &self.latest_metrics}),
+            metrics_json: json!({"metrics_sequence": self.metrics_sequence(), "latest_train_step": &self.latest_metrics}),
             parent_checkpoint_id: self.head,
             created_at: Timestamp::now(),
             verified: true,
@@ -234,6 +239,7 @@ impl Hooks for Attempt {
                             "optimizer_step": progress.step.get(), "logit_rms": d.logit_rms,
                             "gate_summaries": (!d.gate_summaries.is_empty()).then_some(&d.gate_summaries),
                             "residual_gate_summaries": (!d.residual_gate_summaries.is_empty()).then_some(&d.residual_gate_summaries),
+                            "ngram": d.ngram,
                         }),
                     )?;
                     if let Some(loop_count) = report.loop_count {
@@ -262,10 +268,14 @@ impl Hooks for Attempt {
                 }
                 Ok(())
             }
-            Event::Validation { progress, report } => self.event(
-                EventKind::Validation,
-                &validation_payload(progress.step.get(), "validation", report),
-            ),
+            Event::Validation { progress, report } => {
+                let mut payload = validation_payload(progress.step.get(), "validation", report);
+                payload.training_progress = Some(EvaluationTrainingProgress {
+                    valid_tokens: progress.valid_tokens.get(),
+                    estimated_model_flops: progress.estimated_flops,
+                });
+                self.event(EventKind::Validation, &payload)
+            }
             Event::Checkpoint(published) => self.record_checkpoint(published),
         }
     }
@@ -275,6 +285,7 @@ fn group_name(group: Group) -> &'static str {
     match group {
         Group::Matrix => "matrix",
         Group::Embedding => "embedding",
+        Group::NgramTable => "ngram_table",
         Group::Scale => "scale",
         Group::Adapter => "adapter",
         Group::Frozen => "frozen",
@@ -343,6 +354,11 @@ pub(super) fn validation_payload(
         bpb: report.bits_per_byte,
         n_valid_tokens: report.valid_tokens.get(),
         raw_bytes: report.raw_bytes,
+        raw_coverage: report.raw_coverage.map(|digest| RawEvaluationCoverage {
+            sha256: digest.to_string(),
+            policy: ByteCoveragePolicy::ScoredNaturalTargetsV1,
+        }),
+        training_progress: None,
         documents: None,
         coverage_pct: report.exhausted.then_some(100.0),
         samples_per_second: None,

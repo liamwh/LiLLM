@@ -43,7 +43,7 @@ fn bpb_excludes_control_and_unscored_input_bytes() {
         bytes: 6,
         batches: 1,
     }
-    .report(true, None)
+    .report(true, None, None)
     .unwrap();
     assert_relative_eq!(report.sum_nll, tokens, epsilon = 1e-6);
     assert_relative_eq!(report.cross_entropy, tokens / 3.0, epsilon = 1e-6);
@@ -72,7 +72,7 @@ fn does_not_report_infinite_perplexity_or_unmeasured_bpb() {
         processed: TokenCount::new(1),
         ..Totals::default()
     }
-    .report(false, None)
+    .report(false, None, None)
     .unwrap();
     assert_eq!(
         scores.perplexity, None,

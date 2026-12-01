@@ -63,6 +63,9 @@ pub struct Observation {
     pub step: OptimizerStep,
     /// Validated bits per raw byte, or absent if this evaluation cannot be used.
     pub bpb: Option<f64>,
+    /// A scheduled evaluation was missing between the preceding row and this one.
+    #[serde(default)]
+    pub gap_before: bool,
     /// Matched-origin cumulative resources at this evaluation.
     pub resources: Resources,
 }
@@ -378,7 +381,7 @@ fn resource_crossing(
         .value(current.resources)
         .ok_or(Unavailable::MissingResource)?;
     let previous = hit.checked_sub(1).map(|pos| &rows[pos]);
-    let bracket = previous.and_then(|row| {
+    let bracket = previous.filter(|_| !current.gap_before).and_then(|row| {
         row.bpb
             .filter(|&q| q > threshold)
             .zip(resource.value(row.resources))
@@ -386,6 +389,9 @@ fn resource_crossing(
     let value = match rule {
         CrossingRule::Observed => upper,
         CrossingRule::Linear => {
+            if current.gap_before {
+                return Err(Unavailable::MissingBracket);
+            }
             let (q0, lower) = bracket.ok_or_else(|| {
                 if previous.is_some_and(|row| row.bpb.is_some()) {
                     Unavailable::MissingResource

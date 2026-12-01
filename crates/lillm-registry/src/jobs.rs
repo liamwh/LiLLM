@@ -836,7 +836,7 @@ async fn check_primary_submission(
             value
                 .as_str()
                 .and_then(|id| Uuid::parse_str(id).ok())
-                .filter(|_| job.kind == JobKind::Pretrain)
+                .filter(|_| matches!(job.kind, JobKind::Pretrain | JobKind::Sft | JobKind::Lora))
                 .ok_or(RegistryError::RunNotAdmissible(run_id))?,
         ),
     };

@@ -135,6 +135,9 @@ pub enum JobSpec {
         run_id: Uuid,
         /// Stage config TOML.
         config_toml: String,
+        /// Explicit source for exact resume. Absent for a fresh branch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     /// LoRA supervised fine-tuning.
     Lora {
@@ -142,6 +145,9 @@ pub enum JobSpec {
         run_id: Uuid,
         /// Stage config TOML.
         config_toml: String,
+        /// Explicit source for exact resume. Absent for a fresh branch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     /// Direct preference optimisation.
     Dpo {
@@ -462,10 +468,12 @@ mod tests {
             JobSpec::Sft {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: None,
             },
             JobSpec::Lora {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: Some(id),
             },
             JobSpec::Dpo {
                 run_id: id,

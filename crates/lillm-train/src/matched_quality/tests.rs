@@ -23,6 +23,7 @@ fn point(step: u64, bpb: f64, x: u64) -> Observation {
         },
         step: OptimizerStep::new(step),
         bpb: Some(bpb),
+        gap_before: false,
         resources: Resources {
             valid_tokens: Some(x.into()),
             elapsed_ms: Some(2 * x),
@@ -147,6 +148,28 @@ fn first_observed_hit_is_retained_but_linear_rejects_gaps_and_unreached_targets(
             }
         },
         "the genuine upper bound remains available"
+    );
+
+    let skipped = [
+        baseline[0],
+        Observation {
+            gap_before: true,
+            ..baseline[2]
+        },
+    ];
+    let report = compare(
+        run(1, &skipped, basis()),
+        run(2, &failed, basis()),
+        4.0,
+        CrossingRule::Linear,
+    )
+    .unwrap();
+    assert_eq!(
+        report.axes[0].baseline,
+        CrossingOutcome::Unavailable {
+            reason: Unavailable::MissingBracket
+        },
+        "consecutive recorded observations are not adjacent across a missing scheduled evaluation"
     );
 }
 

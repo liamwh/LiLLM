@@ -78,6 +78,14 @@ pub enum Unsupported {
         /// Rejected graph format.
         format: &'static str,
     },
+    /// Hashed n-gram memory is supported only by native execution and the canonical bundle.
+    #[error(
+        "hashed n-gram memory is not supported in {format}; use the canonical SafeTensors bundle with native LiLLM inference"
+    )]
+    NgramMemory {
+        /// Rejected graph format.
+        format: &'static str,
+    },
     /// Non-Qwen models are not relabelled to satisfy llama.cpp.
     #[error("GGUF requires the Qwen-compatible architecture, not {0:?}")]
     GgufArchitecture(Family),
@@ -121,6 +129,9 @@ pub fn preflight(
         ExportTarget::Gguf(_) => Some("GGUF"),
     };
     if let Some(format) = graph_format {
+        if cfg.ngram_memory().is_some() {
+            return Err(Unsupported::NgramMemory { format });
+        }
         if cfg.residual() == Residual::GatedBranches {
             return Err(Unsupported::GatedResidual { format });
         }

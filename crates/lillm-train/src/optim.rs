@@ -180,6 +180,8 @@ pub enum Group {
     Matrix,
     /// Token embedding and untied output, or the single tied tensor.
     Embedding,
+    /// Hashed memory lookup tables; inherit the embedding rate but never decay.
+    NgramTable,
     /// Norm gains, low-rank GatedNorm projections, bias and scalar parameters.
     Scale,
     /// Explicit post-training adapter parameters, always AdamW.
@@ -229,6 +231,11 @@ impl OptimizerConfig {
         match group {
             Group::Matrix => Some(self.matrix),
             Group::Embedding => Some(MatrixOptimizer::AdamW(self.embedding)),
+            Group::NgramTable => {
+                let mut table = self.embedding;
+                table.rate.peak_decay = 0.0;
+                Some(MatrixOptimizer::AdamW(table))
+            }
             Group::Scale => Some(MatrixOptimizer::AdamW(self.scale)),
             Group::Adapter => Some(MatrixOptimizer::AdamW(self.adapter)),
             Group::Frozen => None,
@@ -358,8 +365,11 @@ impl GroupedOptimizer {
                 name: spec.name,
                 aliases: spec.aliases,
                 group: match spec.kind {
-                    ParamKind::AttentionMatrix | ParamKind::MlpMatrix => Group::Matrix,
+                    ParamKind::AttentionMatrix
+                    | ParamKind::MlpMatrix
+                    | ParamKind::NgramProjection => Group::Matrix,
                     ParamKind::Embedding => Group::Embedding,
+                    ParamKind::NgramTable => Group::NgramTable,
                     ParamKind::NormScale | ParamKind::NormGateMatrix | ParamKind::Scalar => {
                         Group::Scale
                     }
