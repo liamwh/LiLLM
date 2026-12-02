@@ -1,0 +1,8629 @@
+{
+	"openapi": "3.1.0",
+	"info": {
+		"title": "LiLLM local control plane",
+		"description": "Utoipa's axum bindings for seamless integration for the two",
+		"contact": {
+			"name": "Juha Kukkonen",
+			"email": "juha7kukkonen@gmail.com"
+		},
+		"license": {
+			"name": "MIT OR Apache-2.0",
+			"identifier": "MIT OR Apache-2.0"
+		},
+		"version": "1.0.0"
+	},
+	"servers": [
+		{
+			"url": "/api/v1"
+		}
+	],
+	"paths": {
+		"/capabilities": {
+			"get": {
+				"operationId": "capabilities",
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Capabilities"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/checkpoints": {
+			"get": {
+				"operationId": "list_checkpoints",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_CheckpointView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/checkpoints/{id}": {
+			"get": {
+				"operationId": "get_checkpoint",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/CheckpointView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/datasets": {
+			"get": {
+				"operationId": "list_datasets",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_DatasetView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/datasets/{id}": {
+			"get": {
+				"operationId": "get_dataset",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/DatasetView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/datasets/{id}/difficulty": {
+			"get": {
+				"operationId": "dataset_difficulty",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "tokenizer_id",
+						"in": "query",
+						"description": "Tokenizer whose prepared collection holds the fit.",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "buckets",
+						"in": "query",
+						"description": "Bucket count the fit was computed for, 1 to 255.",
+						"required": true,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"maximum": 255,
+							"minimum": 1
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/DifficultyInspection"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/datasets/{id}/samples": {
+			"get": {
+				"operationId": "dataset_samples",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "split",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"$ref": "#/components/schemas/SplitName"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"$ref": "#/components/schemas/Sample"
+									}
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/energy": {
+			"get": {
+				"operationId": "status",
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/EnergyStatus"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/energy/approval": {
+			"get": {
+				"operationId": "approval",
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"oneOf": [
+										{
+											"$ref": "#/components/schemas/ApprovalView"
+										},
+										{
+											"type": "null"
+										}
+									]
+								}
+							}
+						}
+					}
+				}
+			},
+			"post": {
+				"operationId": "approve",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/Approve"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"201": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Created"
+								}
+							}
+						}
+					},
+					"403": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/energy/external": {
+			"post": {
+				"operationId": "external",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/External"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"201": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Created"
+								}
+							}
+						}
+					},
+					"403": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/energy/ledger": {
+			"get": {
+				"operationId": "history",
+				"parameters": [
+					{
+						"name": "after",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/LedgerPage"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/energy/ledger.csv": {
+			"get": {
+				"operationId": "csv",
+				"responses": {
+					"200": {
+						"description": "Owner's bounded audit snapshot",
+						"content": {
+							"text/csv": {}
+						}
+					},
+					"403": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/energy/reserve/release": {
+			"post": {
+				"operationId": "release",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/Release"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"201": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Released"
+								}
+							}
+						}
+					},
+					"403": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/events": {
+			"get": {
+				"description": "Event types `telemetry` (canonical envelope) and `resync` (snapshot location). Heartbeats are SSE comments. The cursor identifies the attempt and sequence; reconnecting never restarts the job.",
+				"operationId": "subscribe",
+				"parameters": [
+					{
+						"name": "run_id",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "job_id",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "attempt_id",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "stream",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"$ref": "#/components/schemas/Stream"
+						}
+					},
+					{
+						"name": "kind",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"$ref": "#/components/schemas/Kind"
+						}
+					},
+					{
+						"name": "after",
+						"in": "query",
+						"description": "Sequence to start strictly after. Omit to receive at most the last 512 records.",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "Last-Event-ID",
+						"in": "header",
+						"required": false,
+						"schema": {
+							"type": ["string", "null"]
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"text/event-stream": {
+								"schema": {
+									"$ref": "#/components/schemas/StreamMessage"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/events/snapshot": {
+			"get": {
+				"operationId": "snapshot",
+				"parameters": [
+					{
+						"name": "run_id",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "job_id",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "attempt_id",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "stream",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"$ref": "#/components/schemas/Stream"
+						}
+					},
+					{
+						"name": "after",
+						"in": "query",
+						"description": "Watermark query lower bound, exclusive. Omit for a latest-page snapshot.",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "through",
+						"in": "query",
+						"description": "Watermark query upper bound, inclusive.",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Snapshot"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments": {
+			"get": {
+				"operationId": "list_experiments",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_ExperimentView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			},
+			"post": {
+				"operationId": "create_experiment",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ExperimentInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"201": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ExperimentView"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/dry-run": {
+			"post": {
+				"operationId": "dry_run_experiment",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ExperimentInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/PlanCheck"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/evaluation-plans": {
+			"post": {
+				"operationId": "create",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/EvaluationPlanInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"201": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/EvaluationPlan"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/evaluation-plans/dry-run": {
+			"post": {
+				"operationId": "preview",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/EvaluationPlanInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/EvaluationPlan"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/evaluation-plans/{id}": {
+			"get": {
+				"operationId": "get",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/EvaluationPlan"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/fixed-tpp/{run_id}": {
+			"get": {
+				"operationId": "get_fixed_tpp",
+				"parameters": [
+					{
+						"name": "run_id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "checkpoint",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/FixedTppReport"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/matched-quality": {
+			"get": {
+				"operationId": "matched_quality",
+				"parameters": [
+					{
+						"name": "baseline",
+						"in": "query",
+						"description": "Baseline run ID.",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "candidate",
+						"in": "query",
+						"description": "Candidate run ID.",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "baseline_head",
+						"in": "query",
+						"description": "Previously reported baseline checkpoint to replay. Otherwise use the current verified head.",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "candidate_head",
+						"in": "query",
+						"description": "Previously reported candidate checkpoint to replay. Otherwise use the current verified head.",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "threshold_bpb",
+						"in": "query",
+						"description": "Lower is better. Only validation, never test BPB, determines the crossing.",
+						"required": true,
+						"schema": {
+							"type": "number",
+							"format": "double"
+						}
+					},
+					{
+						"name": "rule",
+						"in": "query",
+						"description": "Apply the same rule to both runs.",
+						"required": false,
+						"schema": {
+							"$ref": "#/components/schemas/MatchRule"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ComparisonReport"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/{id}": {
+			"get": {
+				"operationId": "get_experiment",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ExperimentView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/{id}/energy-match": {
+			"post": {
+				"operationId": "energy_match",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/EnergyMatchInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/EnergyMatchReport"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/{id}/screening": {
+			"post": {
+				"operationId": "screen",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ScreeningRequest"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ScreeningReport"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/experiments/{id}/screening/selections": {
+			"get": {
+				"operationId": "selections",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_ManualDecision"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			},
+			"post": {
+				"operationId": "select",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ManualSelectionInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ManualDecision"
+								}
+							}
+						}
+					},
+					"403": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/exports": {
+			"get": {
+				"operationId": "list_exports",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_ExportView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/exports/preflight": {
+			"post": {
+				"operationId": "export_preflight",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ExportOptions"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ExportCheck"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/exports/{id}": {
+			"get": {
+				"operationId": "get_export",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ExportView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/exports/{id}/download": {
+			"get": {
+				"operationId": "download",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "member",
+						"in": "query",
+						"description": "Omit for the primary artefact. Sidecars must appear in its verified inventory.",
+						"required": false,
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "Registry-validated artefact",
+						"content": {
+							"application/octet-stream": {}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/generate": {
+			"post": {
+				"operationId": "submit_generate",
+				"parameters": [
+					{
+						"name": "Idempotency-Key",
+						"in": "header",
+						"required": false,
+						"schema": {
+							"type": ["string", "null"]
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/JobInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"202": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Accepted"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/generate/{id}/cancel": {
+			"post": {
+				"operationId": "cancel_generate",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"description": "Generation job ID",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/Cancel"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/JobView"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/health": {
+			"get": {
+				"operationId": "health",
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Health"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Health"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/inspect": {
+			"post": {
+				"operationId": "submit_inspect",
+				"parameters": [
+					{
+						"name": "Idempotency-Key",
+						"in": "header",
+						"required": false,
+						"schema": {
+							"type": ["string", "null"]
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/JobInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"202": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Accepted"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/jobs": {
+			"get": {
+				"operationId": "list_jobs",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "run_id",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "kind",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"$ref": "#/components/schemas/Operation"
+						}
+					},
+					{
+						"name": "status",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"$ref": "#/components/schemas/JobState"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_JobView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			},
+			"post": {
+				"operationId": "submit_job",
+				"parameters": [
+					{
+						"name": "Idempotency-Key",
+						"in": "header",
+						"description": "Required unless supplied in JSON",
+						"required": false,
+						"schema": {
+							"type": ["string", "null"]
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/JobInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"202": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Accepted"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"413": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"415": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"503": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/jobs/{id}": {
+			"get": {
+				"operationId": "get_job",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/JobView"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/jobs/{id}/cancel": {
+			"post": {
+				"operationId": "cancel_job",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/Cancel"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/JobView"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/models/configs": {
+			"get": {
+				"operationId": "list_configs",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_ConfigView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/models/configs/inspect": {
+			"post": {
+				"operationId": "inspect_model",
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ModelInput"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ModelInspection"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/models/configs/profiles/{name}": {
+			"get": {
+				"operationId": "inspect_profile",
+				"parameters": [
+					{
+						"name": "name",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ModelInspection"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/models/configs/{digest}": {
+			"get": {
+				"operationId": "get_config",
+				"parameters": [
+					{
+						"name": "digest",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ConfigView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/runs": {
+			"get": {
+				"operationId": "list_runs",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_RunView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/runs/{id}": {
+			"get": {
+				"operationId": "get_run",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/RunView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/runs/{id}/cancel": {
+			"post": {
+				"operationId": "cancel_run",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/Cancel"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/JobView"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/runs/{id}/goodput": {
+			"get": {
+				"operationId": "run_goodput",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/GoodputReport"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"409": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/statistical-models": {
+			"get": {
+				"operationId": "list_models",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_StatisticalModelView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/statistical-models/{id}": {
+			"get": {
+				"operationId": "get_model",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/StatisticalModelView"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/tokenizers": {
+			"get": {
+				"operationId": "list_tokenizers",
+				"parameters": [
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_TokenizerView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/tokenizers/{id}": {
+			"get": {
+				"operationId": "get_tokenizer",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/TokenizerView"
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/tokenizers/{id}/decode": {
+			"post": {
+				"operationId": "detokenize",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/Decode"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Decoded"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/tokenizers/{id}/encode": {
+			"post": {
+				"operationId": "tokenize",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"requestBody": {
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/Encode"
+							}
+						}
+					},
+					"required": true
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Encoded"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/tokenizers/{id}/merges": {
+			"get": {
+				"operationId": "merges",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_Merge"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/tokenizers/{id}/vocabulary": {
+			"get": {
+				"operationId": "vocabulary",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"description": "Number of items, 1 to 500 (default 50).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					{
+						"name": "offset",
+						"in": "query",
+						"description": "Zero-based row offset (default 0).",
+						"required": false,
+						"schema": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Listing_Token"
+								}
+							}
+						}
+					},
+					"404": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					},
+					"422": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ErrorBody"
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	},
+	"components": {
+		"schemas": {
+			"Accepted": {
+				"type": "object",
+				"required": ["id", "status", "status_url"],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"status": {
+						"$ref": "#/components/schemas/JobState"
+					},
+					"status_url": {
+						"type": "string"
+					}
+				}
+			},
+			"AdaptationEvidence": {
+				"type": "object",
+				"required": ["shared_start", "retention_validation"],
+				"properties": {
+					"shared_start": {
+						"$ref": "#/components/schemas/SharedStart"
+					},
+					"retention_validation": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/RetentionTrajectory"
+						},
+						"description": "Original-text held-out validation only, in baseline/candidate order."
+					}
+				}
+			},
+			"Amount": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["cost_micro_eur", "kind"],
+						"properties": {
+							"cost_micro_eur": {
+								"type": "integer",
+								"format": "int64"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["cost"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["joules", "tariff_micro_eur_per_kwh", "kind"],
+						"properties": {
+							"joules": {
+								"type": "integer",
+								"format": "int64",
+								"minimum": 0
+							},
+							"tariff_micro_eur_per_kwh": {
+								"type": "integer",
+								"format": "int64"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["energy"]
+							}
+						}
+					}
+				]
+			},
+			"ApprovalView": {
+				"type": "object",
+				"required": [
+					"id",
+					"source_kind",
+					"tariff_micro_eur_per_kwh",
+					"valid_from",
+					"valid_until",
+					"allow_reserve",
+					"is_fixture"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"source_kind": {
+						"$ref": "#/components/schemas/SourceKind"
+					},
+					"tariff_micro_eur_per_kwh": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"bound_watts_milli": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"valid_from": {
+						"type": "string"
+					},
+					"valid_until": {
+						"type": "string"
+					},
+					"allow_reserve": {
+						"type": "boolean"
+					},
+					"is_fixture": {
+						"type": "boolean"
+					}
+				}
+			},
+			"Approve": {
+				"type": "object",
+				"required": [
+					"source_kind",
+					"tariff_micro_eur_per_kwh",
+					"valid_from",
+					"valid_until",
+					"allow_reserve",
+					"provenance"
+				],
+				"properties": {
+					"source_kind": {
+						"$ref": "#/components/schemas/SourceKind"
+					},
+					"tariff_micro_eur_per_kwh": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"bound_watts_milli": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"valid_from": {
+						"type": "string"
+					},
+					"valid_until": {
+						"type": "string"
+					},
+					"allow_reserve": {
+						"type": "boolean"
+					},
+					"provenance": {}
+				},
+				"additionalProperties": false
+			},
+			"Arm": {
+				"type": "string",
+				"enum": ["raw", "ema", "tail", "unigram", "bigram", "trigram"]
+			},
+			"Availability": {
+				"type": "string",
+				"enum": ["queued", "running", "ready", "failed"]
+			},
+			"Axis": {
+				"type": "object",
+				"required": ["resource", "baseline", "candidate"],
+				"properties": {
+					"resource": {
+						"$ref": "#/components/schemas/Resource"
+					},
+					"baseline": {
+						"$ref": "#/components/schemas/Crossing"
+					},
+					"candidate": {
+						"$ref": "#/components/schemas/Crossing"
+					},
+					"efficiency_gain": {
+						"type": ["number", "null"],
+						"format": "double",
+						"description": "Baseline divided by candidate. Greater than one favours the candidate."
+					},
+					"savings_fraction": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"ratio_reason": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/Unavailable",
+								"description": "Additional reason when both crossings exist but do not give a representable ratio."
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				}
+			},
+			"BoundEvidence": {
+				"type": "object",
+				"required": ["watts_milli", "tariff_micro_eur_per_kwh"],
+				"properties": {
+					"watts_milli": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"tariff_micro_eur_per_kwh": {
+						"type": "integer",
+						"format": "int64"
+					}
+				}
+			},
+			"ByteCoveragePolicy": {
+				"type": "string",
+				"enum": ["scored_natural_targets_v1"]
+			},
+			"Cancel": {
+				"type": "object",
+				"properties": {
+					"reason": {
+						"type": ["string", "null"]
+					}
+				},
+				"additionalProperties": false
+			},
+			"CandidateCut": {
+				"type": "object",
+				"description": "Pin one candidate run and its checkpoint when it has one.",
+				"required": ["run_id"],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					}
+				},
+				"additionalProperties": false
+			},
+			"CandidateTarget": {
+				"type": "object",
+				"required": [
+					"model_config_digest",
+					"seed",
+					"unique_trainable",
+					"target_valid_tokens",
+					"physical_layers",
+					"maximum_logical_depth"
+				],
+				"properties": {
+					"model_config_digest": {
+						"type": "string"
+					},
+					"seed": {
+						"type": "string"
+					},
+					"unique_trainable": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"unique_active": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"target_valid_tokens": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"physical_layers": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"maximum_logical_depth": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					}
+				}
+			},
+			"Capabilities": {
+				"type": "object",
+				"required": [
+					"schema_version",
+					"health",
+					"cpu_job_kinds",
+					"cuda_job_kinds",
+					"owner_controls_enabled",
+					"max_body_bytes",
+					"max_generation_prompt_bytes",
+					"max_generation_tokens",
+					"max_list_items"
+				],
+				"properties": {
+					"schema_version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"health": {
+						"$ref": "#/components/schemas/Health"
+					},
+					"cpu_backend": {
+						"type": ["string", "null"]
+					},
+					"cuda_backend": {
+						"type": ["string", "null"]
+					},
+					"cpu_job_kinds": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/Operation"
+						}
+					},
+					"cuda_job_kinds": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/Operation"
+						}
+					},
+					"electricity_source": {
+						"type": ["string", "null"]
+					},
+					"owner_controls_enabled": {
+						"type": "boolean"
+					},
+					"max_body_bytes": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"max_generation_prompt_bytes": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"max_generation_tokens": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"max_list_items": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					}
+				}
+			},
+			"CheckpointView": {
+				"type": "object",
+				"required": [
+					"id",
+					"run_id",
+					"attempt_id",
+					"job_id",
+					"optimizer_step",
+					"kind",
+					"bytes",
+					"metrics_json",
+					"created_at",
+					"verified"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"attempt_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"job_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"optimizer_step": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"kind": {
+						"type": "string"
+					},
+					"bytes": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"metrics_json": {},
+					"parent_checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"created_at": {
+						"type": "string"
+					},
+					"verified": {
+						"type": "boolean"
+					}
+				}
+			},
+			"ComparisonReport": {
+				"type": "object",
+				"description": "Immutable matched-quality result. Replay using the returned checkpoint IDs.",
+				"required": ["threshold_bpb", "rule", "sources", "axes"],
+				"properties": {
+					"threshold_bpb": {
+						"type": "number",
+						"format": "double"
+					},
+					"rule": {
+						"$ref": "#/components/schemas/MatchRule"
+					},
+					"observed_overlap_bpb": {
+						"type": ["array", "null"],
+						"items": {
+							"type": "number",
+							"format": "double"
+						}
+					},
+					"sources": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/RunEvidence"
+						},
+						"description": "Baseline and candidate, in that order."
+					},
+					"axes": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/Axis"
+						}
+					},
+					"adaptation": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/AdaptationEvidence",
+								"description": "Present only for adaptation. The axes above then use branch-incremental resources."
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				}
+			},
+			"ConfigView": {
+				"type": "object",
+				"required": ["digest", "config_json", "parameter_count", "family", "profile"],
+				"properties": {
+					"digest": {
+						"type": "string"
+					},
+					"config_json": {},
+					"parameter_count": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"family": {
+						"type": "string"
+					},
+					"profile": {
+						"type": "string"
+					}
+				}
+			},
+			"Created": {
+				"type": "object",
+				"required": ["id"],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					}
+				}
+			},
+			"Crossing": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["value", "observed_upper", "reached", "status"],
+						"properties": {
+							"value": {
+								"type": "number",
+								"format": "double"
+							},
+							"observed_upper": {
+								"type": "number",
+								"format": "double"
+							},
+							"reached": {
+								"$ref": "#/components/schemas/EvaluationId"
+							},
+							"previous": {
+								"oneOf": [
+									{
+										"$ref": "#/components/schemas/EvaluationId"
+									},
+									{
+										"type": "null"
+									}
+								]
+							},
+							"bracket_width": {
+								"type": ["number", "null"],
+								"format": "double",
+								"description": "Width of the known crossing bracket, in the same unit as `value`."
+							},
+							"status": {
+								"type": "string",
+								"enum": ["reached"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["reason", "status"],
+						"properties": {
+							"reason": {
+								"$ref": "#/components/schemas/Unavailable"
+							},
+							"status": {
+								"type": "string",
+								"enum": ["unavailable"]
+							}
+						}
+					}
+				]
+			},
+			"DatasetView": {
+				"type": "object",
+				"required": ["id", "name", "status", "manifest_json", "created_at"],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"name": {
+						"type": "string"
+					},
+					"status": {
+						"$ref": "#/components/schemas/Availability"
+					},
+					"manifest_json": {},
+					"created_at": {
+						"type": "string"
+					}
+				}
+			},
+			"DecisionEvidence": {
+				"type": "object",
+				"required": ["plan_sha256", "report_sha256", "screening"],
+				"properties": {
+					"plan_sha256": {
+						"type": "string"
+					},
+					"report_sha256": {
+						"type": "string"
+					},
+					"screening": {
+						"$ref": "#/components/schemas/ScreeningReport"
+					}
+				}
+			},
+			"Decode": {
+				"type": "object",
+				"required": ["token_ids"],
+				"properties": {
+					"token_ids": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					"allow_special": {
+						"type": ["boolean", "null"]
+					}
+				},
+				"additionalProperties": false
+			},
+			"Decoded": {
+				"type": "object",
+				"required": ["text"],
+				"properties": {
+					"text": {
+						"type": "string"
+					}
+				}
+			},
+			"Denominator": {
+				"type": "string",
+				"enum": ["unique_active", "total_trainable"]
+			},
+			"Device": {
+				"type": "string",
+				"enum": ["cpu", "cuda"]
+			},
+			"DifficultyInspection": {
+				"type": "object",
+				"required": [
+					"dataset_id",
+					"tokenizer_id",
+					"buckets",
+					"sha256",
+					"split",
+					"corpus_id",
+					"source_documents_sha256",
+					"documents",
+					"algorithm_sha256",
+					"definition",
+					"unicode_version",
+					"minimum",
+					"maximum",
+					"upper_bounds",
+					"bucket_counts",
+					"shards_sha256",
+					"eligible_documents",
+					"eligible_raw_targets",
+					"eligible_raw_bytes"
+				],
+				"properties": {
+					"dataset_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"tokenizer_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"buckets": {
+						"type": "integer",
+						"format": "int32",
+						"description": "Bucket count the fit was computed for.",
+						"minimum": 0
+					},
+					"sha256": {
+						"type": "string",
+						"description": "SHA-256 a curriculum recipe binds as its `scores_sha256`."
+					},
+					"split": {
+						"$ref": "#/components/schemas/SplitName"
+					},
+					"corpus_id": {
+						"type": "string",
+						"description": "Corpus identifier of the fitted training source."
+					},
+					"source_documents_sha256": {
+						"type": "string"
+					},
+					"documents": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Eligible training documents fitted and scored.",
+						"minimum": 0
+					},
+					"algorithm_sha256": {
+						"type": "string"
+					},
+					"definition": {
+						"type": "string",
+						"description": "Versioned feature definitions and tie rules."
+					},
+					"unicode_version": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					"minimum": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						},
+						"description": "Fitted feature minima in millionths, in definition order."
+					},
+					"maximum": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						},
+						"description": "Fitted feature maxima in millionths, in definition order."
+					},
+					"upper_bounds": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						},
+						"description": "Upper-inclusive score boundaries for all but the last bucket."
+					},
+					"bucket_counts": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"format": "int64",
+							"minimum": 0
+						},
+						"description": "Counts in ascending difficulty order, including empty buckets."
+					},
+					"shards_sha256": {
+						"type": "string",
+						"description": "Digest of the exact training shard manifest a recipe binds as its dataset."
+					},
+					"eligible_documents": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"eligible_raw_targets": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Raw next-target positions in one full pass, excluding BOS and EOS.",
+						"minimum": 0
+					},
+					"eligible_raw_bytes": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Original UTF-8 bytes of all eligible documents.",
+						"minimum": 0
+					}
+				}
+			},
+			"Dtype": {
+				"type": "string",
+				"enum": ["f32", "bf16"]
+			},
+			"Encode": {
+				"type": "object",
+				"required": ["text"],
+				"properties": {
+					"text": {
+						"type": "string"
+					}
+				},
+				"additionalProperties": false
+			},
+			"Encoded": {
+				"type": "object",
+				"required": ["token_ids", "text_bytes", "token_count"],
+				"properties": {
+					"token_ids": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					"text_bytes": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"token_count": {
+						"type": "integer",
+						"minimum": 0
+					}
+				}
+			},
+			"EnergyMatchArm": {
+				"type": "object",
+				"required": ["run_id", "terminal", "unique_parameters", "logical_validation_depth"],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"terminal": {
+						"type": "boolean"
+					},
+					"optimizer_step": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"unique_parameters": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"logical_validation_depth": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"committed_valid_tokens": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"estimated_model_flops": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"validation_bpb": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"validation_event": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/EvaluationId"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"verification": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/RunEvidence"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"wall": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/WallCut"
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				}
+			},
+			"EnergyMatchInput": {
+				"type": "object",
+				"description": "Pin one run per ordered plan arm, optionally replaying an explicit checkpoint.",
+				"required": ["baseline", "candidate"],
+				"properties": {
+					"baseline": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"candidate": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"baseline_checkpoint": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"candidate_checkpoint": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					}
+				},
+				"additionalProperties": false
+			},
+			"EnergyMatchOutcome": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["absolute_difference_joules", "status"],
+						"properties": {
+							"absolute_difference_joules": {
+								"type": "integer",
+								"format": "int64",
+								"minimum": 0
+							},
+							"status": {
+								"type": "string",
+								"enum": ["matched"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["reason", "status"],
+						"properties": {
+							"reason": {
+								"$ref": "#/components/schemas/EnergyMatchReason"
+							},
+							"status": {
+								"type": "string",
+								"enum": ["unmatched"]
+							}
+						}
+					}
+				]
+			},
+			"EnergyMatchReason": {
+				"type": "string",
+				"enum": [
+					"no_terminal_checkpoint",
+					"no_terminal_validation",
+					"different_validation_targets",
+					"no_settled_wall_measurement",
+					"different_meter_approvals",
+					"outside_declared_tolerance"
+				]
+			},
+			"EnergyMatchReport": {
+				"type": "object",
+				"description": "A read-only comparison of both terminal quality and settled measured energy.",
+				"required": ["experiment_id", "target_wall_joules", "tolerance_joules", "outcome", "arms"],
+				"properties": {
+					"experiment_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"target_wall_joules": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"tolerance_joules": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"outcome": {
+						"$ref": "#/components/schemas/EnergyMatchOutcome"
+					},
+					"arms": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/EnergyMatchArm"
+						}
+					}
+				}
+			},
+			"EnergyStatus": {
+				"type": "object",
+				"required": [
+					"schema_version",
+					"cap_micro_eur",
+					"planned_micro_eur",
+					"charged_micro_eur",
+					"held_micro_eur",
+					"locked_reserve_micro_eur",
+					"budget_remaining_micro_eur",
+					"pending_unreconciled",
+					"revision",
+					"migration_blocked",
+					"is_fixture",
+					"owner_controls_enabled"
+				],
+				"properties": {
+					"schema_version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"cap_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"planned_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"charged_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"held_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"locked_reserve_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"budget_remaining_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"pending_unreconciled": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"revision": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"migration_blocked": {
+						"type": "boolean"
+					},
+					"is_fixture": {
+						"type": "boolean"
+					},
+					"approval": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/ApprovalView"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"source_healthy": {
+						"type": ["boolean", "null"],
+						"description": "A worker has to verify a live source before executing; approval alone does not establish health."
+					},
+					"owner_controls_enabled": {
+						"type": "boolean"
+					}
+				}
+			},
+			"ErrorBody": {
+				"type": "object",
+				"required": ["code", "message", "request_id"],
+				"properties": {
+					"code": {
+						"type": "string"
+					},
+					"message": {
+						"type": "string"
+					},
+					"details": {},
+					"request_id": {
+						"type": "string",
+						"format": "uuid"
+					}
+				}
+			},
+			"EvaluationCut": {
+				"type": "object",
+				"required": [
+					"dataset_id",
+					"tokenizer_id",
+					"validation_shards_sha256",
+					"tokenizer_sha256",
+					"train_shards_sha256",
+					"recipe_sha256",
+					"max_batches",
+					"micro_batch_rows"
+				],
+				"properties": {
+					"dataset_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"tokenizer_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"validation_shards_sha256": {
+						"type": "string"
+					},
+					"tokenizer_sha256": {
+						"type": "string"
+					},
+					"train_shards_sha256": {
+						"type": "string"
+					},
+					"recipe_sha256": {
+						"type": "string"
+					},
+					"max_batches": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"micro_batch_rows": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"loop_count": {
+						"type": ["integer", "null"],
+						"format": "int32",
+						"minimum": 0
+					}
+				}
+			},
+			"EvaluationId": {
+				"type": "object",
+				"required": ["attempt_id", "sequence"],
+				"properties": {
+					"attempt_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"sequence": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"EvaluationPlan": {
+				"type": "object",
+				"description": "Frozen comparison and executable CPU job proposals in dependency order.",
+				"required": [
+					"schema_version",
+					"id",
+					"version",
+					"input",
+					"validation",
+					"source",
+					"earlier_cut",
+					"jobs"
+				],
+				"properties": {
+					"schema_version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"input": {
+						"$ref": "#/components/schemas/EvaluationPlanInput"
+					},
+					"validation": {
+						"$ref": "#/components/schemas/EvaluationCut"
+					},
+					"source": {
+						"$ref": "#/components/schemas/NativeCut"
+					},
+					"earlier_cut": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/NativeCut"
+						},
+						"description": "Additional raw ancestors in ascending step order for a tail average."
+					},
+					"statistical_fit_target_valid_tokens": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"description": "A fit that stops before this target has unmatched training exposure.",
+						"minimum": 0
+					},
+					"jobs": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/PlannedJob"
+						}
+					}
+				}
+			},
+			"EvaluationPlanInput": {
+				"type": "object",
+				"description": "Draft a named comparison of native or statistical weights on frozen validation.",
+				"required": [
+					"name",
+					"objective",
+					"checkpoint_id",
+					"allocated_cost_micro_eur",
+					"evaluation_cost_cap_micro_eur",
+					"protocol"
+				],
+				"properties": {
+					"name": {
+						"type": "string"
+					},
+					"objective": {
+						"type": "string"
+					},
+					"parent_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"allocated_cost_micro_eur": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					},
+					"evaluation_cost_cap_micro_eur": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					},
+					"protocol": {
+						"$ref": "#/components/schemas/EvaluationProtocol"
+					}
+				},
+				"additionalProperties": false
+			},
+			"EvaluationProtocol": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["earlier_checkpoints", "kind"],
+						"properties": {
+							"earlier_checkpoints": {
+								"type": "array",
+								"items": {
+									"type": "string",
+									"format": "uuid"
+								}
+							},
+							"weights": {
+								"type": ["array", "null"],
+								"items": {
+									"type": "number",
+									"format": "double"
+								}
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["weight_averaging"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": [
+							"alpha",
+							"fit_cost_cap_micro_eur",
+							"max_fit_elapsed_ms",
+							"max_fit_entries",
+							"kind"
+						],
+						"properties": {
+							"alpha": {
+								"type": "number",
+								"format": "double"
+							},
+							"fit_cost_cap_micro_eur": {
+								"type": "integer",
+								"format": "int64",
+								"minimum": 1
+							},
+							"max_fit_elapsed_ms": {
+								"type": "integer",
+								"format": "int64",
+								"maximum": 900000,
+								"minimum": 1
+							},
+							"max_fit_entries": {
+								"type": "integer",
+								"format": "int64",
+								"maximum": 2000000,
+								"minimum": 1
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["statistical_baseline"]
+							}
+						}
+					}
+				]
+			},
+			"EvaluationTrainingProgress": {
+				"type": "object",
+				"required": ["valid_tokens", "estimated_model_flops"],
+				"properties": {
+					"valid_tokens": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"estimated_model_flops": {
+						"type": "number",
+						"format": "double"
+					}
+				}
+			},
+			"EventHeaders": {
+				"type": "object",
+				"required": [
+					"schema_version",
+					"run_id",
+					"attempt_id",
+					"sequence",
+					"timestamp",
+					"elapsed_ms"
+				],
+				"properties": {
+					"schema_version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"attempt_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"sequence": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"timestamp": {
+						"type": "string"
+					},
+					"elapsed_ms": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"ExperimentCandidate": {
+				"type": "object",
+				"required": [
+					"model_config_digest",
+					"dataset_id",
+					"tokenizer_id",
+					"seed",
+					"cost_cap_micro_eur"
+				],
+				"properties": {
+					"model_config_digest": {
+						"type": "string"
+					},
+					"dataset_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"tokenizer_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"seed": {
+						"type": "string",
+						"description": "Decimal representation preserves the full seed in browser clients."
+					},
+					"cost_cap_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"recipe_toml": {
+						"type": ["string", "null"],
+						"description": "Pin the exact trainer recipe, including independent variables beyond architecture.",
+						"maxLength": 16384
+					}
+				},
+				"additionalProperties": false
+			},
+			"ExperimentInput": {
+				"type": "object",
+				"description": "Versioned draft experiment request. Registering it does not schedule work.",
+				"required": [
+					"name",
+					"objective",
+					"allocated_cost_micro_eur",
+					"selection_rule",
+					"candidates"
+				],
+				"properties": {
+					"parent_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"name": {
+						"type": "string"
+					},
+					"objective": {
+						"type": "string"
+					},
+					"allocated_cost_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"selection_rule": {
+						"$ref": "#/components/schemas/SelectionRule"
+					},
+					"candidates": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/ExperimentCandidate"
+						}
+					},
+					"protocol": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/TrainingProtocol"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"fixed_tpp": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/FixedTpp"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"screening": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/ScreeningPolicy"
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				},
+				"additionalProperties": false
+			},
+			"ExperimentState": {
+				"type": "string",
+				"enum": ["draft", "queued", "running", "completed", "failed", "cancelled", "budget_stopped"]
+			},
+			"ExperimentView": {
+				"type": "object",
+				"required": [
+					"id",
+					"version",
+					"status",
+					"allocated_cost_micro_eur",
+					"config_json",
+					"selection_rule",
+					"created_at"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"parent_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"status": {
+						"$ref": "#/components/schemas/ExperimentState"
+					},
+					"allocated_cost_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"config_json": {},
+					"selection_rule": {},
+					"created_at": {
+						"type": "string"
+					}
+				}
+			},
+			"ExportCategory": {
+				"type": "string",
+				"enum": ["model", "metrics"]
+			},
+			"ExportCheck": {
+				"type": "object",
+				"required": ["configuration_eligible"],
+				"properties": {
+					"configuration_eligible": {
+						"type": "boolean"
+					},
+					"reason": {
+						"type": ["string", "null"]
+					},
+					"runtime_available": {
+						"type": ["boolean", "null"]
+					}
+				}
+			},
+			"ExportOptions": {
+				"type": "object",
+				"required": ["checkpoint_id", "format", "dtype"],
+				"properties": {
+					"checkpoint_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"format": {
+						"$ref": "#/components/schemas/Format"
+					},
+					"dtype": {
+						"$ref": "#/components/schemas/Dtype"
+					},
+					"loops": {
+						"type": ["integer", "null"],
+						"format": "int32",
+						"minimum": 0
+					},
+					"gguf_quantisation": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/Quantisation"
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				},
+				"additionalProperties": false
+			},
+			"ExportState": {
+				"type": "string",
+				"enum": ["queued", "running", "validated", "failed", "unsupported"]
+			},
+			"ExportView": {
+				"type": "object",
+				"required": [
+					"id",
+					"kind",
+					"format",
+					"source_run_ids",
+					"request_json",
+					"status",
+					"runtime_versions_json",
+					"created_at"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"kind": {
+						"$ref": "#/components/schemas/ExportCategory"
+					},
+					"format": {
+						"type": "string"
+					},
+					"source_checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"source_run_ids": {
+						"type": "array",
+						"items": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					"request_json": {},
+					"status": {
+						"$ref": "#/components/schemas/ExportState"
+					},
+					"validation_json": {},
+					"file_bytes": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"runtime_versions_json": {},
+					"created_at": {
+						"type": "string"
+					},
+					"finished_at": {
+						"type": ["string", "null"]
+					},
+					"reason": {
+						"type": ["string", "null"]
+					}
+				}
+			},
+			"ExposureBucket": {
+				"type": "object",
+				"required": ["documents_started", "raw_targets"],
+				"properties": {
+					"documents_started": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"raw_targets": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"External": {
+				"type": "object",
+				"required": ["start_utc", "end_utc", "elapsed_ms", "amount", "is_estimate", "provenance"],
+				"properties": {
+					"start_utc": {
+						"type": "string"
+					},
+					"end_utc": {
+						"type": "string"
+					},
+					"elapsed_ms": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"amount": {
+						"$ref": "#/components/schemas/Amount"
+					},
+					"is_estimate": {
+						"type": "boolean"
+					},
+					"provenance": {}
+				},
+				"additionalProperties": false
+			},
+			"FixedTpp": {
+				"type": "object",
+				"description": "Frozen controls and rational exposure target for a fixed-TPP experiment.",
+				"required": [
+					"numerator",
+					"denominator",
+					"parameter_basis",
+					"train_shards_sha256",
+					"validation_shards_sha256",
+					"validation_max_batches",
+					"micro_batch_rows"
+				],
+				"properties": {
+					"numerator": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					},
+					"denominator": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					},
+					"parameter_basis": {
+						"$ref": "#/components/schemas/Denominator"
+					},
+					"train_shards_sha256": {
+						"type": "string"
+					},
+					"validation_shards_sha256": {
+						"type": "string"
+					},
+					"validation_max_batches": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					},
+					"micro_batch_rows": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					}
+				},
+				"additionalProperties": false
+			},
+			"FixedTppReport": {
+				"type": "object",
+				"description": "Committed progress alone can match a fixed-TPP target. Queued work has\nno progress and no observed TPP.",
+				"required": ["run_id", "experiment_id", "parameter_basis", "target"],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"experiment_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"parameter_basis": {
+						"$ref": "#/components/schemas/Denominator"
+					},
+					"target": {
+						"$ref": "#/components/schemas/CandidateTarget"
+					},
+					"observation": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/TppObservation"
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				}
+			},
+			"Format": {
+				"type": "string",
+				"enum": ["safe_tensors", "onnx", "gguf"]
+			},
+			"GoodputReport": {
+				"type": "object",
+				"description": "The same run-wide evidence and ratios returned by the API and CLI.",
+				"required": [
+					"run_id",
+					"optimizer_step",
+					"reservations",
+					"timed_reservations",
+					"known_active_ns",
+					"classified_ns",
+					"mfu"
+				],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"optimizer_step": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"valid_tokens": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"estimated_model_flops": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"reservations": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Reserved pretrain attempts, including failed attempts. Queue time does not count.",
+						"minimum": 0
+					},
+					"timed_reservations": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Reservations with an immutable terminal supervisor timing record.",
+						"minimum": 0
+					},
+					"known_active_ns": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Sum over terminal records even when some attempts are missing.",
+						"minimum": 0
+					},
+					"active_ns": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"description": "Full supervisor window, excluding queue and time between attempts. Null when incomplete.",
+						"minimum": 0
+					},
+					"timing": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/WallBreakdown",
+								"description": "None when the head predates instrumentation or no checkpoint was published."
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"classified_ns": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"unclassified_ns": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"description": "Active time not explained by classified spans. Never assigned to a category by inference.",
+						"minimum": 0
+					},
+					"attribution_coverage": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"goodput": {
+						"type": ["number", "null"],
+						"format": "double",
+						"description": "Committed forward/backward plus optimiser time divided by total active time."
+					},
+					"goodput_unavailable": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/GoodputUnavailable"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"valid_tokens_per_second": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"mfu": {
+						"type": "object",
+						"description": "Model FLOPs over the complete active window. CPU has no qualified hardware peak."
+					}
+				}
+			},
+			"GoodputUnavailable": {
+				"type": "string",
+				"enum": ["missing_attempt_time", "no_active_time", "missing_productive_time"]
+			},
+			"Health": {
+				"type": "object",
+				"required": [
+					"schema_version",
+					"server_ready",
+					"worker_ready",
+					"cpu_available",
+					"cuda_available",
+					"measurement_approved"
+				],
+				"properties": {
+					"schema_version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"server_ready": {
+						"type": "boolean"
+					},
+					"worker_ready": {
+						"type": "boolean"
+					},
+					"cpu_available": {
+						"type": "boolean"
+					},
+					"cuda_available": {
+						"type": "boolean"
+					},
+					"measurement_approved": {
+						"type": "boolean"
+					},
+					"measurement_healthy": {
+						"type": ["boolean", "null"],
+						"description": "Real-time source health is verified by the worker at admission to execution."
+					},
+					"latest_heartbeat_at": {
+						"type": ["string", "null"]
+					}
+				}
+			},
+			"JobInput": {
+				"allOf": [
+					{
+						"$ref": "#/components/schemas/JobInputSpec"
+					},
+					{
+						"type": "object",
+						"required": ["requires_cuda"],
+						"properties": {
+							"device": {
+								"oneOf": [
+									{
+										"$ref": "#/components/schemas/Device"
+									},
+									{
+										"type": "null"
+									}
+								]
+							},
+							"requires_cuda": {
+								"type": "boolean"
+							},
+							"max_cost_micro_eur": {
+								"type": ["integer", "null"],
+								"format": "int64"
+							},
+							"priority": {
+								"type": ["integer", "null"],
+								"format": "int32"
+							},
+							"idempotency_key": {
+								"type": ["string", "null"]
+							}
+						}
+					}
+				],
+				"description": "OpenAPI representation of the shared, flattened, strict JobEnvelope."
+			},
+			"JobInputSpec": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["source", "kind"],
+						"properties": {
+							"source": {
+								"$ref": "#/components/schemas/Source"
+							},
+							"max_bytes": {
+								"type": ["integer", "null"],
+								"format": "int64",
+								"minimum": 0
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["download_dataset"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["dataset_id", "tokenizer_id", "seq_len", "max_doc_tokens", "kind"],
+						"properties": {
+							"dataset_id": {
+								"type": "string"
+							},
+							"tokenizer_id": {
+								"type": "string"
+							},
+							"seq_len": {
+								"type": "integer",
+								"format": "int32",
+								"minimum": 0
+							},
+							"max_doc_tokens": {
+								"type": "integer",
+								"format": "int32",
+								"minimum": 0
+							},
+							"max_documents": {
+								"type": ["integer", "null"],
+								"format": "int64",
+								"minimum": 0
+							},
+							"difficulty_buckets": {
+								"type": ["integer", "null"],
+								"format": "int32",
+								"minimum": 1
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["prepare_dataset"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["dataset_id", "vocab_size", "profile", "kind"],
+						"properties": {
+							"dataset_id": {
+								"type": "string"
+							},
+							"vocab_size": {
+								"type": "integer",
+								"format": "int32",
+								"minimum": 0
+							},
+							"profile": {
+								"$ref": "#/components/schemas/Profile"
+							},
+							"max_documents": {
+								"type": ["integer", "null"],
+								"format": "int64",
+								"minimum": 0
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["train_tokenizer"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["run_id", "config_toml", "kind"],
+						"properties": {
+							"run_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"config_toml": {
+								"type": "string"
+							},
+							"resume_checkpoint_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["pretrain"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["run_id", "config_toml", "kind"],
+						"properties": {
+							"run_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"config_toml": {
+								"type": "string"
+							},
+							"resume_checkpoint_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["sft"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["run_id", "config_toml", "kind"],
+						"properties": {
+							"run_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"config_toml": {
+								"type": "string"
+							},
+							"resume_checkpoint_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["lora"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["run_id", "config_toml", "kind"],
+						"properties": {
+							"run_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"config_toml": {
+								"type": "string"
+							},
+							"resume_checkpoint_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["dpo"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["run_id", "config_toml", "kind"],
+						"properties": {
+							"run_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"config_toml": {
+								"type": "string"
+							},
+							"resume_checkpoint_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["grpo"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["run_id", "config_toml", "kind"],
+						"properties": {
+							"run_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"config_toml": {
+								"type": "string"
+							},
+							"resume_checkpoint_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["distill"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["checkpoint_id", "config_toml", "kind"],
+						"properties": {
+							"run_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"checkpoint_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"config_toml": {
+								"type": "string"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["evaluate"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["config_toml", "kind"],
+						"properties": {
+							"run_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"config_toml": {
+								"type": "string"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["benchmark"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["suites", "kind"],
+						"properties": {
+							"run_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"suites": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["qualify"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": [
+							"session_id",
+							"checkpoint_id",
+							"prompt",
+							"generation_json",
+							"compare_with",
+							"kind"
+						],
+						"properties": {
+							"session_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"checkpoint_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"prompt": {
+								"type": "string"
+							},
+							"generation_json": {},
+							"loops": {
+								"type": ["integer", "null"],
+								"format": "int32",
+								"minimum": 0
+							},
+							"compare_with": {
+								"type": "array",
+								"items": {
+									"type": "string",
+									"format": "uuid"
+								}
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["generate"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["export_id", "checkpoint_id", "format", "dtype", "kind"],
+						"properties": {
+							"export_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"checkpoint_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"format": {
+								"$ref": "#/components/schemas/Format"
+							},
+							"dtype": {
+								"$ref": "#/components/schemas/Dtype"
+							},
+							"loops": {
+								"type": ["integer", "null"],
+								"format": "int32",
+								"minimum": 0
+							},
+							"gguf_quantisation": {
+								"oneOf": [
+									{
+										"$ref": "#/components/schemas/Quantisation"
+									},
+									{
+										"type": "null"
+									}
+								]
+							},
+							"weights": {
+								"oneOf": [
+									{
+										"$ref": "#/components/schemas/WeightSelectionBody"
+									},
+									{
+										"type": "null"
+									}
+								]
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["export_model"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["export_id", "run_ids", "kind"],
+						"properties": {
+							"export_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"run_ids": {
+								"type": "array",
+								"items": {
+									"type": "string",
+									"format": "uuid"
+								}
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["export_metrics"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["export_id", "checkpoint_id", "bits", "scheme", "kind"],
+						"properties": {
+							"export_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"checkpoint_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"bits": {
+								"type": "integer",
+								"format": "int32",
+								"minimum": 0
+							},
+							"scheme": {
+								"type": "string"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["quantise"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["checkpoint_id", "request_json", "kind"],
+						"properties": {
+							"checkpoint_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"request_json": {},
+							"kind": {
+								"type": "string",
+								"enum": ["inspect"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": [
+							"model_id",
+							"dataset_id",
+							"tokenizer_id",
+							"source",
+							"order",
+							"alpha",
+							"limits",
+							"kind"
+						],
+						"properties": {
+							"model_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"dataset_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"tokenizer_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"source": {
+								"$ref": "#/components/schemas/StatisticalSourceBody"
+							},
+							"order": {
+								"$ref": "#/components/schemas/StatisticalOrderBody"
+							},
+							"alpha": {
+								"type": "number",
+								"format": "double",
+								"exclusiveMinimum": 0
+							},
+							"limits": {
+								"$ref": "#/components/schemas/StatisticalFitLimitsBody"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["statistical_fit"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["model_id", "split", "max_batches", "kind"],
+						"properties": {
+							"model_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"split": {
+								"$ref": "#/components/schemas/StatisticalSplitBody"
+							},
+							"max_batches": {
+								"type": "integer",
+								"format": "int64",
+								"maximum": 4096,
+								"minimum": 1
+							},
+							"compare_checkpoint_id": {
+								"type": ["string", "null"],
+								"format": "uuid"
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["statistical_evaluate"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["model_id", "prompt", "mode", "seed", "max_new_tokens", "kind"],
+						"properties": {
+							"model_id": {
+								"type": "string",
+								"format": "uuid"
+							},
+							"prompt": {
+								"type": "string",
+								"maxLength": 16384,
+								"minLength": 1
+							},
+							"mode": {
+								"$ref": "#/components/schemas/StatisticalGenerationModeBody"
+							},
+							"seed": {
+								"type": "integer",
+								"format": "int64",
+								"minimum": 0
+							},
+							"max_new_tokens": {
+								"type": "integer",
+								"maximum": 512,
+								"minimum": 1
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["statistical_generate"]
+							}
+						}
+					}
+				],
+				"description": "Mirror of `lillm_registry::specs::JobSpec` used only to document the\ncontract. `tests::openapi_job_kinds_match_the_codec` pins it to the codec."
+			},
+			"JobState": {
+				"type": "string",
+				"enum": [
+					"queued",
+					"validating",
+					"reserved",
+					"running",
+					"cancel_requested",
+					"stopping",
+					"completed",
+					"failed",
+					"cancelled",
+					"budget_stopped",
+					"interrupted",
+					"reconciling"
+				]
+			},
+			"JobView": {
+				"type": "object",
+				"required": [
+					"id",
+					"kind",
+					"status",
+					"priority",
+					"cancel_requested",
+					"attempt",
+					"progress_json"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"kind": {
+						"$ref": "#/components/schemas/Operation"
+					},
+					"status": {
+						"$ref": "#/components/schemas/JobState"
+					},
+					"run_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"priority": {
+						"type": "integer",
+						"format": "int32"
+					},
+					"max_cost_micro_eur": {
+						"type": ["integer", "null"],
+						"format": "int64"
+					},
+					"created_at": {
+						"type": ["string", "null"]
+					},
+					"started_at": {
+						"type": ["string", "null"]
+					},
+					"finished_at": {
+						"type": ["string", "null"]
+					},
+					"heartbeat_at": {
+						"type": ["string", "null"]
+					},
+					"cancel_requested": {
+						"type": "boolean"
+					},
+					"attempt": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"progress_json": {},
+					"result_json": {},
+					"error_json": {}
+				}
+			},
+			"Kind": {
+				"type": "string",
+				"enum": [
+					"lifecycle",
+					"train_step",
+					"train_aggregate",
+					"stress",
+					"validation",
+					"sample",
+					"gradient_summary",
+					"activation_summary",
+					"checkpoint",
+					"failure",
+					"hardware",
+					"energy_reference",
+					"rollout_summary",
+					"benchmark",
+					"post_train_metrics",
+					"recurrence_diagnostics",
+					"resume",
+					"job_progress",
+					"inspect"
+				]
+			},
+			"LedgerItem": {
+				"type": "object",
+				"required": [
+					"sequence",
+					"id",
+					"start_utc",
+					"end_utc",
+					"elapsed_ms",
+					"cost_micro_eur",
+					"is_estimate",
+					"is_bound",
+					"reason",
+					"provenance",
+					"reconciliation_status",
+					"fixture"
+				],
+				"properties": {
+					"sequence": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"job_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"run_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"reservation_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"source_kind": {
+						"type": ["string", "null"]
+					},
+					"start_utc": {
+						"type": "string"
+					},
+					"end_utc": {
+						"type": "string"
+					},
+					"elapsed_ms": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"energy_joules": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"cost_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"tariff_micro_eur_per_kwh": {
+						"type": ["integer", "null"],
+						"format": "int64"
+					},
+					"is_estimate": {
+						"type": "boolean"
+					},
+					"is_bound": {
+						"type": "boolean"
+					},
+					"reason": {
+						"$ref": "#/components/schemas/LedgerReason"
+					},
+					"provenance": {},
+					"reconciliation_status": {
+						"$ref": "#/components/schemas/Reconciliation"
+					},
+					"fixture": {
+						"type": "boolean"
+					}
+				}
+			},
+			"LedgerPage": {
+				"type": "object",
+				"required": ["items", "limit"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/LedgerItem"
+						}
+					},
+					"next_after": {
+						"type": ["integer", "null"],
+						"format": "int64"
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					}
+				}
+			},
+			"LedgerReason": {
+				"type": "string",
+				"enum": [
+					"reservation",
+					"charge",
+					"release",
+					"correction",
+					"owner_external",
+					"reconcile",
+					"reserve_release",
+					"migration"
+				]
+			},
+			"Listing_CheckpointView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"id",
+								"run_id",
+								"attempt_id",
+								"job_id",
+								"optimizer_step",
+								"kind",
+								"bytes",
+								"metrics_json",
+								"created_at",
+								"verified"
+							],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"run_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"attempt_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"job_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"optimizer_step": {
+									"type": "integer",
+									"format": "int64",
+									"minimum": 0
+								},
+								"kind": {
+									"type": "string"
+								},
+								"bytes": {
+									"type": "integer",
+									"format": "int64",
+									"minimum": 0
+								},
+								"metrics_json": {},
+								"parent_checkpoint_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"created_at": {
+									"type": "string"
+								},
+								"verified": {
+									"type": "boolean"
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_ConfigView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": ["digest", "config_json", "parameter_count", "family", "profile"],
+							"properties": {
+								"digest": {
+									"type": "string"
+								},
+								"config_json": {},
+								"parameter_count": {
+									"type": "integer",
+									"format": "int64",
+									"minimum": 0
+								},
+								"family": {
+									"type": "string"
+								},
+								"profile": {
+									"type": "string"
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_DatasetView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": ["id", "name", "status", "manifest_json", "created_at"],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"name": {
+									"type": "string"
+								},
+								"status": {
+									"$ref": "#/components/schemas/Availability"
+								},
+								"manifest_json": {},
+								"created_at": {
+									"type": "string"
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_ExperimentView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"id",
+								"version",
+								"status",
+								"allocated_cost_micro_eur",
+								"config_json",
+								"selection_rule",
+								"created_at"
+							],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"version": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								},
+								"parent_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"status": {
+									"$ref": "#/components/schemas/ExperimentState"
+								},
+								"allocated_cost_micro_eur": {
+									"type": "integer",
+									"format": "int64"
+								},
+								"config_json": {},
+								"selection_rule": {},
+								"created_at": {
+									"type": "string"
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_ExportView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"id",
+								"kind",
+								"format",
+								"source_run_ids",
+								"request_json",
+								"status",
+								"runtime_versions_json",
+								"created_at"
+							],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"kind": {
+									"$ref": "#/components/schemas/ExportCategory"
+								},
+								"format": {
+									"type": "string"
+								},
+								"source_checkpoint_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"source_run_ids": {
+									"type": "array",
+									"items": {
+										"type": "string",
+										"format": "uuid"
+									}
+								},
+								"request_json": {},
+								"status": {
+									"$ref": "#/components/schemas/ExportState"
+								},
+								"validation_json": {},
+								"file_bytes": {
+									"type": ["integer", "null"],
+									"format": "int64",
+									"minimum": 0
+								},
+								"runtime_versions_json": {},
+								"created_at": {
+									"type": "string"
+								},
+								"finished_at": {
+									"type": ["string", "null"]
+								},
+								"reason": {
+									"type": ["string", "null"]
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_JobView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"id",
+								"kind",
+								"status",
+								"priority",
+								"cancel_requested",
+								"attempt",
+								"progress_json"
+							],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"kind": {
+									"$ref": "#/components/schemas/Operation"
+								},
+								"status": {
+									"$ref": "#/components/schemas/JobState"
+								},
+								"run_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"priority": {
+									"type": "integer",
+									"format": "int32"
+								},
+								"max_cost_micro_eur": {
+									"type": ["integer", "null"],
+									"format": "int64"
+								},
+								"created_at": {
+									"type": ["string", "null"]
+								},
+								"started_at": {
+									"type": ["string", "null"]
+								},
+								"finished_at": {
+									"type": ["string", "null"]
+								},
+								"heartbeat_at": {
+									"type": ["string", "null"]
+								},
+								"cancel_requested": {
+									"type": "boolean"
+								},
+								"attempt": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								},
+								"progress_json": {},
+								"result_json": {},
+								"error_json": {}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_ManualDecision": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"description": "An immutable decision and the validation evidence available when it was made.",
+							"required": ["id", "experiment_id", "owner", "input", "evidence", "created_at"],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"experiment_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"owner": {
+									"type": "string"
+								},
+								"input": {
+									"$ref": "#/components/schemas/ManualSelectionInput"
+								},
+								"evidence": {
+									"$ref": "#/components/schemas/DecisionEvidence"
+								},
+								"created_at": {
+									"type": "string"
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_Merge": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": ["rank", "left", "right", "new_id", "count_at_merge"],
+							"properties": {
+								"rank": {
+									"type": "integer",
+									"minimum": 0
+								},
+								"left": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								},
+								"right": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								},
+								"new_id": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								},
+								"count_at_merge": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_RunView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"id",
+								"kind",
+								"stage",
+								"config_digest",
+								"dataset_id",
+								"tokenizer_id",
+								"seed",
+								"status",
+								"created_at",
+								"attempt_count",
+								"lineage_json"
+							],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"kind": {
+									"$ref": "#/components/schemas/Operation"
+								},
+								"stage": {
+									"type": "string"
+								},
+								"experiment_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"parent_run_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"config_digest": {
+									"type": "string"
+								},
+								"dataset_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"tokenizer_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"base_checkpoint_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"seed": {
+									"type": "string"
+								},
+								"status": {
+									"$ref": "#/components/schemas/JobState"
+								},
+								"created_at": {
+									"type": "string"
+								},
+								"started_at": {
+									"type": ["string", "null"]
+								},
+								"finished_at": {
+									"type": ["string", "null"]
+								},
+								"attempt_count": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								},
+								"last_checkpoint_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"summary_json": {},
+								"failure_json": {},
+								"lineage_json": {}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_StatisticalModelView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"id",
+								"format_version",
+								"artifact_digest",
+								"bytes",
+								"dataset_id",
+								"tokenizer_id",
+								"source",
+								"fit_job_id",
+								"facts",
+								"created_at"
+							],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"format_version": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								},
+								"artifact_digest": {
+									"type": "string",
+									"pattern": "^[a-f0-9]{64}$"
+								},
+								"bytes": {
+									"type": "integer",
+									"format": "int64",
+									"minimum": 0
+								},
+								"dataset_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"tokenizer_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"source": {
+									"$ref": "#/components/schemas/StatisticalSourceBody"
+								},
+								"fit_job_id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"facts": {
+									"description": "Verified fit facts in this counts format, including the split identity and exposure."
+								},
+								"created_at": {
+									"type": "string"
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_Token": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": ["id", "bytes", "truncated", "is_special"],
+							"properties": {
+								"id": {
+									"type": "integer",
+									"format": "int32",
+									"minimum": 0
+								},
+								"bytes": {
+									"type": "array",
+									"items": {
+										"type": "integer",
+										"format": "int32",
+										"minimum": 0
+									}
+								},
+								"truncated": {
+									"type": "boolean"
+								},
+								"is_special": {
+									"type": "boolean"
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Listing_TokenizerView": {
+				"type": "object",
+				"required": ["items", "limit", "offset"],
+				"properties": {
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": ["id", "name", "status", "manifest_json", "created_at"],
+							"properties": {
+								"id": {
+									"type": "string",
+									"format": "uuid"
+								},
+								"name": {
+									"type": "string"
+								},
+								"dataset_id": {
+									"type": ["string", "null"],
+									"format": "uuid"
+								},
+								"status": {
+									"$ref": "#/components/schemas/Availability"
+								},
+								"manifest_json": {},
+								"created_at": {
+									"type": "string"
+								}
+							}
+						}
+					},
+					"limit": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"offset": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"ManualDecision": {
+				"type": "object",
+				"description": "An immutable decision and the validation evidence available when it was made.",
+				"required": ["id", "experiment_id", "owner", "input", "evidence", "created_at"],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"experiment_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"owner": {
+						"type": "string"
+					},
+					"input": {
+						"$ref": "#/components/schemas/ManualSelectionInput"
+					},
+					"evidence": {
+						"$ref": "#/components/schemas/DecisionEvidence"
+					},
+					"created_at": {
+						"type": "string"
+					}
+				}
+			},
+			"ManualSelectionInput": {
+				"type": "object",
+				"description": "An owner choice based on the frozen validation policy, not a request to train.",
+				"required": ["id", "selected_run_id", "runs", "rationale"],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid",
+						"description": "A client-generated UUID; retries must reuse it with identical inputs."
+					},
+					"selected_run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"runs": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/CandidateCut"
+						},
+						"description": "Exact checkpoint for each started arm. A never-started arm may be listed with null."
+					},
+					"rationale": {
+						"type": "string",
+						"description": "Why the selected arm should advance, including disagreement with screening if relevant.",
+						"maxLength": 4096,
+						"minLength": 1
+					}
+				},
+				"additionalProperties": false
+			},
+			"MatchRule": {
+				"type": "string",
+				"description": "Crossing rule used on both curves.",
+				"enum": ["observed", "linear"]
+			},
+			"Merge": {
+				"type": "object",
+				"required": ["rank", "left", "right", "new_id", "count_at_merge"],
+				"properties": {
+					"rank": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"left": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"right": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"new_id": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"count_at_merge": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					}
+				}
+			},
+			"ModelInput": {
+				"type": "object",
+				"required": ["config_toml"],
+				"properties": {
+					"config_toml": {
+						"type": "string"
+					}
+				},
+				"additionalProperties": false
+			},
+			"ModelInspection": {
+				"type": "object",
+				"required": [
+					"schema_version",
+					"digest",
+					"family",
+					"parameter_count",
+					"trainable_parameter_count",
+					"context_tokens",
+					"physical_layers",
+					"tensors",
+					"config_json"
+				],
+				"properties": {
+					"schema_version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"digest": {
+						"type": "string"
+					},
+					"family": {
+						"type": "string"
+					},
+					"parameter_count": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"trainable_parameter_count": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"ngram_cost": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/NgramCostView"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"context_tokens": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"physical_layers": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"max_inference_loops": {
+						"type": ["integer", "null"],
+						"format": "int32",
+						"minimum": 0
+					},
+					"tensors": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/TensorShape"
+						}
+					},
+					"config_json": {}
+				}
+			},
+			"NativeCut": {
+				"type": "object",
+				"required": ["run_id", "checkpoint_id", "manifest_sha256", "optimizer_step"],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"manifest_sha256": {
+						"type": "string"
+					},
+					"optimizer_step": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"NgramCostView": {
+				"type": "object",
+				"required": [
+					"table_parameters",
+					"reserved_parameters",
+					"projection_parameters",
+					"weight_bytes_fp32",
+					"adamw_table_state_bytes_fp32",
+					"adamw_state_bytes_fp32",
+					"hybrid_state_bytes_fp32",
+					"embedding_read_bytes_fp32_per_token"
+				],
+				"properties": {
+					"table_parameters": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"reserved_parameters": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"projection_parameters": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"weight_bytes_fp32": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"adamw_table_state_bytes_fp32": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"adamw_state_bytes_fp32": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"hybrid_state_bytes_fp32": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"embedding_read_bytes_fp32_per_token": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"Objective": {
+				"type": "string",
+				"enum": ["dpo", "grpo"]
+			},
+			"Operation": {
+				"type": "string",
+				"enum": [
+					"download_dataset",
+					"prepare_dataset",
+					"train_tokenizer",
+					"pretrain",
+					"sft",
+					"lora",
+					"dpo",
+					"grpo",
+					"distill",
+					"evaluate",
+					"benchmark",
+					"qualify",
+					"generate",
+					"export_model",
+					"export_metrics",
+					"quantise",
+					"inspect",
+					"statistical_fit",
+					"statistical_evaluate",
+					"statistical_generate"
+				]
+			},
+			"OtherEvent": {
+				"allOf": [
+					{
+						"$ref": "#/components/schemas/EventHeaders"
+					},
+					{
+						"type": "object",
+						"required": ["kind", "payload"],
+						"properties": {
+							"kind": {
+								"$ref": "#/components/schemas/OtherKind"
+							},
+							"payload": {
+								"type": "object"
+							}
+						}
+					}
+				]
+			},
+			"OtherKind": {
+				"type": "string",
+				"enum": [
+					"lifecycle",
+					"train_step",
+					"train_aggregate",
+					"sample",
+					"gradient_summary",
+					"activation_summary",
+					"checkpoint",
+					"failure",
+					"hardware",
+					"energy_reference",
+					"rollout_summary",
+					"benchmark",
+					"post_train_metrics",
+					"recurrence_diagnostics",
+					"resume",
+					"job_progress",
+					"inspect"
+				]
+			},
+			"PlanCheck": {
+				"type": "object",
+				"description": "Validation-only projection of an experiment draft.",
+				"required": ["version", "candidates", "allocated_cost_micro_eur", "fixed_tpp_targets"],
+				"properties": {
+					"version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"candidates": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"allocated_cost_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"protocol": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/TrainingProtocol"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"fixed_tpp_targets": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/CandidateTarget"
+						}
+					}
+				}
+			},
+			"PlannedJob": {
+				"type": "object",
+				"required": ["arm", "envelope"],
+				"properties": {
+					"arm": {
+						"$ref": "#/components/schemas/Arm"
+					},
+					"after": {
+						"type": ["integer", "null"],
+						"description": "Index of the fit whose publication this evaluation needs, if any.",
+						"minimum": 0
+					},
+					"envelope": {
+						"$ref": "#/components/schemas/JobInput"
+					}
+				}
+			},
+			"Profile": {
+				"type": "string",
+				"enum": ["lillm_default", "qwen2"]
+			},
+			"Quantisation": {
+				"type": "string",
+				"enum": ["none", "q8_0", "q4_k_m"]
+			},
+			"RawEvaluationCoverage": {
+				"type": "object",
+				"required": ["sha256", "policy"],
+				"properties": {
+					"sha256": {
+						"type": "string"
+					},
+					"policy": {
+						"$ref": "#/components/schemas/ByteCoveragePolicy"
+					}
+				}
+			},
+			"ReceiptEvidence": {
+				"type": "object",
+				"required": ["sequence", "optimizer_step", "event_sha256", "reservation_id"],
+				"properties": {
+					"sequence": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"optimizer_step": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"event_sha256": {
+						"type": "string"
+					},
+					"reservation_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"charge_entry_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"active_elapsed_ms": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"description": "Cumulative supervisor monotonic active time; null when a prior attempt is unverified.",
+						"minimum": 0
+					},
+					"conservative_wall_joules": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"description": "Cumulative whole-host energy charged as a bound, not physical measurement.",
+						"minimum": 0
+					},
+					"conservative_cost_micro_eur": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"description": "Cumulative booked cost under the bound; no interpolation of ledger charges."
+					}
+				}
+			},
+			"Reconciliation": {
+				"type": "string",
+				"enum": ["ok", "pending", "reconciled"]
+			},
+			"Release": {
+				"type": "object",
+				"required": ["amount_micro_eur", "reason", "confirm"],
+				"properties": {
+					"amount_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"reason": {
+						"type": "string"
+					},
+					"confirm": {
+						"type": "boolean"
+					}
+				},
+				"additionalProperties": false
+			},
+			"Released": {
+				"type": "object",
+				"required": ["id", "entry_id", "amount_micro_eur", "released_at"],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"entry_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"amount_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"released_at": {
+						"type": "string"
+					}
+				}
+			},
+			"Resource": {
+				"type": "string",
+				"enum": ["valid_tokens", "elapsed_ms", "model_flops", "wall_joules", "cost_micro_eur"]
+			},
+			"ResourcePolicy": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["tokenizer_sha256", "axis"],
+						"properties": {
+							"tokenizer_sha256": {
+								"type": "string"
+							},
+							"axis": {
+								"type": "string",
+								"enum": ["valid_tokens"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "A comparable charged whole-host bound, not a physical meter reading.",
+						"required": ["bound_watts_milli", "axis"],
+						"properties": {
+							"bound_watts_milli": {
+								"type": "integer",
+								"format": "int64",
+								"minimum": 1
+							},
+							"axis": {
+								"type": "string",
+								"enum": ["wall_joules"]
+							}
+						}
+					}
+				]
+			},
+			"Resync": {
+				"type": "object",
+				"required": ["reason", "snapshot_url", "stream_watermark"],
+				"properties": {
+					"reason": {
+						"type": "string"
+					},
+					"snapshot_url": {
+						"type": "string"
+					},
+					"stream_watermark": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"RetentionEvidence": {
+				"type": "object",
+				"required": ["phase"],
+				"properties": {
+					"phase": {
+						"$ref": "#/components/schemas/RetentionPhase"
+					},
+					"text_sum_nll": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"loop_count": {
+						"type": ["integer", "null"],
+						"format": "int32",
+						"minimum": 0
+					}
+				}
+			},
+			"RetentionObservation": {
+				"type": "object",
+				"required": [
+					"evaluation",
+					"checkpoint_id",
+					"optimizer_step",
+					"weights",
+					"event_sha256",
+					"bpb",
+					"text_sum_nll",
+					"raw_bytes"
+				],
+				"properties": {
+					"evaluation": {
+						"$ref": "#/components/schemas/EvaluationId"
+					},
+					"checkpoint_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"optimizer_step": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"weights": {
+						"$ref": "#/components/schemas/RetentionWeights"
+					},
+					"event_sha256": {
+						"type": "string"
+					},
+					"bpb": {
+						"type": "number",
+						"format": "double"
+					},
+					"text_sum_nll": {
+						"type": "number",
+						"format": "double"
+					},
+					"raw_bytes": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					}
+				}
+			},
+			"RetentionOutcome": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["first_observed", "status"],
+						"properties": {
+							"first_observed": {
+								"$ref": "#/components/schemas/EvaluationId"
+							},
+							"status": {
+								"type": "string",
+								"enum": ["sufficient"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["last_observed", "status"],
+						"properties": {
+							"last_observed": {
+								"$ref": "#/components/schemas/EvaluationId"
+							},
+							"status": {
+								"type": "string",
+								"enum": ["censored"]
+							}
+						}
+					}
+				]
+			},
+			"RetentionPhase": {
+				"type": "string",
+				"enum": ["unchanged", "trained"]
+			},
+			"RetentionTrajectory": {
+				"type": "object",
+				"required": ["objective", "validation_data_sha256", "outcome", "observations"],
+				"properties": {
+					"objective": {
+						"$ref": "#/components/schemas/Objective"
+					},
+					"validation_data_sha256": {
+						"type": "string"
+					},
+					"loop_count": {
+						"type": ["integer", "null"],
+						"format": "int32",
+						"minimum": 0
+					},
+					"outcome": {
+						"$ref": "#/components/schemas/RetentionOutcome"
+					},
+					"observations": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/RetentionObservation"
+						}
+					}
+				}
+			},
+			"RetentionWeights": {
+				"type": "string",
+				"enum": ["unchanged", "trained"]
+			},
+			"RunEvidence": {
+				"type": "object",
+				"required": [
+					"run_id",
+					"checkpoint_id",
+					"tokenizer_sha256",
+					"raw_coverage_sha256",
+					"evaluation_policy_sha256",
+					"streams"
+				],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"tokenizer_sha256": {
+						"type": "string"
+					},
+					"raw_coverage_sha256": {
+						"type": "string"
+					},
+					"evaluation_policy_sha256": {
+						"type": "string"
+					},
+					"conservative_bound": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/BoundEvidence",
+								"description": "Energy and cost based on an approved whole-host bound, never a meter reading."
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"streams": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/StreamEvidence"
+						}
+					}
+				}
+			},
+			"RunView": {
+				"type": "object",
+				"required": [
+					"id",
+					"kind",
+					"stage",
+					"config_digest",
+					"dataset_id",
+					"tokenizer_id",
+					"seed",
+					"status",
+					"created_at",
+					"attempt_count",
+					"lineage_json"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"kind": {
+						"$ref": "#/components/schemas/Operation"
+					},
+					"stage": {
+						"type": "string"
+					},
+					"experiment_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"parent_run_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"config_digest": {
+						"type": "string"
+					},
+					"dataset_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"tokenizer_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"base_checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"seed": {
+						"type": "string"
+					},
+					"status": {
+						"$ref": "#/components/schemas/JobState"
+					},
+					"created_at": {
+						"type": "string"
+					},
+					"started_at": {
+						"type": ["string", "null"]
+					},
+					"finished_at": {
+						"type": ["string", "null"]
+					},
+					"attempt_count": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"last_checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"summary_json": {},
+					"failure_json": {},
+					"lineage_json": {}
+				}
+			},
+			"Sample": {
+				"type": "object",
+				"required": ["id", "text", "text_bytes", "truncated", "sha256"],
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"text": {
+						"type": "string"
+					},
+					"text_bytes": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"truncated": {
+						"type": "boolean"
+					},
+					"sha256": {
+						"type": "string"
+					}
+				}
+			},
+			"ScreenedCandidate": {
+				"type": "object",
+				"required": ["run_id", "disposition"],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"evidence": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/RunEvidence"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"evaluation": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/EvaluationId"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"optimizer_step": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"resource": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"validation_bpb": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"disposition": {
+						"$ref": "#/components/schemas/ScreeningDisposition"
+					}
+				}
+			},
+			"ScreeningDisposition": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["observed_bpb", "status"],
+						"properties": {
+							"observed_bpb": {
+								"type": "number",
+								"format": "double"
+							},
+							"status": {
+								"type": "string",
+								"enum": ["retain"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["observed_bpb", "cutoff_bpb", "margin_bpb", "status"],
+						"properties": {
+							"observed_bpb": {
+								"type": "number",
+								"format": "double"
+							},
+							"cutoff_bpb": {
+								"type": "number",
+								"format": "double"
+							},
+							"margin_bpb": {
+								"type": "number",
+								"format": "double"
+							},
+							"status": {
+								"type": "string",
+								"enum": ["eliminate"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["reason", "status"],
+						"properties": {
+							"reason": {
+								"$ref": "#/components/schemas/ScreeningReason"
+							},
+							"status": {
+								"type": "string",
+								"enum": ["inconclusive"]
+							}
+						}
+					}
+				]
+			},
+			"ScreeningPolicy": {
+				"type": "object",
+				"description": "Frozen validation-only elimination policy. Amounts are allocations, not approvals.",
+				"required": [
+					"resource",
+					"target",
+					"tolerance",
+					"warmup_steps",
+					"stable_steps",
+					"validation_sha256",
+					"survivors",
+					"tie_margin_bpb",
+					"confirmation_budget_micro_eur"
+				],
+				"properties": {
+					"resource": {
+						"$ref": "#/components/schemas/ResourcePolicy"
+					},
+					"target": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					},
+					"tolerance": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"warmup_steps": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"stable_steps": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					},
+					"validation_sha256": {
+						"type": "string"
+					},
+					"survivors": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					},
+					"tie_margin_bpb": {
+						"type": "number",
+						"format": "double"
+					},
+					"confirmation_budget_micro_eur": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 1
+					}
+				},
+				"additionalProperties": false
+			},
+			"ScreeningReason": {
+				"type": "string",
+				"enum": ["before_horizon", "missing_evidence", "incomparable"]
+			},
+			"ScreeningReport": {
+				"type": "object",
+				"description": "Proposed dispositions from checkpoint-committed validation. No job is scheduled.",
+				"required": ["experiment_id", "policy", "candidates"],
+				"properties": {
+					"experiment_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"policy": {
+						"$ref": "#/components/schemas/ScreeningPolicy"
+					},
+					"candidates": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/ScreenedCandidate"
+						}
+					}
+				}
+			},
+			"ScreeningRequest": {
+				"type": "object",
+				"required": ["runs"],
+				"properties": {
+					"runs": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/ScreeningSelection"
+						}
+					}
+				},
+				"additionalProperties": false
+			},
+			"ScreeningSelection": {
+				"type": "object",
+				"description": "Pick one registered run per plan candidate, optionally pinning its checkpoint.",
+				"required": ["run_id"],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid",
+						"description": "Registered run attached to this experiment version."
+					},
+					"checkpoint_id": {
+						"type": ["string", "null"],
+						"format": "uuid",
+						"description": "Read a specific verified checkpoint rather than the current head."
+					}
+				},
+				"additionalProperties": false
+			},
+			"SelectionRule": {
+				"type": "string",
+				"enum": ["lowest_validation_cross_entropy", "lowest_validation_bits_per_byte"]
+			},
+			"SharedResourceReason": {
+				"type": "string",
+				"enum": ["no_comparable_checkpoint_cut"]
+			},
+			"SharedResources": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["reason", "status"],
+						"properties": {
+							"reason": {
+								"$ref": "#/components/schemas/SharedResourceReason"
+							},
+							"status": {
+								"type": "string",
+								"enum": ["unavailable"]
+							}
+						}
+					}
+				]
+			},
+			"SharedStart": {
+				"type": "object",
+				"required": ["run_id", "checkpoint_id", "checkpoint_manifest_sha256", "resources"],
+				"properties": {
+					"run_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"checkpoint_manifest_sha256": {
+						"type": "string"
+					},
+					"resources": {
+						"$ref": "#/components/schemas/SharedResources",
+						"description": "Shared upstream work is not zero and is not included in the incremental axes."
+					}
+				}
+			},
+			"Snapshot": {
+				"type": "object",
+				"required": ["schema_version", "stream_watermark", "next_after", "items"],
+				"properties": {
+					"schema_version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"stream_watermark": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"next_after": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"items": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/TelemetryEvent"
+						}
+					}
+				}
+			},
+			"Source": {
+				"type": "string",
+				"enum": ["fixture", "tiny_stories"]
+			},
+			"SourceKind": {
+				"type": "string",
+				"enum": ["wall_meter_feed", "conservative_bound", "fixture_fake", "unavailable"]
+			},
+			"SplitName": {
+				"type": "string",
+				"enum": ["train", "validation", "test"]
+			},
+			"StatisticalFitLimitsBody": {
+				"type": "object",
+				"required": ["max_valid_tokens", "max_batches", "max_elapsed_ms", "max_entries"],
+				"properties": {
+					"max_valid_tokens": {
+						"type": "integer",
+						"format": "int64",
+						"maximum": 10000000,
+						"minimum": 1
+					},
+					"max_batches": {
+						"type": "integer",
+						"format": "int64",
+						"maximum": 16384,
+						"minimum": 1
+					},
+					"max_elapsed_ms": {
+						"type": "integer",
+						"format": "int64",
+						"maximum": 900000,
+						"minimum": 1
+					},
+					"max_entries": {
+						"type": "integer",
+						"format": "int64",
+						"maximum": 2000000,
+						"minimum": 1
+					}
+				}
+			},
+			"StatisticalGenerationModeBody": {
+				"type": "string",
+				"enum": ["greedy", "sample"]
+			},
+			"StatisticalModelView": {
+				"type": "object",
+				"required": [
+					"id",
+					"format_version",
+					"artifact_digest",
+					"bytes",
+					"dataset_id",
+					"tokenizer_id",
+					"source",
+					"fit_job_id",
+					"facts",
+					"created_at"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"format_version": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"artifact_digest": {
+						"type": "string",
+						"pattern": "^[a-f0-9]{64}$"
+					},
+					"bytes": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"dataset_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"tokenizer_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"source": {
+						"$ref": "#/components/schemas/StatisticalSourceBody"
+					},
+					"fit_job_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"facts": {
+						"description": "Verified fit facts in this counts format, including the split identity and exposure."
+					},
+					"created_at": {
+						"type": "string"
+					}
+				}
+			},
+			"StatisticalOrderBody": {
+				"type": "string",
+				"enum": ["unigram", "bigram", "trigram"]
+			},
+			"StatisticalSourceBody": {
+				"type": "object",
+				"required": ["rows", "seed", "epochs"],
+				"properties": {
+					"rows": {
+						"type": "integer",
+						"format": "int64",
+						"maximum": 64,
+						"minimum": 1
+					},
+					"seed": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"epochs": {
+						"type": "integer",
+						"maximum": 16,
+						"minimum": 1
+					},
+					"comparator_run_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					}
+				}
+			},
+			"StatisticalSplitBody": {
+				"type": "string",
+				"enum": ["validation", "test"]
+			},
+			"Stream": {
+				"type": "string",
+				"enum": ["metrics", "hardware", "samples"]
+			},
+			"StreamEvidence": {
+				"type": "object",
+				"required": ["attempt_id", "inclusive_watermark", "prefix_sha256", "validation_receipts"],
+				"properties": {
+					"attempt_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"inclusive_watermark": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"prefix_sha256": {
+						"type": "string"
+					},
+					"validation_receipts": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/ReceiptEvidence"
+						},
+						"description": "Immutable supervisor receipts that matched a committed validation event exactly."
+					}
+				}
+			},
+			"StreamMessage": {
+				"oneOf": [
+					{
+						"$ref": "#/components/schemas/TelemetryEvent"
+					},
+					{
+						"$ref": "#/components/schemas/Resync"
+					}
+				]
+			},
+			"StressEvent": {
+				"allOf": [
+					{
+						"$ref": "#/components/schemas/EventHeaders"
+					},
+					{
+						"type": "object",
+						"required": ["kind", "payload"],
+						"properties": {
+							"kind": {
+								"$ref": "#/components/schemas/StressKind"
+							},
+							"payload": {
+								"$ref": "#/components/schemas/StressPayload"
+							}
+						}
+					}
+				]
+			},
+			"StressKind": {
+				"type": "string",
+				"enum": ["stress"]
+			},
+			"StressPayload": {
+				"type": "object",
+				"required": [
+					"attempted_step",
+					"status",
+					"lr_multiplier",
+					"loss_reference_samples",
+					"loss_spikes",
+					"gradient_samples",
+					"gradient_clipped",
+					"gate_samples",
+					"gate_saturated"
+				],
+				"properties": {
+					"attempted_step": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"status": {
+						"$ref": "#/components/schemas/StressStatus"
+					},
+					"lr_multiplier": {
+						"type": "number",
+						"format": "double"
+					},
+					"loss_nats": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"loss_reference_samples": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"loss_median_nats": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"loss_spike": {
+						"type": ["boolean", "null"]
+					},
+					"loss_spikes": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"gradient_norm": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"gradient_samples": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"gradient_clipped": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"gradient_p50": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"gradient_p95": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"max_abs_activation": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"max_abs_logit": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"gate_samples": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"gate_saturated": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"gate_saturation_fraction": {
+						"type": ["number", "null"],
+						"format": "double"
+					}
+				}
+			},
+			"StressStatus": {
+				"type": "string",
+				"enum": [
+					"committed",
+					"nonfinite_loss_or_logits",
+					"nonfinite_gradient_or_update",
+					"averaging_failed",
+					"invalid_activation_diagnostics"
+				]
+			},
+			"TelemetryEvent": {
+				"oneOf": [
+					{
+						"$ref": "#/components/schemas/StressEvent"
+					},
+					{
+						"$ref": "#/components/schemas/ValidationEvent"
+					},
+					{
+						"$ref": "#/components/schemas/OtherEvent"
+					}
+				]
+			},
+			"TensorShape": {
+				"type": "object",
+				"required": ["name", "shape", "parameter_count", "aliases"],
+				"properties": {
+					"name": {
+						"type": "string"
+					},
+					"shape": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"minimum": 0
+						}
+					},
+					"parameter_count": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"aliases": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						}
+					}
+				}
+			},
+			"Token": {
+				"type": "object",
+				"required": ["id", "bytes", "truncated", "is_special"],
+				"properties": {
+					"id": {
+						"type": "integer",
+						"format": "int32",
+						"minimum": 0
+					},
+					"bytes": {
+						"type": "array",
+						"items": {
+							"type": "integer",
+							"format": "int32",
+							"minimum": 0
+						}
+					},
+					"truncated": {
+						"type": "boolean"
+					},
+					"is_special": {
+						"type": "boolean"
+					}
+				}
+			},
+			"TokenizerView": {
+				"type": "object",
+				"required": ["id", "name", "status", "manifest_json", "created_at"],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"name": {
+						"type": "string"
+					},
+					"dataset_id": {
+						"type": ["string", "null"],
+						"format": "uuid"
+					},
+					"status": {
+						"$ref": "#/components/schemas/Availability"
+					},
+					"manifest_json": {},
+					"created_at": {
+						"type": "string"
+					}
+				}
+			},
+			"TppObservation": {
+				"type": "object",
+				"required": ["valid_tokens", "tokens_per_parameter", "matched", "estimated_model_flops"],
+				"properties": {
+					"valid_tokens": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"tokens_per_parameter": {
+						"type": "number",
+						"format": "double"
+					},
+					"matched": {
+						"type": "boolean"
+					},
+					"estimated_model_flops": {
+						"type": "number",
+						"format": "double"
+					},
+					"mean_logical_depth_per_update": {
+						"type": ["number", "null"],
+						"format": "double"
+					}
+				}
+			},
+			"TrainingExposure": {
+				"type": "object",
+				"required": [
+					"shards_sha256",
+					"eligible_documents",
+					"eligible_raw_targets",
+					"eligible_raw_bytes",
+					"distinct_documents",
+					"unique_raw_targets",
+					"raw_target_exposures",
+					"repeated_raw_targets",
+					"effective_token_epochs",
+					"epoch",
+					"epoch_raw_targets",
+					"epoch_documents",
+					"buckets"
+				],
+				"properties": {
+					"shards_sha256": {
+						"type": "string"
+					},
+					"eligible_documents": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"eligible_raw_targets": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"eligible_raw_bytes": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"distinct_documents": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"unique_raw_targets": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"unique_raw_bytes": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"raw_target_exposures": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"raw_byte_exposures": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"repeated_raw_targets": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"effective_token_epochs": {
+						"type": "number",
+						"format": "double"
+					},
+					"epoch": {
+						"type": "integer",
+						"minimum": 0
+					},
+					"epoch_raw_targets": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"epoch_documents": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"buckets": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/ExposureBucket"
+						}
+					},
+					"open_buckets": {
+						"type": ["integer", "null"],
+						"format": "int32",
+						"minimum": 0
+					},
+					"curriculum_uniform": {
+						"type": ["boolean", "null"]
+					}
+				}
+			},
+			"TrainingProtocol": {
+				"oneOf": [
+					{
+						"type": "object",
+						"description": "Four dense blocks versus four stored Loop blocks applied at R=3.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["recurrence_parameter_matched"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Eight dense blocks versus the same fixed eight-application Loop.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["recurrence_depth_matched"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Equal submitted caps are not equal measured energy. A valid comparison\nmust establish whole-host metering and this absolute tolerance.",
+						"required": ["target_wall_joules", "tolerance_joules", "kind"],
+						"properties": {
+							"target_wall_joules": {
+								"type": "integer",
+								"format": "int64",
+								"minimum": 1
+							},
+							"tolerance_joules": {
+								"type": "integer",
+								"format": "int64",
+								"minimum": 1
+							},
+							"kind": {
+								"type": "string",
+								"enum": ["recurrence_energy_matched"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "The same Loop with fixed training depth or a sampled depth distribution.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["recurrence_variable_depth"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "The same Loop with and without fixed prelude reinjection.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["recurrence_injection"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Two dense scales with a fixed rational tokens-per-parameter target.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["fixed_tpp"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Shuffled fixed-window traversal versus train-only difficulty warmup.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["curriculum"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Matrix AdamW versus hybrid Muon, with identical non-matrix controls.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["optimizer"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "One optimizer, a full 2×2 matrix LR/decay pilot.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["joint_learning_rate_decay"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Identical Muon arithmetic applied per projection versus per Q/K/V head.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["muon_semantic_split"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Fixed Newton–Schulz versus Polar Express with the same split and scaling.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["muon_orthogonalizer"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Fixed-batch RMSNorm versus standalone GatedNorm at one declared LR multiplier.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["gated_norm_stress"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Ordinary residual versus widened gated residual, without stacked GatedNorm.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["gated_residual"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"description": "Baseline backbone versus the same backbone with hashed conditional memory.",
+						"required": ["kind"],
+						"properties": {
+							"kind": {
+								"type": "string",
+								"enum": ["conditional_memory"]
+							}
+						}
+					}
+				]
+			},
+			"Unavailable": {
+				"type": "string",
+				"enum": [
+					"incompatible_evaluation",
+					"already_sufficient_at_shared_start",
+					"incompatible_resource",
+					"no_evaluation",
+					"threshold_not_reached",
+					"missing_bracket",
+					"missing_resource",
+					"invalid_resource",
+					"nonpositive_crossing",
+					"unrepresentable_ratio"
+				]
+			},
+			"ValidationEvent": {
+				"allOf": [
+					{
+						"$ref": "#/components/schemas/EventHeaders"
+					},
+					{
+						"type": "object",
+						"required": ["kind", "payload"],
+						"properties": {
+							"kind": {
+								"$ref": "#/components/schemas/ValidationKind"
+							},
+							"payload": {
+								"$ref": "#/components/schemas/ValidationPayload"
+							}
+						}
+					}
+				]
+			},
+			"ValidationKind": {
+				"type": "string",
+				"enum": ["validation"]
+			},
+			"ValidationPayload": {
+				"type": "object",
+				"required": ["optimizer_step", "split", "ce_nats", "n_valid_tokens"],
+				"properties": {
+					"optimizer_step": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"split": {
+						"type": "string"
+					},
+					"ce_nats": {
+						"type": "number",
+						"format": "double"
+					},
+					"perplexity": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"bpb": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"n_valid_tokens": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"raw_bytes": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"raw_coverage": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/RawEvaluationCoverage"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"retention": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/RetentionEvidence"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"training_progress": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/EvaluationTrainingProgress"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"exposure": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/TrainingExposure"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
+					"documents": {
+						"type": ["integer", "null"],
+						"format": "int64",
+						"minimum": 0
+					},
+					"coverage_pct": {
+						"type": ["number", "null"],
+						"format": "double"
+					},
+					"samples_per_second": {
+						"type": ["number", "null"],
+						"format": "double"
+					}
+				}
+			},
+			"WallBreakdown": {
+				"type": "object",
+				"description": "Non-overlapping host intervals. Asynchronous device kernel timings are not inferred.",
+				"required": [
+					"measured_from_step",
+					"forward_backward_ns",
+					"optimizer_ns",
+					"muon_orthogonalization_ns",
+					"data_ns",
+					"averaging_ns",
+					"validation_ns",
+					"startup_recovery_ns",
+					"checkpoint_ns",
+					"discarded_ns"
+				],
+				"properties": {
+					"measured_from_step": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Earlier committed updates, if any, lack timing evidence.",
+						"minimum": 0
+					},
+					"forward_backward_ns": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"optimizer_ns": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"muon_orthogonalization_ns": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Included in `optimizer_ns`; not additive.",
+						"minimum": 0
+					},
+					"data_ns": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"averaging_ns": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"validation_ns": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"startup_recovery_ns": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"checkpoint_ns": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"discarded_ns": {
+						"type": "integer",
+						"format": "int64",
+						"description": "Proven abandoned forward/backward. Failed work without evidence stays unclassified.",
+						"minimum": 0
+					}
+				}
+			},
+			"WallCut": {
+				"type": "object",
+				"required": [
+					"approval_id",
+					"endpoint_reservation_id",
+					"final_charge_entry_id",
+					"wall_joules",
+					"cost_micro_eur"
+				],
+				"properties": {
+					"approval_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"endpoint_reservation_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"final_charge_entry_id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"wall_joules": {
+						"type": "integer",
+						"format": "int64",
+						"minimum": 0
+					},
+					"cost_micro_eur": {
+						"type": "integer",
+						"format": "int64"
+					}
+				}
+			},
+			"WeightSelectionBody": {
+				"oneOf": [
+					{
+						"type": "object",
+						"required": ["variant"],
+						"properties": {
+							"variant": {
+								"type": "string",
+								"enum": ["ema"]
+							}
+						}
+					},
+					{
+						"type": "object",
+						"required": ["earlier_checkpoints", "variant"],
+						"properties": {
+							"earlier_checkpoints": {
+								"type": "array",
+								"items": {
+									"type": "string",
+									"format": "uuid"
+								}
+							},
+							"weights": {
+								"type": ["array", "null"],
+								"items": {
+									"type": "number",
+									"format": "double"
+								}
+							},
+							"variant": {
+								"type": "string",
+								"enum": ["tail"]
+							}
+						}
+					}
+				]
+			}
+		}
+	}
+}

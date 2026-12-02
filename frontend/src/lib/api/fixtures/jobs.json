@@ -1,0 +1,94 @@
+{
+	"items": [
+		{
+			"id": "01a236da-e342-769d-83ce-d7f406512d58",
+			"kind": "download_dataset",
+			"status": "completed",
+			"run_id": null,
+			"priority": 0,
+			"max_cost_micro_eur": null,
+			"created_at": "2026-12-02T13:04:04.418629898Z",
+			"started_at": "2026-12-02T13:04:04.840620051Z",
+			"finished_at": "2026-12-02T13:04:04.900849004Z",
+			"heartbeat_at": "2026-12-02T13:04:04.863123227Z",
+			"cancel_requested": false,
+			"attempt": 1,
+			"progress_json": { "attempt_id": "01a236da-e4e9-76ea-9bed-a731df38eb31" },
+			"result_json": {
+				"attempt_id": "01a236da-e4e9-76ea-9bed-a731df38eb31",
+				"reason": "completed",
+				"exit_code": 0,
+				"exit_signal": null
+			},
+			"error_json": null
+		},
+		{
+			"id": "01a236da-e5c8-72f0-b051-0e7d4e78c49e",
+			"kind": "train_tokenizer",
+			"status": "completed",
+			"run_id": null,
+			"priority": 0,
+			"max_cost_micro_eur": null,
+			"created_at": "2026-12-02T13:04:05.064430908Z",
+			"started_at": "2026-12-02T13:04:05.906019708Z",
+			"finished_at": "2026-12-02T13:04:06.003241287Z",
+			"heartbeat_at": "2026-12-02T13:04:05.947680181Z",
+			"cancel_requested": false,
+			"attempt": 1,
+			"progress_json": { "attempt_id": "01a236da-e915-732a-8148-24f8d5bf9dd2" },
+			"result_json": {
+				"attempt_id": "01a236da-e915-732a-8148-24f8d5bf9dd2",
+				"reason": "completed",
+				"exit_code": 0,
+				"exit_signal": null
+			},
+			"error_json": null
+		},
+		{
+			"id": "01a236da-e9da-73ac-80dc-3ca298f24033",
+			"kind": "prepare_dataset",
+			"status": "completed",
+			"run_id": null,
+			"priority": 0,
+			"max_cost_micro_eur": null,
+			"created_at": "2026-12-02T13:04:06.106450226Z",
+			"started_at": "2026-12-02T13:04:07.011160086Z",
+			"finished_at": "2026-12-02T13:04:07.073665668Z",
+			"heartbeat_at": "2026-12-02T13:04:07.032901115Z",
+			"cancel_requested": false,
+			"attempt": 1,
+			"progress_json": { "attempt_id": "01a236da-ed64-74a9-9fc6-c09200dd35ca" },
+			"result_json": {
+				"attempt_id": "01a236da-ed64-74a9-9fc6-c09200dd35ca",
+				"reason": "completed",
+				"exit_code": 0,
+				"exit_signal": null
+			},
+			"error_json": null
+		},
+		{
+			"id": "01a236dc-089a-75aa-a754-4f8a3d951c83",
+			"kind": "pretrain",
+			"status": "completed",
+			"run_id": "01a236db-e84e-72be-a2a2-a018eac4c2b8",
+			"priority": 0,
+			"max_cost_micro_eur": 50000,
+			"created_at": "2026-12-02T13:05:19.514872138Z",
+			"started_at": "2026-12-02T13:05:20.422909711Z",
+			"finished_at": "2026-12-02T13:05:20.733747405Z",
+			"heartbeat_at": "2026-12-02T13:05:20.694683519Z",
+			"cancel_requested": false,
+			"attempt": 1,
+			"progress_json": { "attempt_id": "01a236dc-0c27-77a2-b8e2-a37590d52686" },
+			"result_json": {
+				"attempt_id": "01a236dc-0c27-77a2-b8e2-a37590d52686",
+				"reason": "completed",
+				"exit_code": 0,
+				"exit_signal": null
+			},
+			"error_json": null
+		}
+	],
+	"limit": 5,
+	"offset": 0
+}

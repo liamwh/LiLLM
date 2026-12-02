@@ -1,0 +1,25 @@
+{
+	"schema_version": 1,
+	"cap_micro_eur": 15000000,
+	"planned_micro_eur": 12000000,
+	"charged_micro_eur": 151,
+	"held_micro_eur": 0,
+	"locked_reserve_micro_eur": 3000000,
+	"budget_remaining_micro_eur": 11999849,
+	"pending_unreconciled": 0,
+	"revision": 2,
+	"migration_blocked": false,
+	"is_fixture": false,
+	"approval": {
+		"id": "01a236da-6bc8-77b1-bc11-43612a22433d",
+		"source_kind": "conservative_bound",
+		"tariff_micro_eur_per_kwh": 600000,
+		"bound_watts_milli": 1000000,
+		"valid_from": "2026-01-01T00:00:00Z",
+		"valid_until": "2027-01-01T00:00:00Z",
+		"allow_reserve": false,
+		"is_fixture": false
+	},
+	"source_healthy": null,
+	"owner_controls_enabled": true
+}

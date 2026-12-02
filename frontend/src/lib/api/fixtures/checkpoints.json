@@ -1,0 +1,235 @@
+{
+	"items": [
+		{
+			"id": "01a236dc-0c45-722d-aa38-767b49947711",
+			"run_id": "01a236db-e84e-72be-a2a2-a018eac4c2b8",
+			"attempt_id": "01a236dc-0c27-77a2-b8e2-a37590d52686",
+			"job_id": "01a236dc-089a-75aa-a754-4f8a3d951c83",
+			"optimizer_step": 0,
+			"kind": "initial",
+			"bytes": 19292,
+			"metrics_json": {
+				"metrics_sequence": 2,
+				"latest_train_step": null,
+				"committed_training": {
+					"valid_tokens": 0,
+					"estimated_model_flops": 0.0,
+					"mean_loop_count": null
+				},
+				"goodput_timing": {
+					"training": {
+						"measured_from_step": 0,
+						"forward_backward_ns": 0,
+						"optimizer_ns": 0,
+						"muon_orthogonalization_ns": 0,
+						"data_ns": 0,
+						"averaging_ns": 0,
+						"validation_ns": 0,
+						"discarded_ns": 0
+					},
+					"startup_recovery_ns": 8605908,
+					"checkpoint_ns": 4181965
+				}
+			},
+			"parent_checkpoint_id": null,
+			"created_at": "2026-12-02T13:05:20.456770004Z",
+			"verified": true
+		},
+		{
+			"id": "01a236dc-0c7d-743a-8ef3-852a956b2c7a",
+			"run_id": "01a236db-e84e-72be-a2a2-a018eac4c2b8",
+			"attempt_id": "01a236dc-0c27-77a2-b8e2-a37590d52686",
+			"job_id": "01a236dc-089a-75aa-a754-4f8a3d951c83",
+			"optimizer_step": 10,
+			"kind": "periodic",
+			"bytes": 45779,
+			"metrics_json": {
+				"metrics_sequence": 15,
+				"latest_train_step": {
+					"optimizer_step": 10,
+					"micro_step": 1,
+					"loop_count": null,
+					"valid_tokens": 16,
+					"padded_tokens": 0,
+					"processed_tokens": 16,
+					"total_tokens": 160,
+					"train_ce_nats": 4.93945837020874,
+					"lr": [
+						{ "group": "matrix", "value": 0.02 },
+						{ "group": "embedding", "value": 0.02 },
+						{ "group": "scale", "value": 0.001 }
+					],
+					"weight_decay": [
+						{ "group": "matrix", "value": 0.0 },
+						{ "group": "embedding", "value": 0.0 },
+						{ "group": "scale", "value": 0.0 }
+					],
+					"grad_norm_before_clip": 1.6051584951035447,
+					"grad_norm_after_clip": 0.999999999999377,
+					"update_norm": 0.7532707658950842,
+					"param_norm": 10.934587363301098,
+					"tokens_per_s": 6058.494766975145,
+					"step_wall_ms": 2,
+					"compute_ms": null,
+					"optimizer_ms": 0,
+					"muon_orthogonalization_ms": null,
+					"data_ms": 0,
+					"forward_backward_host_ms": 0,
+					"averaging_ms": null,
+					"unclassified_step_ms": 1,
+					"wall_joules": null,
+					"gpu_joules": null,
+					"cost_micro_eur": null,
+					"estimated_flops": 271104.0,
+					"estimated_mfu": null,
+					"mfu_unavailable": "unqualified_peak",
+					"mfu_peak_flops_per_second": null,
+					"mfu_peak_source": null,
+					"mfu_exceeds_peak": null,
+					"peak_vram_bytes": null,
+					"elapsed_energy_source": null,
+					"exposure": {
+						"shards_sha256": "62f6947331d067b6dcb7007aaaed24e7de37770dbf167537f006d2af62be0271",
+						"eligible_documents": 1,
+						"eligible_raw_targets": 199,
+						"eligible_raw_bytes": 228,
+						"distinct_documents": 1,
+						"unique_raw_targets": 160,
+						"unique_raw_bytes": 182,
+						"raw_target_exposures": 160,
+						"raw_byte_exposures": 182,
+						"repeated_raw_targets": 0,
+						"effective_token_epochs": 0.8040201005025126,
+						"epoch": 0,
+						"epoch_raw_targets": 160,
+						"epoch_documents": 1,
+						"buckets": [],
+						"open_buckets": null,
+						"curriculum_uniform": null
+					}
+				},
+				"committed_training": {
+					"valid_tokens": 160,
+					"estimated_model_flops": 2711040.0,
+					"mean_loop_count": null
+				},
+				"goodput_timing": {
+					"training": {
+						"measured_from_step": 0,
+						"forward_backward_ns": 21612656,
+						"optimizer_ns": 2834710,
+						"muon_orthogonalization_ns": 0,
+						"data_ns": 348602,
+						"averaging_ns": 0,
+						"validation_ns": 0,
+						"discarded_ns": 0
+					},
+					"startup_recovery_ns": 8605908,
+					"checkpoint_ns": 4890810
+				}
+			},
+			"parent_checkpoint_id": "01a236dc-0c45-722d-aa38-767b49947711",
+			"created_at": "2026-12-02T13:05:20.509639985Z",
+			"verified": true
+		},
+		{
+			"id": "01a236dc-0c84-71f9-a62d-f5468d9322cc",
+			"run_id": "01a236db-e84e-72be-a2a2-a018eac4c2b8",
+			"attempt_id": "01a236dc-0c27-77a2-b8e2-a37590d52686",
+			"job_id": "01a236dc-089a-75aa-a754-4f8a3d951c83",
+			"optimizer_step": 10,
+			"kind": "best",
+			"bytes": 46546,
+			"metrics_json": {
+				"metrics_sequence": 17,
+				"latest_train_step": {
+					"optimizer_step": 10,
+					"micro_step": 1,
+					"loop_count": null,
+					"valid_tokens": 16,
+					"padded_tokens": 0,
+					"processed_tokens": 16,
+					"total_tokens": 160,
+					"train_ce_nats": 4.93945837020874,
+					"lr": [
+						{ "group": "matrix", "value": 0.02 },
+						{ "group": "embedding", "value": 0.02 },
+						{ "group": "scale", "value": 0.001 }
+					],
+					"weight_decay": [
+						{ "group": "matrix", "value": 0.0 },
+						{ "group": "embedding", "value": 0.0 },
+						{ "group": "scale", "value": 0.0 }
+					],
+					"grad_norm_before_clip": 1.6051584951035447,
+					"grad_norm_after_clip": 0.999999999999377,
+					"update_norm": 0.7532707658950842,
+					"param_norm": 10.934587363301098,
+					"tokens_per_s": 6058.494766975145,
+					"step_wall_ms": 2,
+					"compute_ms": null,
+					"optimizer_ms": 0,
+					"muon_orthogonalization_ms": null,
+					"data_ms": 0,
+					"forward_backward_host_ms": 0,
+					"averaging_ms": null,
+					"unclassified_step_ms": 1,
+					"wall_joules": null,
+					"gpu_joules": null,
+					"cost_micro_eur": null,
+					"estimated_flops": 271104.0,
+					"estimated_mfu": null,
+					"mfu_unavailable": "unqualified_peak",
+					"mfu_peak_flops_per_second": null,
+					"mfu_peak_source": null,
+					"mfu_exceeds_peak": null,
+					"peak_vram_bytes": null,
+					"elapsed_energy_source": null,
+					"exposure": {
+						"shards_sha256": "62f6947331d067b6dcb7007aaaed24e7de37770dbf167537f006d2af62be0271",
+						"eligible_documents": 1,
+						"eligible_raw_targets": 199,
+						"eligible_raw_bytes": 228,
+						"distinct_documents": 1,
+						"unique_raw_targets": 160,
+						"unique_raw_bytes": 182,
+						"raw_target_exposures": 160,
+						"raw_byte_exposures": 182,
+						"repeated_raw_targets": 0,
+						"effective_token_epochs": 0.8040201005025126,
+						"epoch": 0,
+						"epoch_raw_targets": 160,
+						"epoch_documents": 1,
+						"buckets": [],
+						"open_buckets": null,
+						"curriculum_uniform": null
+					}
+				},
+				"committed_training": {
+					"valid_tokens": 160,
+					"estimated_model_flops": 2711040.0,
+					"mean_loop_count": null
+				},
+				"goodput_timing": {
+					"training": {
+						"measured_from_step": 0,
+						"forward_backward_ns": 21612656,
+						"optimizer_ns": 2834710,
+						"muon_orthogonalization_ns": 0,
+						"data_ns": 348602,
+						"averaging_ns": 0,
+						"validation_ns": 740866,
+						"discarded_ns": 0
+					},
+					"startup_recovery_ns": 8605908,
+					"checkpoint_ns": 6072111
+				}
+			},
+			"parent_checkpoint_id": "01a236dc-0c7d-743a-8ef3-852a956b2c7a",
+			"created_at": "2026-12-02T13:05:20.517307001Z",
+			"verified": true
+		}
+	],
+	"limit": 3,
+	"offset": 0
+}
