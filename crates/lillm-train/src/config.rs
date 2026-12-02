@@ -333,6 +333,24 @@ impl TrainConfig {
         Ok(())
     }
 
+    /// Outer epoch bound for replaying this recipe's deterministic training stream.
+    /// Each nonempty epoch produces at least one batch, so the default lets the
+    /// recipe's other limits stop training without an implicit epoch cap.
+    pub fn training_epoch_limit(&self) -> Result<NonZeroUsize, ConfigError> {
+        if let Some(epochs) = self.sampling.and_then(|sampling| sampling.max_epochs) {
+            return Ok(epochs);
+        }
+        self.limits
+            .max_steps
+            .get()
+            .checked_mul(self.accumulate_batches.get())
+            .and_then(|batches| usize::try_from(batches).ok())
+            .and_then(NonZeroUsize::new)
+            .ok_or(ConfigError::Invalid(
+                "training batch horizon is not representable",
+            ))
+    }
+
     /// Canonical hash of the full trainer recipe, not just its architecture.
     pub fn digest(&self) -> Result<Sha256Digest, ConfigError> {
         let mut value = serde_json::to_value(self)?;

@@ -10,9 +10,12 @@ use lillm_registry::{CheckpointRecord, Db, Page, RunRecord};
 use lillm_telemetry::events::{EventKind, ValidationPayload};
 use lillm_train::averaging::{EmaConfig, EmaDecay, EmaStart};
 use lillm_train::config::TrainConfig;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Fixture, attempt_events, exercise_training, job, oracle_model, validated_export};
+use super::{
+    Fixture, attempt_events, evaluation_plans, exercise_training, oracle, oracle_model,
+    validated_export,
+};
 
 #[tokio::test]
 async fn ema_and_tail_export_and_evaluate_through_cpu_worker() {
@@ -30,13 +33,7 @@ pub(super) fn configure(recipe: &mut TrainConfig) {
     recipe.limits.max_steps = OptimizerStep::new(4);
 }
 
-pub(super) async fn verify(
-    home: &Path,
-    db: &Db,
-    run: &RunRecord,
-    anchor: &CheckpointRecord,
-    recipe: &TrainConfig,
-) {
+pub(super) async fn verify(home: &Path, db: &Db, run: &RunRecord, anchor: &CheckpointRecord) {
     let earlier = db
         .registry()
         .list_checkpoints(Page::default())
@@ -46,15 +43,33 @@ pub(super) async fn verify(
         .find(|cp| cp.run_id == run.id && cp.optimizer_step == 2)
         .unwrap();
     let earlier_id = earlier.id.to_string();
+    let plan = evaluation_plans::freeze(home, anchor.id,
+        json!({"kind": "weight_averaging", "earlier_checkpoints": [earlier.id], "weights": [1.0, 3.0]})).await;
+    assert_eq!(
+        plan["earlier_cut"][0]["manifest_sha256"], earlier.path_digest,
+        "source lineage includes the exact earlier manifest"
+    );
+    let raw = evaluation_plans::submit(home, &plan, 0);
+    let expected = oracle(home, run, anchor, Split::Validation, None);
+    let raw = validation_metric(home, &raw);
+    assert_eq!(
+        raw.raw_coverage.unwrap().sha256,
+        expected.raw_coverage,
+        "raw arm scores the frozen held-out prefix"
+    );
+    assert!(
+        (raw.ce_nats - expected.nll / expected.tokens as f64).abs() < 1e-5,
+        "raw job loads ordinary weights"
+    );
     let protected = home.join("checkpoints").join(&anchor.path_digest);
     let snapshot = ["model.bpk", "ema.bpk", "optimizer.bpk"]
         .map(|name| fs::read(protected.join(name)).unwrap());
-    for (name, flags, selection) in [
-        ("ema", vec!["--ema"], json!({"variant": "ema"})),
+    for (name, flags, index) in [
+        ("ema", vec!["--ema"], 1),
         (
             "tail",
             vec!["--average-with", &earlier_id, "--average-weights", "1,3"],
-            json!({"variant": "tail", "earlier_checkpoints": [earlier.id], "weights": [1.0, 3.0]}),
+            2,
         ),
     ] {
         let (_, bundle) = validated_export(
@@ -90,27 +105,12 @@ pub(super) async fn verify(
         }
         let model = bundle.load_model(&Device::flex()).unwrap();
         let expected = oracle_model(home, run, &model, Split::Validation, None);
-        let path = home.join(format!("evaluate-{name}.toml"));
-        fs::write(&path, toml::to_string(&json!({
-            "device": {"kind": "cpu"}, "data": recipe.validation.unwrap().data,
-            "split": "validation", "max_batches": 1, "micro_batch_rows": 1, "weights": selection,
-        })).unwrap()).unwrap();
-        let completed = job(
-            home,
-            &[
-                "eval",
-                "--config",
-                path.to_str().unwrap(),
-                "--checkpoint",
-                &anchor.id.to_string(),
-            ],
+        assert_eq!(
+            plan["jobs"][index]["arm"], name,
+            "plan labels the executable weight selection"
         );
-        let events = attempt_events(home, &completed, "metrics");
-        let eval = events
-            .iter()
-            .find(|row| row.kind == EventKind::Validation)
-            .unwrap();
-        let actual: ValidationPayload = serde_json::from_value(eval.payload.clone()).unwrap();
+        let completed = evaluation_plans::submit(home, &plan, index);
+        let actual = validation_metric(home, &completed);
         assert_eq!(
             actual.n_valid_tokens, expected.tokens,
             "same held-out targets"
@@ -122,7 +122,7 @@ pub(super) async fn verify(
         );
         assert!(
             (actual.ce_nats - expected.nll / expected.tokens as f64).abs() < 1e-5,
-            "worker eval and independent SafeTensors readback score the same variant"
+            "proposed evaluation and independent SafeTensors readback score the same variant"
         );
     }
     let after = ["model.bpk", "ema.bpk", "optimizer.bpk"]
@@ -131,4 +131,13 @@ pub(super) async fn verify(
         after, snapshot,
         "evaluation and export cannot mutate exact native resume state"
     );
+}
+
+fn validation_metric(home: &Path, job: &lillm_registry::JobRecord) -> ValidationPayload {
+    let metric: Value = attempt_events(home, job, "metrics")
+        .into_iter()
+        .find(|row| row.kind == EventKind::Validation)
+        .unwrap()
+        .payload;
+    serde_json::from_value(metric).unwrap()
 }

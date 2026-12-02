@@ -66,7 +66,7 @@ fn verify_checkpoint(attempt: &mut Attempt, run_id: Uuid) -> Result<()> {
             "Qualification checkpoint belongs to a different run",
         ));
     }
-    let data = prepared.training_source(&recipe, super::runtime::training_epochs(&recipe)?)?;
+    let data = prepared.training_source(&recipe, recipe.training_epoch_limit()?)?;
     let trainer = Trainer::resume(&source.path, &recipe, &data, attempt)?;
     event(
         attempt,

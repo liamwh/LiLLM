@@ -2,6 +2,7 @@
 
 mod bootstrap;
 mod intervals;
+mod metered_cut;
 mod receipts;
 mod scoped;
 mod storage;
@@ -20,6 +21,7 @@ use crate::{
 };
 
 pub use bootstrap::BootstrapAutonomyStatus;
+pub use metered_cut::{MeteredRunCut, terminal_pretrain_wall_cut};
 pub use receipts::{ValidationBoundary, ValidationReceipt, VerifiedBound, validation_receipts};
 use storage::{append, check_fixture, point_entry, sqlite_u64};
 pub use types::*;

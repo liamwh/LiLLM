@@ -697,6 +697,16 @@ async fn run(cli: Cli) -> Result<()> {
                 )
             }
         }
+        Command::Experiment(Experiment::EvaluationCreate { plan, dry_run }) => {
+            let input = serde_json::from_str(&read_text(&plan)?)?;
+            print(
+                &lillm_server::evaluation_plan(&db, &ledger, &home, input, dry_run).await?,
+                compact,
+            )
+        }
+        Command::Experiment(Experiment::EvaluationPlan { id }) => {
+            print(&lillm_server::load_evaluation_plan(&db, id).await?, compact)
+        }
         Command::Experiment(Experiment::Plan { id }) => print(
             &registry
                 .get_experiment(id)
@@ -712,6 +722,13 @@ async fn run(cli: Cli) -> Result<()> {
             let runs = serde_json::from_str(&read_text(&runs)?)?;
             print(
                 &lillm_server::screening_report(&db, &home, id, runs).await?,
+                compact,
+            )
+        }
+        Command::Experiment(Experiment::EnergyMatch { id, runs }) => {
+            let query = serde_json::from_str(&read_text(&runs)?)?;
+            print(
+                &lillm_server::energy_match_report(&db, &home, id, query).await?,
                 compact,
             )
         }

@@ -72,6 +72,7 @@ fn recurrence_matching_axes_and_ablation_controls_are_distinct() {
         .validate(vec![depth8.clone(), recurrent.clone()], false)
         .unwrap();
     TrainingProtocol::RecurrenceEnergyMatched {
+        target_wall_joules: NonZeroU64::new(500).unwrap(),
         tolerance_joules: NonZeroU64::new(50).unwrap(),
     }
     .validate(vec![dense.clone(), recurrent.clone()], false)

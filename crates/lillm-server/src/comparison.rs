@@ -1,6 +1,7 @@
 //! Read-only matched-quality comparisons from checkpoint-committed metrics.
 
 mod adaptation;
+pub(crate) mod energy_match;
 pub(crate) mod screening;
 pub(crate) mod selection;
 mod wire;

@@ -600,6 +600,16 @@ pub enum Experiment {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Validate or register a bounded weight-averaging or statistical evaluation plan.
+    EvaluationCreate {
+        plan: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Replay the exact proposed job envelopes from a frozen evaluation plan.
+    EvaluationPlan {
+        id: Uuid,
+    },
     Plan {
         id: Uuid,
     },
@@ -614,6 +624,12 @@ pub enum Experiment {
         id: Uuid,
         /// JSON array of {run_id, checkpoint_id?} objects, one per candidate.
         #[arg(long)]
+        runs: PathBuf,
+    },
+    /// Compare terminal validation against a frozen measured-energy target.
+    EnergyMatch {
+        id: Uuid,
+        /// JSON with baseline/candidate run IDs and optional explicit checkpoint pins.
         runs: PathBuf,
     },
     /// Record a deliberate choice from pinned screening evidence. Does not launch work.

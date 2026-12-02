@@ -7,10 +7,10 @@ use lillm_registry::{CheckpointRecord, RunRecord};
 use lillm_server::{ServerConfig, router};
 use lillm_telemetry::events::{EventKind, SamplePayload, ValidationPayload};
 use lillm_train::statistical::NgramCounts;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::{attempt_events, cli, command, job};
+use super::{attempt_events, cli, command, evaluation_plans, job};
 
 pub(super) async fn verify(home: &Path, run: &RunRecord, checkpoint: &CheckpointRecord) {
     let dataset = run.dataset_id.to_string();
@@ -149,6 +149,46 @@ pub(super) async fn verify(home: &Path, run: &RunRecord, checkpoint: &Checkpoint
             < 1e-6,
         "standalone comparison agrees with in-run native scoring"
     );
+
+    let plan = evaluation_plans::freeze(
+        home,
+        checkpoint.id,
+        json!({
+            "kind": "statistical_baseline", "alpha": 0.1, "fit_cost_cap_micro_eur": 40000,
+            "max_fit_elapsed_ms": 15000, "max_fit_entries": 100000,
+        }),
+    )
+    .await;
+    assert_eq!(
+        plan["statistical_fit_target_valid_tokens"], record["facts"]["valid_targets"],
+        "the plan derives its fit target from committed training"
+    );
+    for (fit_index, order) in [(0, "unigram"), (2, "bigram"), (4, "trigram")] {
+        let eval_index = fit_index + 1;
+        assert_eq!(
+            plan["jobs"][eval_index]["after"], fit_index,
+            "the evaluator depends on the corresponding fit"
+        );
+        assert_eq!(
+            plan["jobs"][fit_index]["envelope"]["order"], order,
+            "the plan fits all distinct required orders"
+        );
+        evaluation_plans::submit(home, &plan, fit_index);
+        let evaluation = evaluation_plans::submit(home, &plan, eval_index);
+        let result = attempt_events(home, &evaluation, "metrics")
+            .into_iter()
+            .find(|row| row.payload["phase"] == "statistical_evaluation")
+            .unwrap()
+            .payload;
+        assert_eq!(
+            result["provenance"]["training_prefix"]["matched"], true,
+            "the fit counted the same committed training prefix"
+        );
+        assert_eq!(
+            result["provenance"]["score"]["report"]["raw_coverage"], reference["raw_coverage"],
+            "each planned comparison scores identical held-out bytes"
+        );
+    }
 
     let generate = || {
         let generated = job(

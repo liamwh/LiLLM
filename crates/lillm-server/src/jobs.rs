@@ -361,6 +361,7 @@ pub async fn admit_job(
     if let Some(binding) = db.registry().get_idempotency_key(key).await? {
         return replay(job(db, binding.job_id).await?, &payload);
     }
+    crate::records::evaluation_plan::validate_submission(db, key, &envelope).await?;
     if envelope.requires_cuda
         && matches!(
             &envelope.spec,

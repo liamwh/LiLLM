@@ -27,6 +27,8 @@ pub(super) enum TrainingProtocol {
     /// must establish whole-host metering and this absolute tolerance.
     RecurrenceEnergyMatched {
         #[schema(value_type = u64, minimum = 1)]
+        target_wall_joules: NonZeroU64,
+        #[schema(value_type = u64, minimum = 1)]
         tolerance_joules: NonZeroU64,
     },
     /// The same Loop with fixed training depth or a sampled depth distribution.
@@ -54,7 +56,25 @@ pub(super) enum TrainingProtocol {
 }
 
 impl TrainingProtocol {
+    pub(super) fn energy_target(self) -> Option<(u64, u64)> {
+        match self {
+            Self::RecurrenceEnergyMatched {
+                target_wall_joules,
+                tolerance_joules,
+            } => Some((target_wall_joules.get(), tolerance_joules.get())),
+            _ => None,
+        }
+    }
+
     pub(super) fn validate(self, recipes: Vec<TrainConfig>, fixed_tpp: bool) -> ApiResult<()> {
+        if self
+            .energy_target()
+            .is_some_and(|(target, tolerance)| tolerance >= target)
+        {
+            return Err(ApiError::invalid(
+                "Energy-match tolerance must be smaller than the positive measured target",
+            ));
+        }
         if matches!(self, Self::FixedTpp) && !fixed_tpp {
             return Err(ApiError::invalid(
                 "The fixed TPP template requires a fixed_tpp target",

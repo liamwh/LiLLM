@@ -52,7 +52,7 @@ pub(super) fn run(
         recipe.dataset_id,
         recipe.tokenizer_id,
     ))?;
-    let epochs = super::runtime::training_epochs(&recipe.training)?;
+    let epochs = recipe.training.training_epoch_limit()?;
     let mut source = prepared.training_source(&recipe.training, epochs)?;
     let start = source.start();
     let root = tempfile::Builder::new()

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use jiff::Timestamp;
-use lillm_telemetry::ledger::{self, LedgerError, ValidationReceipt};
+use lillm_telemetry::ledger::{self, LedgerError, MeteredRunCut, ValidationReceipt};
 use lillm_telemetry::migration::{self, MigrationError, SqlMigration};
 use lillm_telemetry::units::MicroEuros;
 use serde::{Deserialize, Serialize};
@@ -231,6 +231,16 @@ impl Db {
         limit: u32,
     ) -> Result<Vec<ValidationReceipt>, LedgerError> {
         ledger::validation_receipts(&self.pool, run, attempt, watermark, limit).await
+    }
+
+    /// Read the settled whole-host meter evidence for one terminal pretraining job.
+    pub async fn terminal_pretrain_wall_cut(
+        &self,
+        run: Uuid,
+        job: Uuid,
+        attempt: Uuid,
+    ) -> Result<Option<MeteredRunCut>, LedgerError> {
+        ledger::terminal_pretrain_wall_cut(&self.pool, run, job, attempt).await
     }
 
     /// Read a run's verified-head candidate and terminal pretrain clock evidence in one snapshot.

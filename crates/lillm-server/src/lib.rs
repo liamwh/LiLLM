@@ -15,6 +15,7 @@ mod resources;
 mod statistical;
 mod wire;
 
+pub use comparison::energy_match::{EnergyMatchInput, EnergyMatchReport, energy_match_report};
 pub use comparison::screening::{ScreeningReport, ScreeningSelection, screening_report};
 pub use comparison::selection::{
     ManualDecision, ManualSelectionInput, list_manual_selections, record_manual_selection,
@@ -23,6 +24,9 @@ pub use comparison::{ComparisonQuery, ComparisonReport, MatchRule, compare_runs}
 pub use errors::AdmissionError;
 pub use goodput::{GoodputReport, pretrain_goodput};
 pub use jobs::admit_job;
+pub use records::evaluation_plan::{
+    EvaluationPlan, EvaluationPlanInput, evaluation_plan, load_evaluation_plan,
+};
 pub use records::planning::{FixedTppReport, fixed_tpp_report, verify_experiment_candidate};
 pub use records::{ExperimentInput, PlanCheck, preview_experiment, register_experiment};
 
@@ -187,7 +191,11 @@ fn api_routes() -> OpenApiRouter<State> {
         ))
         .routes(routes!(records::dry_run_experiment))
         .routes(routes!(records::get_experiment))
+        .routes(routes!(records::evaluation_plan::create))
+        .routes(routes!(records::evaluation_plan::preview))
+        .routes(routes!(records::evaluation_plan::get))
         .routes(routes!(comparison::matched_quality))
+        .routes(routes!(comparison::energy_match::energy_match))
         .routes(routes!(records::planning::get_fixed_tpp))
         .routes(routes!(comparison::screening::screen))
         .routes(routes!(

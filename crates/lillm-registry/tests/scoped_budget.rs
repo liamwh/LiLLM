@@ -204,6 +204,143 @@ fn worker() -> Actor {
 }
 
 #[tokio::test]
+async fn terminal_wall_cut_counts_earlier_attempts_but_not_unsettled_or_later_work() {
+    let f = Fixture::new().await;
+    let run = f.run(None, 7, RECIPE).await;
+    let db = lillm_registry::Db::open(&f.path).await.unwrap();
+    let mut endpoint = None;
+    for (state, reason, start, joules) in [
+        ("failed", ReleaseReason::JobFailed, 100, 30),
+        ("completed", ReleaseReason::JobCompleted, 200, 61),
+        ("completed", ReleaseReason::JobCompleted, 290, 42),
+    ] {
+        let job = f.job(run, "pretrain").await;
+        let attempt = Uuid::now_v7();
+        let reservation = f
+            .ledger
+            .reserve(ReserveRequest {
+                run_id: Some(run),
+                ..f.request(job, 100)
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE energy_reservations SET baseline_joules = ?2 WHERE id = ?1")
+            .bind(reservation.id.to_string())
+            .bind(start as i64)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut sample = measurement(&reservation, joules, true);
+        sample.provenance = json!({
+            "source_kind": "wall_meter_feed",
+            "start_cumulative_joules": start,
+            "end_cumulative_joules": start + joules
+        });
+        let charge = f.ledger.charge(reservation.id, sample).await.unwrap();
+        f.ledger
+            .record_attempt_time(reservation.id, attempt, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            db.terminal_pretrain_wall_cut(run, job, attempt)
+                .await
+                .unwrap()
+                .is_none(),
+            "a booked interval is not a terminal cut until release and terminal job state"
+        );
+        f.ledger
+            .release(reservation.id, reason, worker())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE jobs SET status = ?2 WHERE id = ?1")
+            .bind(job.to_string())
+            .bind(state)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        if joules == 61 {
+            endpoint = Some((job, attempt, reservation.id, charge.entry_id));
+        }
+    }
+    let (job, attempt, reservation, charge) = endpoint.unwrap();
+    let cut = db
+        .terminal_pretrain_wall_cut(run, job, attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cut.wall_joules.get(),
+        91,
+        "include the earlier failed run but not the later retry"
+    );
+    assert_eq!(
+        cut.cost_micro_eur.get(),
+        91,
+        "sums the actual booked charge for both attempts"
+    );
+    assert_eq!(
+        cut.endpoint_reservation_id, reservation,
+        "cut belongs to the selected checkpoint attempt"
+    );
+    assert_eq!(
+        cut.final_charge_entry_id, charge,
+        "immutable final entry identifies the measured endpoint"
+    );
+    assert!(
+        db.terminal_pretrain_wall_cut(run, job, Uuid::nil())
+            .await
+            .unwrap()
+            .is_none(),
+        "measured cut cannot be reused for a different attempt"
+    );
+}
+
+#[tokio::test]
+async fn terminal_wall_cut_rejects_counter_gap() {
+    let f = Fixture::new().await;
+    let run = f.run(None, 7, RECIPE).await;
+    let job = f.job(run, "pretrain").await;
+    let attempt = Uuid::now_v7();
+    let reservation = f
+        .ledger
+        .reserve(ReserveRequest {
+            run_id: Some(run),
+            ..f.request(job, 100)
+        })
+        .await
+        .unwrap();
+    sqlx::query("UPDATE energy_reservations SET baseline_joules = 100 WHERE id = ?1")
+        .bind(reservation.id.to_string())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut sample = measurement(&reservation, 10, true);
+    sample.provenance = json!({"source_kind":"wall_meter_feed", "start_cumulative_joules":101, "end_cumulative_joules":111});
+    f.ledger.charge(reservation.id, sample).await.unwrap();
+    f.ledger
+        .record_attempt_time(reservation.id, attempt, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    f.ledger
+        .release(reservation.id, ReleaseReason::JobCompleted, worker())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET status = 'completed' WHERE id = ?1")
+        .bind(job.to_string())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let db = lillm_registry::Db::open(&f.path).await.unwrap();
+    assert!(
+        db.terminal_pretrain_wall_cut(run, job, attempt)
+            .await
+            .unwrap()
+            .is_none(),
+        "a positive and fully booked interval does not repair conflicting counter provenance"
+    );
+}
+
+#[tokio::test]
 async fn failed_and_replayed_attempts_keep_only_the_incurred_cost() {
     let f = Fixture::new().await;
     let plan = f.plan(100, json!([f.candidate(7, 100, None)])).await;

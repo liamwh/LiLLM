@@ -63,7 +63,7 @@ pub(super) fn fit(attempt: &mut Attempt, request: FitRequest) -> Result<()> {
             let recipe = inputs::training_recipe(&run.config_toml, DeviceSelection::Cpu)?;
             if run.kind != JobKind::Pretrain || run.dataset_id != request.dataset_id || run.tokenizer_id != request.tokenizer_id
                 || request.source.rows != recipe.micro_batch_rows || request.source.seed != recipe.seeds.weights
-                || request.source.epochs != super::runtime::training_epochs(&recipe)? {
+                || request.source.epochs != recipe.training_epoch_limit()? {
                 return Err(invalid("Statistical fit must use the exact comparator's corpus, tokenizer, batch rows, seed and epoch plan"));
             }
             Some(recipe)
@@ -203,7 +203,7 @@ pub(super) fn evaluate(
             "Statistical evaluation requires exact held-out text coverage",
         ));
     }
-    let comparison = if let Some((checkpoint, recipe, validation)) = comparator {
+    let (comparison, training_prefix) = if let Some((checkpoint, recipe, validation)) = comparator {
         attempt.permit()?;
         let device = Device::flex();
         let (model, manifest) = checkpoint::load_model(&checkpoint.path, &device)?;
@@ -230,12 +230,31 @@ pub(super) fn evaluate(
         let EvaluationOutcome::Complete(neural) = neural else {
             return Err(WorkerError::Stopped.into());
         };
-        Some(
-            statistical::compare(&neural, &scored.report)
-                .map_err(|why| invalid(format!("Held-out coverage differs: {why:?}")))?,
+        let target = checkpoint
+            .record
+            .metrics_json
+            .get("committed_training")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                serde_json::from_value::<lillm_train::screening::CommittedTraining>(value.clone())
+            })
+            .transpose()?
+            .map(|progress| progress.valid_tokens);
+        let counted = counts.facts().valid_targets;
+        let matched = target
+            .filter(|_| record.source.comparator_run_id == Some(checkpoint.record.run_id))
+            .map(|target| target == counted);
+        (
+            Some(
+                statistical::compare(&neural, &scored.report)
+                    .map_err(|why| invalid(format!("Held-out coverage differs: {why:?}")))?,
+            ),
+            Some(
+                json!({"committed_valid_tokens": target, "fitted_valid_tokens": counted, "matched": matched}),
+            ),
         )
     } else {
-        None
+        (None, None)
     };
     let split = if split == Split::Validation {
         "validation"
@@ -250,7 +269,8 @@ pub(super) fn evaluate(
         attempt,
         "statistical_evaluation",
         &json!({"model_id": model_id, "split": split,
-        "checkpoint_id": compare_checkpoint_id, "score": scored, "comparison": comparison}),
+        "checkpoint_id": compare_checkpoint_id, "score": scored, "comparison": comparison,
+        "training_prefix": training_prefix}),
     )
 }
 

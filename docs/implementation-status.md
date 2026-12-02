@@ -56,7 +56,7 @@ Defects found and fixed by these tests, each with a regression test:
 | A24 | Partial CPU | Pinned llama.cpp build 12359 matched tokenizer and unquantised logits for a trained Qwen fixture. The worker published FP32, Q8_0 and Q4_K_M from a locally trained Qwen-compatible checkpoint. Dense GGUF recorded `Unsupported` and was not downloadable. Studio evidence remains open. |
 | A25 | Partial CPU | Core unroll, summed shared gradients, finite differences and variable-depth resume pass. The metered CLI fixture trained at multiple depths and lowered same-batch CE from 5.648224 to 4.234980. |
 | A26 | Partial CPU | Separate logical KV slots, depth-switch re-prefill and cached/uncached parity pass. From a trained recurrent checkpoint, both CLI modes selected the same token IDs and matched logits within tolerance; only the cached path allocated KV storage. Studio evidence remains open. |
-| A27 | Partial CPU | Frozen plans check parameter-matched, depth-matched and planned energy-matched recurrence separately, including independent variable-depth and reinjection ablations. The worker scores a frozen 12-case synthetic suite and common held-out text on Dense and Loop. A real Loop job swept R=1–4 with identical coverage. No measured equal-energy endpoint or Studio proof. |
+| A27 | Partial CPU | Distinct frozen recurrence protocols and independent depth and reinjection ablations pass. A real Loop job swept R=1–4 with identical held-out coverage and 12 synthetic cases per depth. The terminal comparator kept two real worker runs unmatched under conservative charges. No physical energy match or Studio proof. |
 | A28 | Partial CPU | Ledger migrations preserve spend, holds and releases and block new jobs on inconsistent history. `lillm-activate-energy-ledger` performs the one-way cutover. Reconciled physical spend is open. |
 | A29 | Partial CPU | Dense and Loop GatedNorm pass an independent f64 oracle, central differences and saturation tests. Both gate projections update with AdamW and survive exact native resume and bundle reload. The worker records bounded statistics per logical block and produces matching cached/full-prefix generation. Mixed precision is unqualified. |
 | A30 | CPU fixture verified | K=2/4 read/write against an independent f64 oracle, central differences, exact counts, shared unroll, cache, branch state size and canonical reload pass. The K=2 Loop worker fixture lowers same-batch CE and reproduces all five updates, final weights and optimiser state across cancellation and restart. |
@@ -66,11 +66,11 @@ Defects found and fixed by these tests, each with a regression test:
 | A34 | Partial CPU | Dense and Loop GatedNorm, widened residual and hashed memory reload from canonical SafeTensors. External graph exports reject these native variants; strict Qwen rejects their configurations. Prior pinned ONNX and GGUF checks passed. Full variant workflows in Studio remain open. |
 | A35 | CPU fixture verified | The sampler accounts for unique and repeated raw positions, original bytes and distinct documents without counting EOS as raw text. Two passes and legacy cursor replay pass. The worker stops at an explicit epoch cap and records exact exposure in step, validation and summary records. |
 | A36 | CPU fixture verified | Metered preparation fits only eligible training documents. CLI and HTTP preview the same published score digest without refitting. Tests cover tampering, tied scores, empty buckets, deterministic resume, and equal fixed-window multisets. The worker completes both epochs and reports the observed histogram. |
-| A37 | CPU fixture verified | EMA restores its detached FP32 state exactly across a discarded micro-batch. Ordered uniform and weighted tail averages preserve provenance, tied weights and recurrent logits against independent arithmetic. The worker exports and scores both variants on the same held-out bytes without modifying raw weights or optimiser state. |
+| A37 | CPU fixture verified | EMA restores its detached FP32 state exactly across a discarded micro-batch. Ordered uniform and weighted tails preserve provenance, tied weights and recurrent logits against independent arithmetic. One frozen evaluation plan runs raw, EMA and tail on the same held-out bytes without modifying raw weights or optimiser state. |
 | A38 | CPU fixture verified | CLI and HTTP compare five pretrain axes from exact checkpoint-pinned validation receipts. DPO and GRPO report original-text validation and censoring from the same verified SFT checkpoint, with separate branch-incremental receipts. Asynchronous wall feeds cannot attest the same cut. |
 | A39 | CPU fixture verified | CPU timings use actual packed dimensions and logical depth. Goodput excludes queue and pause time, counts attested failed and replayed attempts and leaves unknown denominators unavailable. Reference peak calculations pass; CPU and unqualified hardware MFU stay unavailable. |
 | A40 | CPU fixture verified | Fixed TPP reports exact projected and actual exposure, including unmatched checkpoints. Screening cannot eliminate before the minimum horizon or from missing or incomparable evidence. Canonical reservations count retries and duplicate runs. The owner can record a rationale and exact validation cuts without changing ledger state or queuing work. No confirmation run has been authorised. |
-| A41 | CPU fixture verified | Statistical unigram, bigram and trigram probabilities match independent calculations. Worker fit, identical held-out comparison, uniform baseline, seeded generation and corruption refusal pass. Fitting is bound to the attested train prefix. |
+| A41 | CPU fixture verified | Statistical unigram, bigram and trigram probabilities match independent calculations. A named plan derives the fit target from committed training and scores all three fits and the neural control on identical held-out targets. Seeded generation and corruption refusal pass. |
 | A42 | Partial CPU | CLI/API expose fixture-tested workers and reports. OpenAPI types stress and validation with disjoint event kinds and nullable fields; the API tests replay committed SSE events on reconnect. Parquet v4 adds nullable stress and retention columns while retaining v1–v3 readback. Studio and full research workflows remain open. |
 
 ## CPU CLI and worker fixture
@@ -231,10 +231,13 @@ Plan allocations do not approve electricity use.
 
 ## Named pretraining plans and synthetic evaluation
 
-The CLI and HTTP dry run check the exact frozen recipes and reject changes
+The CLI and HTTP dry run check exact frozen recipes and reject changes
 outside the declared intervention. The curriculum worker fixture registers a
-named plan before training. Equal submitted caps do not establish measured
-energy equality. No run stopped at a verified common measured energy cut.
+named plan before training. The energy comparison fixture trains two enrolled
+arms and pins their terminal validation. Both have bounded charges, so both
+CLI and HTTP report `unmatched`. Isolated ledger cases cover exact joule
+counter evidence through shutdown, failed attempts, excluded later work and
+counter discontinuity. No physical matched-energy run has taken place.
 
 The CPU worker evaluated trained Dense and Loop checkpoints on the 12
 held-out synthetic cases. The Loop sweep scored the same text targets at
@@ -259,6 +262,21 @@ the ledger status did not change. The registry tests also verified duplicate
 writers and refusal to rewrite or delete the decision, and upgraded a populated
 pre-statistical database. The live HTTP OpenAPI document matched the CLI
 document. A regression checks that every local schema reference resolves.
+
+## Named evaluation plans
+
+The weight-averaging plan pins a raw checkpoint, its active EMA and the
+requested raw ancestors. Each evaluation passed through ordinary worker
+admission and agreed with independent scoring. The statistical plan fitted
+all three orders to the committed neural prefix, then compared each against
+the same neural checkpoint and held-out bytes. HTTP and CLI replayed the same
+plan. Preview and registration added no jobs or electricity reservations.
+Admission refused preview identities, changed caps and evaluation before its
+required fit completed.
+
+The final evaluation and energy increment passed 21 focused Nextest cases,
+including the real CLI worker, API replay, comparison policy, cap enforcement
+and an OpenAPI reference check. Strict all-target Clippy and rustfmt passed.
 
 ## BF16 reference qualification
 

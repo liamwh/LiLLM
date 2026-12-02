@@ -1,8 +1,14 @@
 use std::path::Path;
 
-use lillm_registry::{CheckpointRecord, ExperimentRecord};
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use lillm_core::config::ModelConfig;
+use lillm_core::units::OptimizerStep;
+
+use lillm_registry::{CheckpointRecord, ExperimentRecord, RunRecord};
 use lillm_train::config::TrainConfig;
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 use super::{attempt_events, cli, command, job};
 
@@ -54,6 +60,141 @@ pub(super) fn curriculum_plan(
         baseline
     );
     registered.id.to_string()
+}
+
+pub(super) async fn energy_match_has_no_measured_cut(
+    app: &axum::Router,
+    home: &Path,
+    recipe: &TrainConfig,
+    dataset: &str,
+    tokenizer: &str,
+) {
+    let mut baseline = recipe.clone();
+    baseline.limits.max_steps = OptimizerStep::new(1);
+    baseline.validation.as_mut().unwrap().every_steps = std::num::NonZeroU64::MIN;
+    let mut dense = serde_json::to_value(&baseline.model).unwrap();
+    dense["shape"]["n_layers"] = json!(4);
+    baseline.model = ModelConfig::from_json_value(dense.clone()).unwrap();
+
+    let mut candidate = baseline.clone();
+    dense["family"] = json!("loop");
+    dense["loop"] = json!({
+        "prelude_layers":1,"core_layers":2,"coda_layers":1,"train_loops":3,
+        "max_inference_loops":4,"injection":"none"
+    });
+    candidate.model = ModelConfig::from_json_value(dense).unwrap();
+    candidate.validation.as_mut().unwrap().loop_count = Some(3);
+
+    let inputs = [baseline, candidate].map(|recipe| {
+        (
+            recipe.model.digest(),
+            toml::to_string_pretty(&recipe).unwrap(),
+            recipe.seeds.weights,
+        )
+    });
+    let candidates: Vec<_> = inputs
+        .iter()
+        .map(|(model, recipe, seed)| {
+            json!({
+                "model_config_digest": model, "dataset_id": dataset, "tokenizer_id": tokenizer,
+                "seed": seed.to_string(), "recipe_toml": recipe, "cost_cap_micro_eur": 80000,
+            })
+        })
+        .collect();
+    let plan = json!({
+        "name": "Fixture terminal comparison", "objective":"Do not treat conservative charges as measured energy",
+        "allocated_cost_micro_eur":160000, "selection_rule":"lowest_validation_bits_per_byte",
+        "protocol":{"kind":"recurrence_energy_matched","target_wall_joules":200,"tolerance_joules":20},
+        "candidates":candidates,
+    });
+    let path = home.join("energy-plan.json");
+    std::fs::write(&path, plan.to_string()).unwrap();
+    let plan: ExperimentRecord = cli(home, &["experiment", "create", path.to_str().unwrap()]);
+    let id = plan.id.to_string();
+    let runs = inputs.each_ref().map(|(digest, recipe, _)| {
+        let file = home.join(format!("{digest}.toml"));
+        std::fs::write(&file, recipe).unwrap();
+        let path = file.to_str().unwrap();
+        let run: RunRecord = cli(
+            home,
+            &[
+                "run",
+                "create",
+                "--config",
+                path,
+                "--dataset",
+                dataset,
+                "--tokenizer",
+                tokenizer,
+                "--experiment",
+                &id,
+            ],
+        );
+        job(
+            home,
+            &[
+                "train",
+                "pretrain",
+                "--config",
+                path,
+                "--run",
+                &run.id.to_string(),
+                "--max-cost-eur",
+                "0.08",
+            ],
+        );
+        let updated: RunRecord = cli(home, &["run", "status", &run.id.to_string()]);
+        updated
+    });
+    let query = json!({"baseline":runs[0].id,"candidate":runs[1].id,
+        "baseline_checkpoint":runs[0].last_checkpoint_id,"candidate_checkpoint":runs[1].last_checkpoint_id});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/experiments/{id}/energy-match"))
+                .header("host", "127.0.0.1:8080")
+                .header("origin", "http://127.0.0.1:8080")
+                .header("content-type", "application/json")
+                .body(Body::from(query.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "an unavailable energy match is a successful evidence read"
+    );
+    let data: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(
+        data["outcome"],
+        json!({"status":"unmatched","reason":"no_settled_wall_measurement"}),
+        "verified bounds and equal submitted caps are not measured energy"
+    );
+    assert_eq!(
+        data["arms"][0]["unique_parameters"], data["arms"][1]["unique_parameters"],
+        "same count still distinguishes the energy comparison"
+    );
+    assert_eq!(
+        data["arms"][1]["logical_validation_depth"], 8,
+        "recurrence reuses physical blocks"
+    );
+    assert!(
+        data["arms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["wall"].is_null() && row["validation_bpb"].is_number()),
+        "real validation evidence remains visible when energy evidence is absent"
+    );
+    let path = home.join("energy-arms.json");
+    std::fs::write(&path, query.to_string()).unwrap();
+    let local: Value = cli(
+        home,
+        &["experiment", "energy-match", &id, path.to_str().unwrap()],
+    );
+    assert_eq!(data, local, "HTTP and CLI replay the same pinned report");
 }
 
 pub(super) fn synthetic_evaluation(

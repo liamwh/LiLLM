@@ -105,6 +105,12 @@ pub(crate) async fn stored_plan(registry: &Registry<'_>, id: Uuid) -> ApiResult<
         .get_experiment(id)
         .await?
         .ok_or_else(|| ApiError::missing("Experiment not found"))?;
+    if experiment.config_json.get("jobs").is_some() {
+        return Err(ApiError::conflict(
+            "not_training_plan",
+            "The experiment does not contain pretraining candidates",
+        ));
+    }
     serde_json::from_value(experiment.config_json).map_err(ApiError::internal)
 }
 

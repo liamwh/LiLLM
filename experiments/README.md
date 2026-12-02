@@ -21,7 +21,7 @@ string byte for byte. The plan's allocation is a ceiling, not an approval.
 |---|---|
 | `recurrence_parameter_matched` | Dense four stored blocks versus `1+2+1` Loop at R=3. Equal trainable weights, unequal logical depth. |
 | `recurrence_depth_matched` | Dense eight blocks versus that same Loop. Equal logical depth, unequal trainable weights. |
-| `recurrence_energy_matched` | Four-block Dense versus the fixed Loop, with `tolerance_joules`. Equal caps are not equal energy; mark the result unmatched without valid, comparable measured cuts. |
+| `recurrence_energy_matched` | Four-block Dense versus the fixed Loop, with `target_wall_joules` and `tolerance_joules`. Equal caps are not equal energy. |
 | `recurrence_variable_depth` | Fixed Loop versus sampled Loop. Keep injection and evaluation depth unchanged. |
 | `recurrence_injection` | The same Loop without and with non-learned prelude reinjection. Keep training depth unchanged. |
 | `optimizer` | Matrix AdamW versus hybrid Muon, preserving non-matrix groups and schedule. |
@@ -56,6 +56,13 @@ state. `lillm experiment plan "$EXPERIMENT"` reads the frozen definition.
 - For pretraining, pin both run heads with `--baseline-head` and
   `--candidate-head` when using `experiment compare --threshold-bpb`.
   A threshold crossing is not an endpoint comparison at equal measured energy.
+- To compare terminal energy, run `lillm experiment energy-match "$EXPERIMENT"
+  "$RUNS"`. The JSON has `baseline`, `candidate`, and optional
+  `baseline_checkpoint` and `candidate_checkpoint` pins. Both arms need
+  checkpoint-committed validation over the same bytes and measured energy
+  through shutdown from the same approved joule counter. Below-target,
+  unfinished or unmeasured arms remain unmatched. The report does not stop or
+  schedule a run.
 - For a Loop depth sweep, an `eval` TOML can add `[synthetic]` with
   `loop_counts = [1, 2, 3, 4]`. The ordinary evaluation depth must be one of
   those values. The worker scores the same held-out text batches at each
@@ -84,5 +91,29 @@ state. `lillm experiment plan "$EXPERIMENT"` reads the frozen definition.
   --owner "$OWNER"` and read the audit with `lillm experiment selections
   "$EXPERIMENT"`. Reuse the same UUID to retry the same decision. Keep
   every arm and require independent approval before a confirmation run.
+
+## Freeze evaluation-only plans
+
+`lillm experiment evaluation-create "$PLAN" --dry-run` previews the jobs.
+Omit `--dry-run` to freeze the plan, then use `lillm experiment
+evaluation-plan "$EXPERIMENT"` to read it back. The JSON accepts `name`,
+`objective`, optional `parent_id`, `checkpoint_id`,
+`allocated_cost_micro_eur`, `evaluation_cost_cap_micro_eur` and `protocol`.
+
+- `weight_averaging` takes `earlier_checkpoints` in ascending step order and
+  optional `weights`, including the anchor coefficient last. The anchor must
+  have an active EMA. The three jobs evaluate raw, EMA and derived tail on
+  the same validation prefix.
+- `statistical_baseline` takes `alpha`, `fit_cost_cap_micro_eur`,
+  `max_fit_elapsed_ms` and `max_fit_entries`. The anchor must be the final
+  checkpoint of a completed CPU pretraining run. Each evaluation needs its
+  corresponding fit. Check `training_prefix.matched` in the
+  `statistical_evaluation` event before interpreting the held-out comparison.
+
+The plan response lists `jobs[].envelope` and `jobs[].after`. Submit an
+unchanged saved envelope explicitly with `lillm submit "$ENVELOPE" --wait`.
+Complete the job at `after` first when it is present. Preview identities
+cannot be submitted. Registration does not launch anything, commit electricity
+or override normal admission.
 
 See [ADR-026–028](../docs/adr/README.md) for the evaluation and energy rules.

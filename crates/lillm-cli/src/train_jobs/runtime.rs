@@ -12,7 +12,7 @@ use lillm_telemetry::events::{
     EventKind, LifecyclePayload, Lineage as EventLineage, ResumePayload, SamplePayload,
 };
 use lillm_train::checkpoint::{self, Stage};
-use lillm_train::config::{DataIdentity, DeviceConfig, Sha256Digest, TrainConfig};
+use lillm_train::config::{DataIdentity, DeviceConfig, Sha256Digest};
 use lillm_train::evaluation::{self, EvaluationOptions, EvaluationOutcome};
 use lillm_train::pretrain::{TrainError, Trainer, Validation};
 use lillm_train::worker::WorkerError;
@@ -55,7 +55,7 @@ pub(super) fn pretrain(
         };
         Ok::<_, super::Error>((run, lineage, prepared, restored))
     })?;
-    let mut source = prepared.training_source(&config, training_epochs(&config)?)?;
+    let mut source = prepared.training_source(&config, config.training_epoch_limit()?)?;
     let mut validation_source = config
         .validation
         .map(|validation| {
@@ -152,21 +152,6 @@ fn require_resume_head(head: Option<Uuid>, requested: Option<Uuid>) -> Result<()
         ));
     }
     Ok(())
-}
-
-pub(super) fn training_epochs(config: &TrainConfig) -> Result<NonZeroUsize> {
-    if let Some(epochs) = config.sampling.and_then(|sampling| sampling.max_epochs) {
-        return Ok(epochs);
-    }
-    // Each nonempty epoch produces at least one batch. This many epochs lets
-    // the recipe's step/token/time bounds stop training, not a hidden epoch cap.
-    let batches = config
-        .limits
-        .max_steps
-        .get()
-        .checked_mul(config.accumulate_batches.get())
-        .ok_or_else(|| invalid("training batch horizon overflows"))?;
-    Ok(NonZeroUsize::try_from(usize::try_from(batches)?)?)
 }
 
 #[derive(Deserialize)]

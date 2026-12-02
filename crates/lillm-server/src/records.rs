@@ -1,3 +1,4 @@
+pub(crate) mod evaluation_plan;
 pub(crate) mod planning;
 mod protocol;
 
@@ -267,6 +268,13 @@ pub struct ExperimentInput {
     pub(crate) screening: Option<crate::comparison::screening::ScreeningPolicy>,
 }
 
+impl ExperimentInput {
+    pub(crate) fn energy_target(&self) -> Option<(u64, u64)> {
+        self.protocol
+            .and_then(protocol::TrainingProtocol::energy_target)
+    }
+}
+
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 enum SelectionRule {
@@ -340,22 +348,64 @@ impl ExperimentCandidate {
     }
 }
 
+async fn plan_metadata(
+    db: &Db,
+    ledger: &Ledger,
+    name: &str,
+    objective: &str,
+    parent: Option<Uuid>,
+    allocated_cost_micro_eur: i64,
+) -> ApiResult<(MicroEuros, u32)> {
+    if name.trim().is_empty()
+        || name.len() > 160
+        || objective.trim().is_empty()
+        || objective.len() > 4096
+        || allocated_cost_micro_eur <= 0
+    {
+        return Err(ApiError::invalid(
+            "Invalid experiment description or allocation",
+        ));
+    }
+    if allocated_cost_micro_eur > ledger.status().await?.budget_remaining_micro_eur {
+        return Err(ApiError::conflict(
+            "budget_unavailable",
+            "Plan would exceed the available electricity budget",
+        ));
+    }
+    let version = match parent {
+        Some(id) => db
+            .registry()
+            .get_experiment(id)
+            .await?
+            .ok_or_else(|| ApiError::missing("Parent experiment not found"))?
+            .version
+            .checked_add(1)
+            .ok_or_else(|| ApiError::invalid("Experiment version overflow"))?,
+        None => 1,
+    };
+    Ok((
+        MicroEuros::new(allocated_cost_micro_eur).map_err(ApiError::internal)?,
+        version,
+    ))
+}
+
 async fn validate_experiment(
     db: &Db,
     ledger: &Ledger,
     input: ExperimentInput,
 ) -> ApiResult<(ExperimentRecord, Vec<planning::CandidateTarget>)> {
-    if input.name.trim().is_empty()
-        || input.name.len() > 160
-        || input.objective.trim().is_empty()
-        || input.objective.len() > 4096
-        || !(1..=64).contains(&input.candidates.len())
-        || input.allocated_cost_micro_eur <= 0
-    {
-        return Err(ApiError::invalid(
-            "Invalid experiment description, budget or candidate count",
-        ));
+    if !(1..=64).contains(&input.candidates.len()) {
+        return Err(ApiError::invalid("A training plan needs 1..=64 candidates"));
     }
+    let (allocation, version) = plan_metadata(
+        db,
+        ledger,
+        &input.name,
+        &input.objective,
+        input.parent_id,
+        input.allocated_cost_micro_eur,
+    )
+    .await?;
     let registry = db.registry();
     let mut total = 0i64;
     let mut identities = std::collections::BTreeSet::new();
@@ -478,9 +528,7 @@ async fn validate_experiment(
     if let Some((protocol, recipes)) = input.protocol.zip(recipes) {
         protocol.validate(recipes, input.fixed_tpp.is_some())?;
     }
-    if total > input.allocated_cost_micro_eur
-        || input.allocated_cost_micro_eur > ledger.status().await?.budget_remaining_micro_eur
-    {
+    if total > allocation.get() {
         return Err(ApiError::conflict(
             "budget_unavailable",
             "Plan would exceed the available electricity budget",
@@ -500,29 +548,14 @@ async fn validate_experiment(
                 "Screening requires equal candidate cost caps and validation BPB",
             ));
         }
-        policy.resolve(
-            cap,
-            input.candidates.len(),
-            MicroEuros::new(input.allocated_cost_micro_eur).map_err(ApiError::internal)?,
-        )?;
+        policy.resolve(cap, input.candidates.len(), allocation)?;
     }
-    let version = match input.parent_id {
-        Some(id) => registry
-            .get_experiment(id)
-            .await?
-            .ok_or_else(|| ApiError::missing("Parent experiment not found"))?
-            .version
-            .checked_add(1)
-            .ok_or_else(|| ApiError::invalid("Experiment version overflow"))?,
-        None => 1,
-    };
     let experiment = ExperimentRecord {
         id: Uuid::now_v7(),
         parent_id: input.parent_id,
         version,
         status: ExperimentStatus::Draft,
-        allocated_cost_micro_eur: MicroEuros::new(input.allocated_cost_micro_eur)
-            .map_err(ApiError::internal)?,
+        allocated_cost_micro_eur: allocation,
         selection_rule: serde_json::to_value(&input.selection_rule).map_err(ApiError::internal)?,
         config_json: serde_json::to_value(input).map_err(ApiError::internal)?,
         created_at: Timestamp::now(),

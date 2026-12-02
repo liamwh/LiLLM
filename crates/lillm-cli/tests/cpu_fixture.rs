@@ -45,6 +45,8 @@ use tower::ServiceExt;
 
 #[path = "cpu_fixture/benchmark.rs"]
 mod benchmark;
+#[path = "cpu_fixture/evaluation_plans.rs"]
+mod evaluation_plans;
 #[path = "cpu_fixture/fixed_tpp.rs"]
 mod fixed_tpp;
 #[path = "cpu_fixture/goodput.rs"]
@@ -743,7 +745,7 @@ async fn exercise_training(fixture: Fixture) {
         return;
     }
     if matches!(fixture, Fixture::WeightAverages) {
-        weight_averages::verify(home, &db, &run, &checkpoint, &recipe).await;
+        weight_averages::verify(home, &db, &run, &checkpoint).await;
         return;
     }
     let initial = db
@@ -972,6 +974,8 @@ async fn exercise_training(fixture: Fixture) {
             fs::write(&config_file, toml::to_string_pretty(&recipe).unwrap()).unwrap();
             let unlaunched: RunRecord = cli(home, &register);
             fixed_tpp::screen(&app, home, &plan, second.id, unlaunched.id).await;
+            research::energy_match_has_no_measured_cut(&app, home, &recipe, &dataset, &tokenizer)
+                .await;
         }
         Fixture::Dense
         | Fixture::Recurrent
