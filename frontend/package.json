@@ -3,5 +3,60 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"description": "LiLLM Studio bootstrap; dependencies and scripts intentionally deferred"
+	"imports": {
+		"#lib": "./src/lib/index.js",
+		"#lib/*": "./src/lib/*"
+	},
+	"scripts": {
+		"dev": "vite dev",
+		"build": "vite build",
+		"preview": "vite preview",
+		"prepare": "svelte-kit sync || echo \"\"",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+		"contract": "bun scripts/contract.ts",
+		"contract:check": "bun scripts/contract.ts --check",
+		"test:unit": "vitest run",
+		"test:e2e": "playwright test",
+		"test": "bun run contract:check && bun run test:unit && bun run test:e2e"
+	},
+	"devDependencies": {
+		"@fontsource-variable/inter": "^5.3.0",
+		"@internationalized/date": "^3.12.0",
+		"@lucide/svelte": "^1.86.0",
+		"@playwright/test": "^1.65.1",
+		"@shadcn-svelte/primitives": "^0.0.1",
+		"@sveltejs/adapter-static": "^4.0.1",
+		"@sveltejs/kit": "^3.2.0",
+		"@sveltejs/vite-plugin-svelte": "^7.3.1",
+		"@tailwindcss/vite": "^4.3.5",
+		"@vitest/browser-playwright": "^5.1.0",
+		"bits-ui": "^2.20.0",
+		"cn": "^0.5.0",
+		"embla-carousel-svelte": "^8.6.0",
+		"mode-watcher": "^1.1.0",
+		"openapi-typescript": "^7.13.0",
+		"paneforge": "^1.0.2",
+		"playwright": "^1.65.1",
+		"shadcn-svelte": "^1.8.2",
+		"shiki": "^3.20.0",
+		"svelte": "^5.57.3",
+		"svelte-check": "^4.7.8",
+		"tailwind-variants": "^3.3.0",
+		"tailwindcss": "^4.3.5",
+		"tw-animate-css": "^1.4.0",
+		"typescript": "^6.0.3",
+		"vaul-svelte": "^1.0.0-next.7",
+		"vite": "^8.3.8",
+		"vitest": "^5.1.0",
+		"vitest-browser-svelte": "^3.1.0"
+	},
+	"dependencies": {
+		"@tanstack/svelte-query": "^6.4.7",
+		"@tanstack/svelte-table": "^9.3.2",
+		"@tanstack/svelte-virtual": "^3.13.57",
+		"echarts": "^6.1.0",
+		"effect": "^4.2.0",
+		"svelte-sonner": "^1.2.3"
+	},
+	"description": "LiLLM Studio: static SvelteKit client for the local /api/v1 control plane"
 }

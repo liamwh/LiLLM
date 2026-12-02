@@ -1,6 +1,6 @@
 # ADR-032: Dependency selection and governance
 
-- **Status:** Accepted (owner amendment, 2026-11-30)
+- **Status:** Accepted (owner amendments, 2026-11-30 and 2026-12-02)
 - **Decision date:** 2026-11-30
 
 ## Context
@@ -82,12 +82,18 @@ EUR 3 reserve.
 
 ### Frontend
 
-SvelteKit, Svelte 5, strict TypeScript, TailwindCSS v4, Effect TS, Effect
-Schema, Apache ECharts, Bun; shadcn-svelte and Lucide icons for components;
-`openapi-typescript` for contract generation, Effect Schema for runtime
-validation, Vitest for unit tests and Playwright for browser integration tests.
-No competing validation, charting, HTTP or asynchronous state-management
-framework without a documented architectural justification.
+SvelteKit, Svelte 5, strict TypeScript, TailwindCSS v4, Effect TS (v4 APIs
+only; HTTP lives at `effect/http`), Effect Schema, Apache ECharts, Bun;
+shadcn-svelte and Lucide icons for components; `openapi-typescript` for
+contract generation, Effect Schema for runtime validation, Vitest for unit
+tests and Playwright for browser integration tests. Owner amendment
+(2026-12-02): `@tanstack/svelte-query`, `@tanstack/svelte-table` and
+`@tanstack/svelte-virtual` are the preferred libraries wherever remote-state
+caching, headless table state or list virtualisation arise. They sit above the
+typed Effect services, which keep transport, decoding, retries, SSE and typed
+failures; Effect Schema stays the only validator and ECharts the only charting
+library. No other competing validation, charting, HTTP or asynchronous
+state-management framework without a documented architectural justification.
 
 ## Alternatives considered and rejected
 

@@ -45,11 +45,11 @@ lint:
 
 # ---- Frontend ---------------------------------------------------------------
 
-# Install frontend dependencies (once the SvelteKit app is created).
+# Install Studio dependencies (writes frontend/bun.lock when dependencies changed).
 fe-install:
     @cd frontend && bun install
 
-# Run the LiLLM Studio dev server (SvelteKit + Vite via Bun; once the app is created).
+# Run the LiLLM Studio dev server (SvelteKit + Vite via Bun). /api is proxied to `lillm serve`.
 fe-dev:
     @cd frontend && bun run dev
 
