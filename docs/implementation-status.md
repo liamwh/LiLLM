@@ -109,6 +109,13 @@ nix develop --offline --command env SQLX_OFFLINE=true cargo nextest run --offlin
 Nine selected tests passed. These jobs used isolated test accounting, not
 physical electricity measurements.
 
+The four portable-export tests and the independent-runtime worker fixture
+passed again using Nextest binary metadata and `--target-dir-remap`. The
+host loader could not load pinned ONNX Runtime 1.27.1, which requires
+`GLIBC_2.43`. The rerun used temporary copies of the test binaries and CLI
+with the pinned Nix loader and libraries. It did not modify the host
+toolchain, installed executables or the Cargo target.
+
 ## Recurrent CPU fixture
 
 - `SQLX_OFFLINE=true cargo nextest run --offline -p lillm-cli --test cpu_fixture --success-output immediate`: 2 passed. The recurrent fixture used shared weights, variable depth and RMS-matched Muon. Its validation CE was 4.598794, perplexity 99.364448 and BPB 5.307727; generation produced `"eered"`.

@@ -5,7 +5,7 @@
 
 use std::fs::{self, File};
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
@@ -73,9 +73,14 @@ impl Drop for Worker {
     }
 }
 
+fn fixture_binary() -> PathBuf {
+    std::env::var_os("NEXTEST_BIN_EXE_lillm")
+        .map_or_else(|| cargo_bin!("lillm").to_path_buf(), PathBuf::from)
+}
+
 async fn start_worker(home: &Path, db: &Db) -> Worker {
     let mut worker = Worker(
-        std::process::Command::new(cargo_bin!("lillm"))
+        std::process::Command::new(fixture_binary())
             .arg("--home")
             .arg(home)
             .args(["worker", "--device", "cpu"])
@@ -108,7 +113,7 @@ async fn start_worker(home: &Path, db: &Db) -> Worker {
 }
 
 fn command(home: &Path) -> assert_cmd::Command {
-    let mut command = assert_cmd::Command::new(cargo_bin!("lillm"));
+    let mut command = assert_cmd::Command::new(fixture_binary());
     command
         .args(["--json", "--home"])
         .arg(home)
