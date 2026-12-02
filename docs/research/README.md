@@ -1,13 +1,11 @@
 # Research bibliography and pinned references
 
-Primary papers, author reports, source repositories and official documentation used by
-LiLLM. Every entry was resolved to an exact revision on **2026-11-30** (arXiv version
-numbers come from the arXiv API; commit hashes from the GitHub API; crate versions from
-the crates.io sparse index and `Cargo.lock`). These are references, not proof that LiLLM
-reproduces any result. "Implementation" names the LiLLM module and the validating tests
-that realise the reference (see `docs/implementation-status.md` for test evidence).
+Primary papers, author reports, source repositories and official documentation.
+Use versioned arXiv and proceedings links where available. Pinned runtimes are
+recorded in `flake.lock` and `Cargo.lock`. For local results and limits, see
+the [acceptance matrix](../implementation-status.md).
 
-| ID | Reference (pinned revision, date checked 2026-11-30) | LiLLM decision and limits | Implementation |
+| ID | Reference | LiLLM decision and limits | Implementation |
 |---|---|---|---|
 | R01 | Microsoft AI, [Frontier Pre-training at Microsoft AI (MAI Base 2)](https://microsoft.ai/news/frontier-pre-training-at-microsoft-ai/) (web page, checked 2026-11-30) | Informs the joint learning-rate / effective-decay search and activation-gradient diagnostics; distributed MoE numerical settings are not transferable to one RTX 3090. | `lillm-train` LR/WD grid config, `experiments/` plans |
 | R02 | Liu et al., [Muon is Scalable for LLM Training](https://arxiv.org/abs/2502.16982v1) (v1, 2025-02-24); [Moonlight implementation](https://github.com/MoonshotAI/Moonlight) commit `c2ad5b20c605086526a179d36901bfc41b52b44b` | Matrix shape-aware scaling `sqrt(max(1, rows/cols))` and decoupled decay; compared in local joules, not adopted as a winner. | `lillm-train` Muon reference |
@@ -53,8 +51,19 @@ that realise the reference (see `docs/implementation-status.md` for test evidenc
 | R42 | [ONNX Runtime](https://onnxruntime.ai/) 1.27.1 (nixpkgs) via [`ort`](https://docs.rs/ort/) 2.0.0-rc.15 (`load-dynamic`) | Independent CPU graph execution and parity. | `lillm-inference` ONNX validation |
 | R43 | [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md), [llama.cpp model architecture guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/development/HOWTO-add-model.md) | Metadata, tensor layouts and runtime architecture compatibility. | `lillm-inference` GGUF writer |
 | R44 | [Qwen3 source](https://github.com/QwenLM/Qwen3) commit `7a2f61ffc7a20d47efcd2bf97f6f2bf52729042e` (2026-01-09), [Qwen3 llama.cpp guide](https://github.com/QwenLM/Qwen3/blob/main/docs/source/run_locally/llama.cpp.md) | Pinned dense runtime contract (QK-Norm, split-half RoPE, SwiGLU, epsilon 1e-6, rope base 1e6); no pretrained weights are downloaded. | `lillm-core` `qwen-compatible`, GGUF export |
-| R45 | [llama.cpp](https://github.com/ggml-org/llama.cpp) commit `4e97ac86ebe2c4cb8212d98d2641ad6768810896` (build 10666, 2026-08-28; the nixpkgs `llama-cpp` package used as the CPU validator) | Independent GGUF runtime and quantiser (`llama-cli`, `llama-perplexity`, `llama-quantize`) with `-ngl 0`. | `lillm-inference` GGUF validation |
+| R45 | [llama.cpp](https://github.com/ggml-org/llama.cpp/commit/b1b770d), build 12359 from the [pinned CPU Nix shell](../../nix/README.md) | Independent GGUF runtime and quantiser with `-ngl 0`. | `lillm-inference` GGUF validation |
 | R46 | [Apache Arrow Rust](https://github.com/apache/arrow-rs) 60.2.0 (`arrow`, `parquet`), [DuckDB Parquet documentation](https://duckdb.org/docs/stable/data/parquet/overview) | Typed Parquet writer and independent analytical consumer; not a second canonical source. | `lillm-telemetry` Parquet export |
+| R47 | Qiu et al., [On the Design of Qwen3.8-Next Architecture](https://arxiv.org/abs/2608.30320v1), §§2–3 | Motivates separate gating, memory and Muon experiments. Their sparse model is not a LiLLM recipe. | Standalone GatedNorm, widened residual and semantic Muon |
+| R48 | Amsel et al., [The Polar Express](https://arxiv.org/abs/2505.16932v1) | Iteration-specific matrix polynomials; the implementation tests the pinned v1 coefficients. CUDA overhead remains unmeasured. | `lillm-train` Muon |
+| R49 | Cheng et al., [Conditional Memory via Scalable Lookup](https://arxiv.org/abs/2601.07372v1) | Hashed n-gram lookup motivates causal neural memory. No CPU offloading, MoE or transfer of speed claims. | `lillm-core` hashed memory |
+| R50 | Gloeckle et al., [Better & Faster Large Language Models via Multi-token Prediction](https://proceedings.mlr.press/v235/gloeckle24a.html), ICML 2024 | Optional auxiliary objective. No LiLLM speed or quality evidence. | Not implemented |
+| R51 | Zhang et al., [Beyond Random Sampling](https://aclanthology.org/2026.eacl-long.271/), EACL 2026 | Train-only low-cost scores and curriculum warmup. Equal fixed-window multisets isolate ordering. No demonstrated TinyStories gains. | `lillm-data` curriculum and exposure |
+| R52 | Meterez et al., [Anytime Pretraining](https://arxiv.org/abs/2602.03702v1) | Motivates separate raw and averaged weights, not an exact reproduction of their horizon-free schedule. | `lillm-train` EMA and finite tail averaging |
+| R53 | Paraskeva et al., [Efficiency in Language Model Pre-training](https://ada-research.github.io/lm-efficiency-analysis/), project report accessed 2026-12-02 | Dataset-dependent learning curves motivate validation-only screening and explicit uncertainty. Early rank is not a guarantee of later rank. | Fixed-TPP and screening |
+| R54 | [BabyLM 2026 guidelines](https://babylm.github.io/guidelines.html), accessed 2026-12-02 | Optional corpus. Strict and Strict-Small budgets count words, not LiLLM tokens. Pin a revision and review licences before acquisition. | Not acquired |
+| R55 | Li et al., [Pretraining Data Scale Reverses the Muon–AdamW Fine-Tuning Gap](https://arxiv.org/abs/2611.03633v1) | Optional common-checkpoint adaptation comparison. Pretraining BPB alone does not predict downstream performance. | Reading only |
+| R56 | Ren et al., [Rethinking Language Model Scaling under Transferable Hypersphere Optimization](https://arxiv.org/abs/2603.28743v1) | HyperP is a reading reference. No transferred exponent or optimiser claims. | Reading only |
+| R57 | NVIDIA, [Ampere GA102 GPU Architecture v2.1](https://www.nvidia.com/content/PDF/nvidia-ampere-ga-102-gpu-architecture-whitepaper-v2.1.pdf), table 9, pp. 44–45 | RTX 3090 FE dense peaks: 35.6 TFLOP/s non-Tensor FP32 and 71 TFLOP/s BF16 with FP32 accumulation. The sparsity column is not an MFU denominator. | `lillm-train` efficiency |
 
 ## Reading order
 

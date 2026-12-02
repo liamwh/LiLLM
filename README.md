@@ -57,7 +57,7 @@ The web server and worker are separate lifecycle boundaries. Model architecture 
 | `docs/adr` | [30 approved architecture decisions](docs/adr/README.md) |
 | `docs/rust-guidelines.md` | Rust coding guidelines (ADRs take precedence) |
 | `docs/research` | [Research and official references](docs/research/README.md) |
-| `docs/learning` | Future executable learning guide |
+| `docs/learning` | [Executable learning guide](docs/learning/README.md) |
 | `tests` | Cross-crate and end-to-end testing placeholders |
 | `nix` | [Development shells, Linux backend package and NixOS services](nix/README.md) |
 
@@ -77,7 +77,8 @@ and remaining acceptance gates.
 ### Reproduce the CPU worker fixture
 
 ```sh
-SQLX_OFFLINE=true cargo nextest run --locked -p lillm-cli --test cpu_fixture --no-capture
+SQLX_OFFLINE=true cargo nextest run --locked --offline -p lillm-cli --test cpu_fixture \
+  -E 'test(=cpu_fixture_through_cli_worker)' --no-capture
 ```
 
 The fixture starts the real `lillm worker` in a temporary state directory.
@@ -86,6 +87,8 @@ trains a random-init dense model with AdamW, checks held-out metrics against
 an independent calculation, and generates text from the saved checkpoint.
 Its ledger exercises admission and settlement under test terms; the charges
 are not a physical electricity measurement.
+Continue with the [17 learning chapters](docs/learning/README.md). Each uses
+an executable fixture or an explicit source-level exercise.
 
 For regular runs, initialise an absolute `LILLM_HOME` with `lillm init`, activate
 the project ledger with `lillm-activate-energy-ledger`, and configure an
