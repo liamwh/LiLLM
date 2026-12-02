@@ -137,6 +137,8 @@ pub enum EventKind {
     TrainStep,
     /// Window aggregate over several steps ([`TrainAggregatePayload`]).
     TrainAggregate,
+    /// Independent fixed-batch stress measurement ([`StressPayload`]).
+    Stress,
     /// Evaluation on a split ([`ValidationPayload`]).
     Validation,
     /// Generated text sample ([`SamplePayload`]).
@@ -171,10 +173,11 @@ pub enum EventKind {
 
 impl EventKind {
     /// All kinds in declaration order.
-    pub const ALL: [EventKind; 18] = [
+    pub const ALL: [EventKind; 19] = [
         EventKind::Lifecycle,
         EventKind::TrainStep,
         EventKind::TrainAggregate,
+        EventKind::Stress,
         EventKind::Validation,
         EventKind::Sample,
         EventKind::GradientSummary,
@@ -198,6 +201,7 @@ impl EventKind {
             EventKind::Lifecycle => "lifecycle",
             EventKind::TrainStep => "train_step",
             EventKind::TrainAggregate => "train_aggregate",
+            EventKind::Stress => "stress",
             EventKind::Validation => "validation",
             EventKind::Sample => "sample",
             EventKind::GradientSummary => "gradient_summary",
@@ -356,6 +360,7 @@ pub fn validate_payload(kind: EventKind, payload: &serde_json::Value) -> Result<
         EventKind::Lifecycle => LifecyclePayload::deserialize(payload).map(|_| ()),
         EventKind::TrainStep => TrainStepPayload::deserialize(payload).map(|_| ()),
         EventKind::TrainAggregate => TrainAggregatePayload::deserialize(payload).map(|_| ()),
+        EventKind::Stress => StressPayload::deserialize(payload).map(|_| ()),
         EventKind::Validation => ValidationPayload::deserialize(payload).map(|_| ()),
         EventKind::Sample => SamplePayload::deserialize(payload).map(|_| ()),
         EventKind::GradientSummary => GradientSummaryPayload::deserialize(payload).map(|_| ()),
@@ -444,6 +449,12 @@ mod tests {
                 .unwrap(),
             ),
             (
+                EventKind::Stress,
+                json!({"attempted_step": 2, "status": "committed", "lr_multiplier": 1.5,
+                    "loss_reference_samples": 1, "loss_spikes": 0, "gradient_samples": 2,
+                    "gradient_clipped": 0, "gate_samples": 0, "gate_saturated": 0}),
+            ),
+            (
                 EventKind::Validation,
                 serde_json::to_value(ValidationPayload {
                     optimizer_step: 1,
@@ -454,6 +465,7 @@ mod tests {
                     n_valid_tokens: 10,
                     raw_bytes: None,
                     raw_coverage: None,
+                    retention: None,
                     training_progress: None,
                     exposure: None,
                     documents: None,
@@ -714,6 +726,17 @@ mod tests {
                     "nonfinite_steps",
                     "clipped_steps",
                 ],
+                EventKind::Stress => &[
+                    "attempted_step",
+                    "status",
+                    "lr_multiplier",
+                    "loss_reference_samples",
+                    "loss_spikes",
+                    "gradient_samples",
+                    "gradient_clipped",
+                    "gate_samples",
+                    "gate_saturated",
+                ],
                 EventKind::Validation => &["optimizer_step", "split", "ce_nats", "n_valid_tokens"],
                 EventKind::Sample => &[
                     "optimizer_step",
@@ -840,7 +863,6 @@ mod tests {
             serde_json::to_value(StreamKind::Samples).unwrap(),
             json!("samples")
         );
-        assert_eq!(EventKind::ALL.len(), 18);
         for kind in EventKind::ALL {
             let text = serde_json::to_string(&kind).unwrap();
             assert!(!text.contains("::"), "{text}");

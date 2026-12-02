@@ -68,6 +68,7 @@ fn config(recurrent: bool, steps: u64) -> TrainConfig {
         optimizer: OptimizerConfig::default(),
         schedule: Schedule::Constant,
         ema: None,
+        stress: None,
         limits: Limits {
             max_steps: s(steps),
             max_valid_tokens: None,
@@ -186,7 +187,7 @@ impl Hooks for Log {
                 self.rates.push(report.rate.phase);
             }
             Event::Checkpoint(checkpoint) => self.checkpoints.push(checkpoint.clone()),
-            Event::Validation { .. } => (),
+            Event::Validation { .. } | Event::Stress { .. } => (),
         }
         Ok(())
     }

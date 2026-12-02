@@ -32,6 +32,7 @@ pub(super) fn pretrain(
     resume_id: Option<Uuid>,
     device: DeviceSelection,
 ) -> Result<()> {
+    attempt.start_pretrain_setup();
     attempt.check_scope(Some(run_id))?;
     let config = inputs::training_recipe(text, device)?;
     let digest = config.digest()?;
@@ -80,7 +81,10 @@ pub(super) fn pretrain(
     lifecycle.config_digest = Some(digest.to_string());
     lifecycle.seed = Some(run.seed);
     let sampling = config.sampling;
-    let mut trainer = if let Some(restore) = restored {
+    let previous_metrics = restored
+        .as_ref()
+        .map(|restore| &restore.record.metrics_json);
+    let mut trainer = if let Some(restore) = restored.as_ref() {
         attempt.permit()?;
         let manifest = checkpoint::verify(&restore.path)?;
         restore.check(&manifest)?;
@@ -128,6 +132,7 @@ pub(super) fn pretrain(
         "muon_layout": trainer.muon_layout(),
     }));
     attempt.event(EventKind::Lifecycle, &lifecycle)?;
+    attempt.finish_pretrain_setup(previous_metrics)?;
     let outcome = trainer.run(&mut source, validation, &root, attempt)?;
     attempt.summary(json!({
         "stop_reason": outcome.reason,
@@ -149,7 +154,7 @@ fn require_resume_head(head: Option<Uuid>, requested: Option<Uuid>) -> Result<()
     Ok(())
 }
 
-fn training_epochs(config: &TrainConfig) -> Result<NonZeroUsize> {
+pub(super) fn training_epochs(config: &TrainConfig) -> Result<NonZeroUsize> {
     if let Some(epochs) = config.sampling.and_then(|sampling| sampling.max_epochs) {
         return Ok(epochs);
     }
@@ -461,11 +466,6 @@ fn generate_sample(
                 .then(|| sum_logp / summary.token_ids.len() as f64),
         },
     )
-}
-
-/// Benchmark requests are not accepted by the CPU baseline worker.
-pub(crate) fn validate_benchmark(_: &str, _: DeviceSelection) -> Result<Value> {
-    Err(invalid("benchmark is not wired yet"))
 }
 
 #[cfg(test)]

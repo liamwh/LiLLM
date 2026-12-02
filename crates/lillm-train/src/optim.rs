@@ -278,6 +278,30 @@ impl OptimizerConfig {
         self.adapter.validate()
     }
 
+    /// Check the scaled peak for every role. Both LR and its decay product
+    /// scale together, leaving the declared weight decay coefficient fixed.
+    pub(crate) fn validate_rate_scale(self, multiplier: f64) -> Result<(), OptimError> {
+        if !multiplier.is_finite() || multiplier <= 0.0 {
+            return Err(OptimError::Config(
+                "stress rate multiplier must be finite and positive",
+            ));
+        }
+        for rate in [
+            self.matrix.rate(),
+            self.embedding.rate,
+            self.scale.rate,
+            self.adapter.rate,
+        ] {
+            let scaled_lr = (multiplier * rate.peak_lr) as f32;
+            if !scaled_lr.is_finite() || scaled_lr <= 0.0 || multiplier * rate.peak_decay >= 1.0 {
+                return Err(OptimError::Config(
+                    "scaled peak learning rate or decay product is invalid",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn algorithm(self, group: Group) -> Option<MatrixOptimizer> {
         match group {
             Group::Matrix => Some(self.matrix),
@@ -633,6 +657,7 @@ impl GroupedOptimizer {
     /// Apply one token-normalised, globally clipped, decoupled update.
     /// Absent gradients leave parameters and their individual step unchanged;
     /// this matters for conditional parameters such as Loop's learned injection.
+    /// A factor above one must keep every configured group's scaled rates safe.
     pub fn step<M: Module>(
         &mut self,
         model: &M,
@@ -642,7 +667,7 @@ impl GroupedOptimizer {
         rate_multiplier: f64,
     ) -> Result<(M, UpdateStats), OptimError> {
         if !(0.0..=1.0).contains(&rate_multiplier) {
-            return Err(OptimError::Config("rate multiplier must be in [0,1]"));
+            self.config.validate_rate_scale(rate_multiplier)?;
         }
         let stats = stability::clip(model, &mut gradients, normalizer, max_grad_norm)?;
         let mut update = Update {

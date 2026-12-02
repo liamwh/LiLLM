@@ -7,15 +7,20 @@ mod energy;
 mod errors;
 mod events;
 mod files;
+mod goodput;
 mod guard;
 mod jobs;
 mod records;
 mod resources;
+mod statistical;
 mod wire;
 
-pub use comparison::{ComparisonQuery, ComparisonReport, MatchRule, compare_pretrain_runs};
+pub use comparison::screening::{ScreeningReport, ScreeningSelection, screening_report};
+pub use comparison::{ComparisonQuery, ComparisonReport, MatchRule, compare_runs};
 pub use errors::AdmissionError;
+pub use goodput::{GoodputReport, pretrain_goodput};
 pub use jobs::admit_job;
+pub use records::planning::{FixedTppReport, fixed_tpp_report, verify_experiment_candidate};
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -163,12 +168,15 @@ fn api_routes() -> OpenApiRouter<State> {
         .routes(routes!(jobs::submit_inspect))
         .routes(routes!(records::list_runs))
         .routes(routes!(records::get_run))
+        .routes(routes!(goodput::run_goodput))
         .routes(routes!(records::list_datasets))
         .routes(routes!(records::get_dataset))
         .routes(routes!(records::list_tokenizers))
         .routes(routes!(records::get_tokenizer))
         .routes(routes!(records::list_configs))
         .routes(routes!(records::get_config))
+        .routes(routes!(statistical::list_models))
+        .routes(routes!(statistical::get_model))
         .routes(routes!(
             records::list_experiments,
             records::create_experiment
@@ -176,6 +184,8 @@ fn api_routes() -> OpenApiRouter<State> {
         .routes(routes!(records::dry_run_experiment))
         .routes(routes!(records::get_experiment))
         .routes(routes!(comparison::matched_quality))
+        .routes(routes!(records::planning::get_fixed_tpp))
+        .routes(routes!(comparison::screening::screen))
         .routes(routes!(records::list_checkpoints))
         .routes(routes!(records::get_checkpoint))
         .routes(routes!(records::list_exports))
@@ -188,6 +198,7 @@ fn api_routes() -> OpenApiRouter<State> {
         .routes(routes!(resources::vocabulary))
         .routes(routes!(resources::merges))
         .routes(routes!(resources::dataset_samples))
+        .routes(routes!(resources::dataset_difficulty))
         .routes(routes!(resources::export_preflight))
         .routes(routes!(energy::status))
         .routes(routes!(energy::history))

@@ -90,6 +90,12 @@ pub struct GateSummary {
     pub saturation_fraction: f64,
     /// RMS magnitude of the sampled post-gate activations.
     pub activation_rms: f64,
+    /// Maximum absolute activation in the same bounded sample.
+    #[serde(skip)]
+    pub activation_max_abs: f64,
+    /// Raw count used for the saturation fraction.
+    #[serde(skip)]
+    pub saturated: usize,
 }
 
 /// Both pre-norm reads of one logical block application.
@@ -148,7 +154,10 @@ pub(super) fn summarize_sample(
         .iter()
         .filter(|&&g| g <= 0.01 * upper || g >= 0.99 * upper)
         .count();
-    let sum_square: f64 = activation.iter().map(|&x| f64::from(x).powi(2)).sum();
+    let (sum_square, max_abs) = activation.iter().fold((0.0, 0.0_f64), |(sum, max), &x| {
+        let x = f64::from(x);
+        (sum + x.powi(2), max.max(x.abs()))
+    });
     let mut ordered = [0.0; 256];
     ordered[..n].copy_from_slice(gate);
     ordered[..n].sort_unstable_by(f32::total_cmp);
@@ -160,6 +169,8 @@ pub(super) fn summarize_sample(
         p95: quantile(95),
         saturation_fraction: saturated as f64 / n as f64,
         activation_rms: (sum_square / activation.len() as f64).sqrt(),
+        activation_max_abs: max_abs,
+        saturated,
     })
 }
 

@@ -184,11 +184,20 @@ impl FullTrainer {
         model: Model,
         config: StageOptimisation,
     ) -> Result<(Self, S, Manifest), PosttrainError> {
+        Self::restore_stage(path, model, config, Stage::Sft)
+    }
+
+    fn restore_stage<S: DeserializeOwned>(
+        path: &Path,
+        model: Model,
+        config: StageOptimisation,
+        stage: Stage,
+    ) -> Result<(Self, S, Manifest), PosttrainError> {
         config.check(&model)?;
         let manifest = checkpoint::verify(path)?;
-        if manifest.metadata.stage != Stage::Sft || &manifest.metadata.model != model.config() {
+        if manifest.metadata.stage != stage || &manifest.metadata.model != model.config() {
             return Err(PosttrainError::Config(
-                "checkpoint is not a compatible full SFT state",
+                "checkpoint is not a compatible full-parameter state for this stage",
             ));
         }
         let model = checkpoint::restore_model(path, model, &manifest)?;
@@ -278,17 +287,36 @@ impl DpoTrainer {
     /// Start policy and reference from exactly the same weights. The reference
     /// is built internally and cannot be replaced or passed to the optimiser.
     pub fn new(model: Model, config: StageOptimisation, beta: f64) -> Result<Self, PosttrainError> {
-        if !positive_f32(beta) {
-            return Err(PosttrainError::Config(
-                "DPO beta must be finite and positive in FP32",
-            ));
-        }
+        Self::validate_beta(beta)?;
         let reference = model.valid();
         Ok(Self {
             trainer: FullTrainer::new(model, config)?,
             reference,
             beta,
         })
+    }
+
+    /// Validate the recipe's DPO scale without loading checkpoint weights.
+    pub fn validate_beta(beta: f64) -> Result<(), PosttrainError> {
+        if !positive_f32(beta) {
+            return Err(PosttrainError::Config(
+                "DPO beta must be finite and positive in FP32",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restore the live policy and AdamW while keeping the original SFT reference.
+    /// Construct this trainer from the exact base before calling this method;
+    /// the caller verifies the returned manifest's branch lineage and cursor.
+    pub fn restore_native<S: DeserializeOwned>(
+        mut self,
+        path: &Path,
+    ) -> Result<(Self, S, Manifest), PosttrainError> {
+        let (trainer, state, manifest) =
+            FullTrainer::restore_stage(path, self.trainer.model, self.trainer.config, Stage::Dpo)?;
+        self.trainer = trainer;
+        Ok((self, state, manifest))
     }
 
     /// Current policy and AdamW state.
@@ -369,6 +397,21 @@ pub struct DistillConfig {
     pub teacher_loop_count: Option<u32>,
 }
 
+impl DistillConfig {
+    /// Validate the mixture without allocating student or teacher weights.
+    pub fn validate(self) -> Result<(), PosttrainError> {
+        if !positive_f32(self.temperature)
+            || !positive_f32(self.temperature * self.temperature)
+            || !(0.0..=1.0).contains(&self.alpha)
+        {
+            return Err(PosttrainError::Config(
+                "distillation requires representable T, T² > 0 and alpha in [0,1]",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Pre-update distillation diagnostics on exactly the same masked targets.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct DistillMetrics {
@@ -414,14 +457,7 @@ impl DistillTrainer {
                 "teacher must have more parameters than the student",
             ));
         }
-        if !positive_f32(config.temperature)
-            || !positive_f32(config.temperature * config.temperature)
-            || !(0.0..=1.0).contains(&config.alpha)
-        {
-            return Err(PosttrainError::Config(
-                "distillation requires representable T, T² > 0 and alpha in [0,1]",
-            ));
-        }
+        config.validate()?;
         check_depth(&teacher, config.teacher_loop_count)?;
         Ok(Self {
             student: FullTrainer::new(student, optimisation)?,
@@ -436,23 +472,81 @@ impl DistillTrainer {
         &self.student
     }
 
+    /// Restore the live student and AdamW without replacing the frozen teacher.
+    /// The caller verifies the returned manifest's exact branch and data cursor.
+    pub fn restore_native<S: DeserializeOwned>(
+        mut self,
+        path: &Path,
+    ) -> Result<(Self, S, Manifest), PosttrainError> {
+        let (student, state, manifest) = FullTrainer::restore_stage(
+            path,
+            self.student.model,
+            self.student.config,
+            Stage::Distillation,
+        )?;
+        self.student = student;
+        Ok((self, state, manifest))
+    }
+
+    /// Score both frozen models over the same held-out targets. The two
+    /// natural-text NLL sums are in `[student, teacher]` order and exclude the
+    /// internal turn terminators; divide by the exact target bytes for BPB.
+    pub fn evaluate(
+        &self,
+        batch: &ResponseBatch,
+        terminators: [u16; 2],
+    ) -> Result<(DistillMetrics, [f64; 2]), PosttrainError> {
+        let policy = self.student.model.valid();
+        let (student, teacher) = self.logits(&policy, batch)?;
+        let device = policy.device();
+        let targets = batch.targets.clone().to_device(&device);
+        let natural = terminators
+            .into_iter()
+            .fold(batch.mask.clone().to_device(&device), |mask, id| {
+                mask.bool_and(targets.clone().equal_elem(i32::from(id)).bool_not())
+            });
+        let student_text = masked_cross_entropy(student.clone(), targets.clone(), natural.clone())?;
+        let teacher_text =
+            masked_cross_entropy(teacher.clone().to_device(&device), targets, natural)?;
+        let nll = read_metrics([student_text.sum_nll, teacher_text.sum_nll])?;
+        let (metrics, _) = self.objective(batch, student, teacher)?;
+        Ok((metrics, nll))
+    }
+
     /// Apply one scheduled student update. The teacher never builds a graph.
     pub fn step(
         &mut self,
         batch: &ResponseBatch,
         rate: f64,
     ) -> Result<(DistillMetrics, UpdateStats), PosttrainError> {
-        let device = self.student.model.device();
-        let teacher_device = self.teacher.device();
+        let (student, teacher) = self.logits(&self.student.model, batch)?;
+        let (metrics, mixed) = self.objective(batch, student, teacher)?;
+        let update = self.student.step(mixed, batch.valid, rate)?;
+        Ok((metrics, update))
+    }
+
+    fn logits(
+        &self,
+        policy: &Model,
+        batch: &ResponseBatch,
+    ) -> Result<(Tensor<3>, Tensor<3>), PosttrainError> {
         let teacher = self
             .teacher
-            .forward(batch.forward_on(&teacher_device, self.config.teacher_loop_count))?
+            .forward(batch.forward_on(&self.teacher.device(), self.config.teacher_loop_count))?
             .logits;
-        let student = self
-            .student
-            .model
-            .forward(batch.forward_on(&device, self.student.config.loop_count))?
+        let student = policy
+            .forward(batch.forward_on(&policy.device(), self.student.config.loop_count))?
             .logits;
+        Ok((student, teacher))
+    }
+
+    fn objective(
+        &self,
+        batch: &ResponseBatch,
+        student: Tensor<3>,
+        teacher: Tensor<3>,
+    ) -> Result<(DistillMetrics, Tensor<1>), PosttrainError> {
+        let device = student.device();
         let student_nll = ce(student.clone(), batch)?;
         let teacher_nll = ce(teacher.clone(), batch)?;
         let kl = distillation(
@@ -479,8 +573,7 @@ impl DistillTrainer {
             teacher_nll,
             response_tokens: batch.valid,
         };
-        let update = self.student.step(mixed, batch.valid, rate)?;
-        Ok((metrics, update))
+        Ok((metrics, mixed))
     }
 }
 

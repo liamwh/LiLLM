@@ -7,6 +7,7 @@ pub use reward::{
     story_prompt_fixture,
 };
 
+use std::path::Path;
 use std::time::Instant;
 
 use burn::module::Module;
@@ -18,8 +19,9 @@ use lillm_data::dataset::Split;
 use lillm_data::tokenizer::{BpeTokenizer, ChatTemplate};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::checkpoint::{Manifest, Stage};
 use crate::optim::UpdateStats;
 
 use super::data::{BatchLayout, ResponseBatch, ResponseExample, encode_prompt};
@@ -58,7 +60,8 @@ impl Default for GrpoConfig {
 }
 
 impl GrpoConfig {
-    fn validate(self) -> Result<(), PosttrainError> {
+    /// Validate the bounded rollout recipe without constructing a decoder.
+    pub fn validate(self) -> Result<(), PosttrainError> {
         if !(2..=32).contains(&self.group_size)
             || !(1..=256).contains(&self.max_new_tokens)
             || !(1..=8).contains(&self.rollout_epochs)
@@ -72,6 +75,32 @@ impl GrpoConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Validate a fixture prompt and return the exact chat prefix that sampling sees.
+    pub fn checked_prefix(
+        self,
+        tokenizer: &BpeTokenizer,
+        prompt: &StoryPrompt,
+        context: usize,
+    ) -> Result<Vec<u16>, PosttrainError> {
+        self.validate()?;
+        if prompt.id.trim().is_empty() {
+            return Err(PosttrainError::Data("empty GRPO prompt ID"));
+        }
+        prompt.reward.validate()?;
+        let template = ChatTemplate::for_profile(tokenizer.profile());
+        let prefix = encode_prompt(tokenizer, template, &prompt.prompt)?;
+        if prefix
+            .len()
+            .checked_add(self.max_new_tokens - 1)
+            .is_none_or(|n| n > context || n > i32::MAX as usize)
+        {
+            return Err(PosttrainError::Data(
+                "prompt and maximum rollout length exceed model context",
+            ));
+        }
+        Ok(prefix)
     }
 }
 
@@ -200,6 +229,20 @@ impl GrpoTrainer {
         })
     }
 
+    /// Restore at a completed rollout boundary using the original SFT reference.
+    /// No sampled action can be replayed as a gradient from a checkpoint.
+    /// The caller verifies the returned manifest's branch, seed and next rollout.
+    pub fn restore_native<S: DeserializeOwned>(
+        mut self,
+        path: &Path,
+    ) -> Result<(Self, S, Manifest), PosttrainError> {
+        let (policy, state, manifest) =
+            FullTrainer::restore_stage(path, self.policy.model, self.policy.config, Stage::Grpo)?;
+        self.policy = policy;
+        self.completed = manifest.metadata.step;
+        Ok((self, state, manifest))
+    }
+
     /// Current policy weights and optimiser state for publication.
     #[must_use]
     pub fn policy(&self) -> &FullTrainer {
@@ -217,27 +260,15 @@ impl GrpoTrainer {
         seed: u64,
     ) -> Result<PendingRollout<'a>, PosttrainError> {
         let start = Instant::now();
-        if prompt.id.trim().is_empty() {
-            return Err(PosttrainError::Data("empty GRPO prompt ID"));
-        }
-        prompt.reward.validate()?;
-        let template = ChatTemplate::for_profile(tokenizer.profile());
-        let prefix = encode_prompt(tokenizer, template, &prompt.prompt)?;
         let shape = self.policy.model.config().shape();
         if tokenizer.vocab_size() != shape.vocab_size {
             return Err(PosttrainError::Data(
                 "rollout tokenizer differs from the policy vocabulary",
             ));
         }
-        if prefix
-            .len()
-            .checked_add(self.config.max_new_tokens - 1)
-            .is_none_or(|n| n > shape.context_length || n > i32::MAX as usize)
-        {
-            return Err(PosttrainError::Data(
-                "prompt and maximum rollout length exceed model context",
-            ));
-        }
+        let prefix = self
+            .config
+            .checked_prefix(tokenizer, prompt, shape.context_length)?;
         let layout = BatchLayout {
             pad: tokenizer.pad_id(),
             vocab: shape.vocab_size,

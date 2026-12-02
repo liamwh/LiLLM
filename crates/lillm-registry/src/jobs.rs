@@ -11,6 +11,7 @@ use sqlx::{Row, types::Json};
 use uuid::Uuid;
 
 use crate::db::{Column, text_enum, timestamp_text};
+use crate::specs::{JobEnvelope, JobSpec};
 use crate::workers::heartbeat_worker;
 use crate::{Db, Page, RegistryError, Watchdog, WorkerIdentity, WorkerLiveness};
 
@@ -51,10 +52,25 @@ text_enum! {
         Quantise => "quantise",
         /// Inspect a model or artefact.
         Inspect => "inspect",
+        /// Fit sparse statistical counts on the CPU.
+        StatisticalFit => "statistical_fit",
+        /// Evaluate published statistical counts on the CPU.
+        StatisticalEvaluate => "statistical_evaluate",
+        /// Generate a continuation from statistical counts on the CPU.
+        StatisticalGenerate => "statistical_generate",
     }
 }
 
 impl JobKind {
+    /// Whether this kind belongs to the CPU-only statistical baseline.
+    #[must_use]
+    pub const fn is_statistical(self) -> bool {
+        matches!(
+            self,
+            Self::StatisticalFit | Self::StatisticalEvaluate | Self::StatisticalGenerate
+        )
+    }
+
     fn is_training(self) -> bool {
         matches!(
             self,
@@ -355,6 +371,7 @@ impl<'db> JobQueue<'db> {
 
         check_primary_submission(&mut tx, &job).await?;
         check_export_submission(&mut tx, &job).await?;
+        check_statistical_submission(&mut tx, &job).await?;
 
         let id = Uuid::now_v7();
         let now = timestamp_text(Timestamp::now());
@@ -836,7 +853,6 @@ async fn check_primary_submission(
             value
                 .as_str()
                 .and_then(|id| Uuid::parse_str(id).ok())
-                .filter(|_| matches!(job.kind, JobKind::Pretrain | JobKind::Sft | JobKind::Lora))
                 .ok_or(RegistryError::RunNotAdmissible(run_id))?,
         ),
     };
@@ -890,6 +906,40 @@ async fn check_export_submission(
         .await?;
         if exists {
             return Err(RegistryError::ExportJobConflict(id));
+        }
+    }
+    Ok(())
+}
+
+async fn check_statistical_submission(
+    conn: &mut SqliteConnection,
+    job: &NewJob,
+) -> Result<(), RegistryError> {
+    if !job.kind.is_statistical() {
+        return Ok(());
+    }
+    let envelope =
+        JobEnvelope::deserialize(&job.payload).map_err(|_| RegistryError::InvalidStatisticalJob)?;
+    if job.run_id.is_some()
+        || job.kind.as_str() != envelope.spec.kind_name()
+        || envelope.validate().is_err()
+    {
+        return Err(RegistryError::InvalidStatisticalJob);
+    }
+    if let JobSpec::StatisticalFit { model_id, .. } = envelope.spec {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM statistical_models WHERE id = ?1)
+                 OR EXISTS(SELECT 1 FROM jobs
+                     WHERE kind = 'statistical_fit' AND json_type(payload, '$.model_id') = 'text'
+                       AND status NOT IN ('completed', 'failed', 'cancelled', 'budget_stopped')
+                       AND lower(replace(json_extract(payload, '$.model_id'), '-', '')) =
+                           replace(?1, '-', ''))",
+        )
+        .bind(model_id.encode())
+        .fetch_one(conn)
+        .await?;
+        if owned {
+            return Err(RegistryError::StatisticalFitConflict(model_id));
         }
     }
     Ok(())

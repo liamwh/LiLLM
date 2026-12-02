@@ -358,6 +358,12 @@ pub struct PreferenceBatch {
 }
 
 impl PreferenceBatch {
+    /// Chosen responses on the same mask used by the preference objective.
+    #[must_use]
+    pub const fn chosen(&self) -> &ResponseBatch {
+        &self.chosen
+    }
+
     /// Check pair alignment before moving the two batches to the device.
     pub fn new(
         chosen: &[ResponseExample],

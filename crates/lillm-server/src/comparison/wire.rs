@@ -54,6 +54,9 @@ pub struct ComparisonReport {
     /// Baseline and candidate, in that order.
     sources: [RunEvidence; 2],
     axes: [Axis; 5],
+    /// Present only for adaptation. The axes above then use branch-incremental resources.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adaptation: Option<AdaptationEvidence>,
 }
 
 impl ComparisonReport {
@@ -64,8 +67,101 @@ impl ComparisonReport {
             observed_overlap_bpb: result.observed_overlap_bpb,
             sources,
             axes: result.axes.map(Axis::from),
+            adaptation: None,
         }
     }
+
+    pub(super) fn with_adaptation(
+        mut self,
+        evidence: AdaptationEvidence,
+        already_sufficient: bool,
+    ) -> Self {
+        if already_sufficient {
+            for axis in &mut self.axes {
+                axis.baseline = Crossing::Unavailable {
+                    reason: Unavailable::AlreadySufficientAtSharedStart,
+                };
+                axis.candidate = Crossing::Unavailable {
+                    reason: Unavailable::AlreadySufficientAtSharedStart,
+                };
+                axis.efficiency_gain = None;
+                axis.savings_fraction = None;
+                axis.ratio_reason = None;
+            }
+        }
+        self.adaptation = Some(evidence);
+        self
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(super) struct AdaptationEvidence {
+    pub shared_start: SharedStart,
+    /// Original-text held-out validation only, in baseline/candidate order.
+    pub retention_validation: [RetentionTrajectory; 2],
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(super) struct SharedStart {
+    pub run_id: Uuid,
+    pub checkpoint_id: Uuid,
+    pub checkpoint_manifest_sha256: String,
+    /// Shared upstream work is not zero and is not included in the incremental axes.
+    pub resources: SharedResources,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum SharedResources {
+    Unavailable { reason: SharedResourceReason },
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SharedResourceReason {
+    NoComparableCheckpointCut,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Objective {
+    Dpo,
+    Grpo,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(super) struct RetentionTrajectory {
+    pub objective: Objective,
+    pub validation_data_sha256: String,
+    pub loop_count: Option<u32>,
+    pub outcome: RetentionOutcome,
+    pub observations: Vec<RetentionObservation>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum RetentionOutcome {
+    Sufficient { first_observed: EvaluationId },
+    Censored { last_observed: EvaluationId },
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(super) struct RetentionObservation {
+    pub evaluation: EvaluationId,
+    pub checkpoint_id: Uuid,
+    pub optimizer_step: u64,
+    pub weights: RetentionWeights,
+    pub event_sha256: String,
+    pub bpb: f64,
+    pub text_sum_nll: f64,
+    pub raw_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RetentionWeights {
+    Unchanged,
+    Trained,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -104,13 +200,7 @@ impl BoundEvidence {
     }
 
     pub(super) fn energy_policy(self) -> Sha256Digest {
-        Sha256Digest::of(
-            format!(
-                "supervised_conservative_whole_host_joules_v1:{}",
-                self.watts_milli
-            )
-            .as_bytes(),
-        )
+        bound_energy_policy(self.watts_milli)
     }
 
     pub(super) fn cost_policy(self) -> Sha256Digest {
@@ -122,6 +212,12 @@ impl BoundEvidence {
             .as_bytes(),
         )
     }
+}
+
+pub(super) fn bound_energy_policy(watts_milli: u64) -> Sha256Digest {
+    Sha256Digest::of(
+        format!("supervised_conservative_whole_host_joules_v1:{watts_milli}").as_bytes(),
+    )
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -166,6 +262,7 @@ impl From<matched_quality::Resource> for Resource {
 #[serde(rename_all = "snake_case")]
 enum Unavailable {
     IncompatibleEvaluation,
+    AlreadySufficientAtSharedStart,
     IncompatibleResource,
     NoEvaluation,
     ThresholdNotReached,
@@ -194,7 +291,7 @@ impl From<matched_quality::Unavailable> for Unavailable {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
-struct EvaluationId {
+pub(super) struct EvaluationId {
     attempt_id: Uuid,
     sequence: u64,
 }

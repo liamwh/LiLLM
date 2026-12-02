@@ -102,6 +102,7 @@ enum Kind {
     Lifecycle,
     TrainStep,
     TrainAggregate,
+    Stress,
     Validation,
     Sample,
     GradientSummary,

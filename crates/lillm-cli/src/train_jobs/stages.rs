@@ -1,33 +1,30 @@
 mod branch;
+mod engine;
 mod recipe;
 mod state;
 
 use std::path::Path;
 use std::time::Instant;
 
-use burn::module::Module;
 use burn::prelude::Device;
-use lillm_core::model::Model;
+use lillm_core::units::OptimizerStep;
 use lillm_registry::JobKind;
 use lillm_registry::specs::DeviceSelection;
 use lillm_telemetry::events::{
-    EventKind, GroupValue, LifecyclePayload, Lineage as EventLineage, PostTrainMetricsPayload,
+    EventKind, LifecyclePayload, Lineage as EventLineage, RetentionPhase,
 };
-use lillm_train::checkpoint::{
-    self, CheckpointKind, Lineage, Manifest, Metadata, PendingCheckpoint,
-};
-use lillm_train::config::{Precision, Sha256Digest};
-use lillm_train::posttrain::data::ResponseBatch;
-use lillm_train::posttrain::{FullTrainer, LoraTrainer, SftStep, sft_objective};
+use lillm_train::checkpoint::{self, CheckpointKind, Lineage, Metadata};
+use lillm_train::config::Precision;
 use lillm_train::pretrain::StopReason;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
 pub(crate) use self::branch::create_stage_run;
-use self::branch::{Branch, Source};
+use self::branch::{Branch, Sources};
+use self::engine::{EvaluationCut, Trainer, Work};
 use self::recipe::Recipe;
-use self::state::{HeldOut, State};
+use self::state::State;
 use super::inputs::{self, RegisteredCheckpoint};
 use super::reporting::Attempt;
 use super::{Result, invalid};
@@ -47,7 +44,7 @@ pub(super) fn run_stage(
 ) -> Result<()> {
     attempt.check_scope(Some(run_id))?;
     let recipe = Recipe::parse(text, kind, device)?;
-    let (run, source, resume) = attempt.reactor.block_on(async {
+    let (run, sources, resume) = attempt.reactor.block_on(async {
         let registry = attempt.registry();
         let home = attempt.ctx.home();
         let run = inputs::get_run(&registry, run_id).await?;
@@ -60,19 +57,33 @@ pub(super) fn run_stage(
         let checkpoint_id = run
             .base_checkpoint_id
             .ok_or_else(|| invalid("stage run has no base checkpoint"))?;
-        let source = Source::lookup(home, &registry, checkpoint_id).await?;
+        let sources = Sources::lookup(home, &registry, checkpoint_id, &recipe).await?;
         let resume = match resume_id {
             Some(id) => Some(RegisteredCheckpoint::lookup(home, &registry, id).await?),
             None => None,
         };
-        Ok::<_, super::Error>((run, source, resume))
+        Ok::<_, super::Error>((run, sources, resume))
     })?;
     let started = Instant::now();
     attempt.permit()?;
     let device = Device::flex();
     let (base, manifest) =
-        checkpoint::load_model(&source.checkpoint.path, &device.clone().autodiff())?;
-    let (branch, examples) = source.bind(&manifest, &recipe)?;
+        checkpoint::load_model(&sources.base.checkpoint.path, &device.clone().autodiff())?;
+    let teacher = sources
+        .teacher
+        .as_ref()
+        .map(|source| -> Result<_> {
+            attempt.permit()?;
+            Ok(checkpoint::load_model(&source.checkpoint.path, &device)?)
+        })
+        .transpose()?;
+    let (branch, examples) = sources.bind(
+        &manifest,
+        teacher.as_ref().map(|(_, manifest)| manifest),
+        &recipe,
+    )?;
+    let teacher = teacher.map(|(model, _)| model);
+    let source = &sources.base;
     inputs::match_run(&run, kind, base.config(), recipe.seed(source.run.seed))?;
     if run.parent_run_id != Some(branch.parent.run_id)
         || run.dataset_id != source.run.dataset_id
@@ -84,7 +95,7 @@ pub(super) fn run_stage(
         ));
     }
     let batches = examples.batches(&device)?;
-    batches.target_count(recipe.limit())?;
+    batches.train.target_count(recipe.limit())?;
     let lineage = Lineage {
         run_id,
         job_id: attempt.ctx.job_id(),
@@ -99,17 +110,15 @@ pub(super) fn run_stage(
     lifecycle.lineage = Some(EventLineage {
         parent_run_id: branch.parent.run_id,
         checkpoint_id: branch.parent.checkpoint_id,
-        stage: JobKind::Pretrain.as_str().into(),
+        stage: branch::kind(manifest.metadata.stage).as_str().into(),
     });
     lifecycle.provenance = Some(serde_json::to_value(&branch)?);
     attempt.event(EventKind::Lifecycle, &lifecycle)?;
 
-    let optimisation = recipe.optimisation;
-    let depth = optimisation.loop_count;
-    let (mut trainer, mut state) = if let Some(resume) = &resume {
+    let (mut trainer, mut state, initial_retention) = if let Some(resume) = &resume {
         attempt.permit()?;
         let (trainer, state, manifest) =
-            Trainer::restore(&recipe, base, branch.base_manifest, &resume.path)?;
+            Trainer::restore(&recipe, base, teacher, &branch, &resume.path)?;
         resume.check(&manifest)?;
         let meta = &manifest.metadata;
         if meta.stage != recipe.stage()
@@ -125,18 +134,34 @@ pub(super) fn run_stage(
         }
         state.validate(&batches, &recipe, meta.step)?;
         state::report_resume(attempt, resume)?;
-        (trainer, state)
+        (trainer, state, None)
     } else {
-        let unchanged = {
-            let frozen = base.valid();
-            HeldOut::score(attempt, &batches, |batch| {
-                sft_objective(&frozen, batch, depth)
-            })?
+        let lora_control = if recipe.lora.is_some() {
+            Some(engine::score_base(
+                attempt,
+                &batches,
+                &base,
+                recipe.optimisation.loop_count,
+            )?)
+        } else {
+            None
         };
-        (
-            Trainer::new(&recipe, base, branch.base_manifest)?,
-            State::start(unchanged),
-        )
+        let mut trainer = Trainer::new(&recipe, base, teacher, &branch)?;
+        let (unchanged, retention) = match lora_control {
+            Some(control) => (control, None),
+            None => trainer.evaluate(
+                attempt,
+                &batches,
+                &recipe,
+                &sources,
+                &branch,
+                EvaluationCut {
+                    step: OptimizerStep::ZERO,
+                    phase: RetentionPhase::Unchanged,
+                },
+            )?,
+        };
+        (trainer, State::start(unchanged, &recipe), retention)
     };
     let (trainable, total) = trainer.counts()?;
     let checkpoint = |trainer: &Trainer, state: &State, root: &Path, kind| {
@@ -154,72 +179,84 @@ pub(super) fn run_stage(
     };
     let mut head = resume_id;
     if head.is_none() {
-        state::record(attempt, &branch, &mut head, &root, |root| {
-            checkpoint(&trainer, &state, root, CheckpointKind::Initial)
-        })?;
+        state::record(
+            attempt,
+            &branch,
+            &mut head,
+            &root,
+            initial_retention,
+            |root| checkpoint(&trainer, &state, root, CheckpointKind::Initial),
+        )?;
     }
 
-    while state.step < recipe.limit() {
-        attempt.permit()?;
-        let rate = recipe.schedule.at(state.step)?.multiplier;
-        let report = trainer.step(&batches.train[state.next_example], rate)?;
-        state.commit_update(&batches, &report)?;
-        attempt.event(
-            EventKind::PostTrainMetrics,
-            &PostTrainMetricsPayload {
-                method: kind.as_str().into(),
-                optimizer_step: state.step.get(),
-                metrics: [
-                    ("response_ce_nats", report.loss),
-                    ("response_tokens", report.response_tokens as f64),
-                    ("grad_norm", report.update.gradients.norm_before_clip),
-                    ("clip_factor", report.update.gradients.clip_factor),
-                    ("update_l2", report.update.update_l2),
-                    ("update_rms", report.update.update_rms),
-                    ("lr_multiplier", rate),
-                ]
-                .into_iter()
-                .map(|(name, value)| GroupValue {
-                    group: name.into(),
-                    value,
-                })
-                .collect(),
+    let stop = |state: &State| {
+        if state.step >= recipe.limit() {
+            Some(StopReason::StepLimit)
+        } else if recipe
+            .rollout_limit()
+            .is_some_and(|limit| state.cadence() >= limit.get())
+        {
+            Some(StopReason::DataExhausted)
+        } else {
+            None
+        }
+    };
+    let stop_reason = loop {
+        if let Some(reason) = stop(&state) {
+            break reason;
+        }
+        trainer.update(
+            &mut Work {
+                attempt,
+                recipe: &recipe,
+                batches: &batches,
+                tokenizer: &sources.tokenizer().model,
+                kind,
             },
+            &mut state,
         )?;
-        if state.step < recipe.limit()
+        // A GRPO group is the publication unit. If interrupted mid-group,
+        // its actions and all its epochs replay from the previous checkpoint.
+        if stop(&state).is_none()
             && recipe
                 .checkpoint_every
-                .is_some_and(|every| state.step.get().is_multiple_of(every.get()))
+                .is_some_and(|every| state.cadence().is_multiple_of(every.get()))
         {
-            state::record(attempt, &branch, &mut head, &root, |root| {
+            state::record(attempt, &branch, &mut head, &root, None, |root| {
                 checkpoint(&trainer, &state, root, CheckpointKind::Periodic)
             })?;
         }
-    }
-
-    let trained = match &trainer {
-        Trainer::Full(trainer) => {
-            let model = trainer.model().valid();
-            HeldOut::score(attempt, &batches, |batch| {
-                sft_objective(&model, batch, depth)
-            })?
-        }
-        Trainer::Lora(trainer) => {
-            HeldOut::score(attempt, &batches, |batch| trainer.response_objective(batch))?
-        }
     };
-    let checkpoint_id = state::record(attempt, &branch, &mut head, &root, |root| {
-        checkpoint(
-            &trainer,
-            &state,
-            root,
-            CheckpointKind::Terminal {
-                reason: StopReason::StepLimit,
-            },
-        )
-    })?;
-    attempt.summary(json!({
-        "stop_reason": StopReason::StepLimit,
+    let (trained, final_retention) = trainer.evaluate(
+        attempt,
+        &batches,
+        &recipe,
+        &sources,
+        &branch,
+        EvaluationCut {
+            step: state.step,
+            phase: RetentionPhase::Trained,
+        },
+    )?;
+    let checkpoint_id = state::record(
+        attempt,
+        &branch,
+        &mut head,
+        &root,
+        final_retention,
+        |root| {
+            checkpoint(
+                &trainer,
+                &state,
+                root,
+                CheckpointKind::Terminal {
+                    reason: stop_reason,
+                },
+            )
+        },
+    )?;
+    let mut summary = json!({
+        "stop_reason": stop_reason,
         "checkpoint_id": checkpoint_id,
         "branch": branch,
         "optimizer_steps": state.step,
@@ -231,7 +268,12 @@ pub(super) fn run_stage(
         "elapsed_ms_this_attempt": u64::try_from(started.elapsed().as_millis())?,
         "peak_process_rss_bytes": peak_process_rss(),
         "accounting_job_id": attempt.ctx.job_id(),
-    }))
+    });
+    if let Some(rollouts) = state.rollouts {
+        summary["rollouts"] = serde_json::to_value(rollouts)?;
+        summary["rollout_limit_reached"] = json!(stop_reason == StopReason::DataExhausted);
+    }
+    attempt.summary(summary)
 }
 
 fn peak_process_rss() -> Option<u64> {
@@ -244,77 +286,4 @@ fn peak_process_rss() -> Option<u64> {
         .parse::<u64>()
         .ok()?;
     kib.checked_mul(1024)
-}
-
-enum Trainer {
-    Full(FullTrainer),
-    Lora(LoraTrainer),
-}
-
-impl Trainer {
-    fn new(recipe: &Recipe, base: Model, digest: Sha256Digest) -> Result<Self> {
-        Ok(match &recipe.lora {
-            None => Self::Full(FullTrainer::new(base, recipe.optimisation)?),
-            Some(config) => Self::Lora(LoraTrainer::new(
-                base,
-                digest,
-                config.clone(),
-                recipe.optimisation,
-            )?),
-        })
-    }
-
-    fn restore(
-        recipe: &Recipe,
-        base: Model,
-        digest: Sha256Digest,
-        path: &Path,
-    ) -> Result<(Self, State, Manifest)> {
-        Ok(match &recipe.lora {
-            None => {
-                let (trainer, state, manifest) =
-                    FullTrainer::restore_native(path, base, recipe.optimisation)?;
-                (Self::Full(trainer), state, manifest)
-            }
-            Some(config) => {
-                let trainer = LoraTrainer::new(base, digest, config.clone(), recipe.optimisation)?;
-                let (trainer, state, manifest) = trainer.restore_native(path)?;
-                (Self::Lora(trainer), state, manifest)
-            }
-        })
-    }
-
-    fn counts(&self) -> Result<(u64, u64)> {
-        Ok(match self {
-            Self::Full(trainer) => {
-                let total =
-                    lillm_core::registry::count_unique_parameters(trainer.model().config())?.get();
-                (total, total)
-            }
-            Self::Lora(trainer) => {
-                let (trainable, total) = trainer.counts()?;
-                (trainable.get(), total.get())
-            }
-        })
-    }
-
-    fn step(&mut self, batch: &ResponseBatch, rate: f64) -> Result<SftStep> {
-        Ok(match self {
-            Self::Full(trainer) => trainer.sft_step(batch, rate)?,
-            Self::Lora(trainer) => trainer.step(batch, rate)?,
-        })
-    }
-
-    fn stage(&self, root: &Path, metadata: Metadata, state: &State) -> Result<PendingCheckpoint> {
-        Ok(match self {
-            Self::Full(trainer) => checkpoint::stage_model(
-                root,
-                metadata,
-                trainer.model(),
-                trainer.optimizer(),
-                state,
-            )?,
-            Self::Lora(trainer) => trainer.stage_checkpoint(root, metadata, state)?,
-        })
-    }
 }

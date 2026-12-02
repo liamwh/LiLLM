@@ -27,6 +27,10 @@ use super::process::{
 };
 use super::{WorkerConfig, WorkerError, WorkerTiming};
 
+fn seals_validation(kind: JobKind) -> bool {
+    matches!(kind, JobKind::Pretrain | JobKind::Dpo | JobKind::Grpo)
+}
+
 /// Own the project worker lifecycle until shutdown. Only a configured child
 /// can compute, after a durable claim and an approved electricity reservation.
 /// No approval, unavailable measurements or unresolved accounting keeps jobs
@@ -344,7 +348,7 @@ async fn run_attempt(
     };
     match result {
         Ok((end, status, active)) => {
-            if job.kind == JobKind::Pretrain
+            if seals_validation(job.kind)
                 && let Err(error) = trial.record_attempt_time(a.id, active).await
             {
                 tracing::error!(%error, "could not seal the attempt's active duration");
@@ -546,7 +550,7 @@ impl Attempt<'_> {
                         step_deadline = None;
                         sealed = false;
                     }
-                    Ok(VALIDATION) if step_deadline.is_some() && self.claim.record.kind == JobKind::Pretrain => {
+                    Ok(VALIDATION) if step_deadline.is_some() && seals_validation(self.claim.record.kind) => {
                         let deadline = step_deadline.ok_or(WorkerError::Protocol("validation without permit"))?
                             .min(work_deadline)
                             .min(Instant::now() + self.timing.poll);

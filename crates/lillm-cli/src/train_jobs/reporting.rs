@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use lillm_data::batching::Exposure;
@@ -7,17 +7,21 @@ use lillm_registry::{CheckpointRecord, Db, Registry, RunRecord};
 use lillm_telemetry::events::{
     ByteCoveragePolicy, CheckpointPayload, ConvergenceState, EvaluationTrainingProgress, EventKind,
     ExposureBucket, GroupValue, IterationDelta, LifecyclePayload, MfuUnavailableReason,
-    RawEvaluationCoverage, RecurrenceDiagnosticsPayload, StreamId, StreamKind, TrainStepPayload,
-    TrainingExposure, ValidationPayload,
+    RawEvaluationCoverage, RecurrenceDiagnosticsPayload, StreamId, StreamKind, StressPayload,
+    StressStatus, TrainStepPayload, TrainingExposure, ValidationPayload,
 };
 use lillm_telemetry::jsonl::{EventClock, JsonlLog};
 use lillm_train::checkpoint::{self, Published};
-use lillm_train::efficiency::{self, ComputeMode, Mfu, MfuUnavailable};
+use lillm_train::efficiency::{
+    self, CheckpointWallTime, ComputeMode, Mfu, MfuUnavailable, TrainingWallTime,
+};
 use lillm_train::evaluation::EvaluationReport;
 use lillm_train::optim::Group;
 use lillm_train::pretrain::{Control, Event, Hooks, Operation, Progress, StepReport, StopReason};
+use lillm_train::screening::CommittedTraining;
+use lillm_train::stress::{StressReport, StressStatus as TrainStressStatus};
 use lillm_train::worker::{ChildContext, WorkerError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -48,7 +52,10 @@ pub(super) struct Attempt {
     first: bool,
     head: Option<Uuid>,
     run: Option<Uuid>,
-    checkpoint_started: Option<Instant>,
+    setup_started: Option<(Instant, Duration)>,
+    startup_recovery_ns: u64,
+    checkpoint_ns: u64,
+    checkpoint_started: Option<(Instant, CommittedTraining, TrainingWallTime)>,
     latest_metrics: Option<TrainStepPayload>,
 }
 
@@ -72,6 +79,9 @@ impl Attempt {
             first: true,
             head: None,
             run: None,
+            setup_started: None,
+            startup_recovery_ns: 0,
+            checkpoint_ns: 0,
             checkpoint_started: None,
             latest_metrics: None,
         };
@@ -86,6 +96,27 @@ impl Attempt {
     pub(super) fn begin_publication(&mut self, run: &RunRecord) {
         self.run = Some(run.id);
         self.head = run.last_checkpoint_id;
+    }
+
+    pub(super) fn start_pretrain_setup(&mut self) {
+        self.setup_started = Some((Instant::now(), Duration::ZERO));
+    }
+
+    pub(super) fn finish_pretrain_setup(&mut self, previous_metrics: Option<&Value>) -> Result<()> {
+        let (started, permit_wait) = self
+            .setup_started
+            .take()
+            .ok_or_else(|| invalid("pretraining setup lacked a timing boundary"))?;
+        let previous = previous_metrics
+            .and_then(|metrics| metrics.get("goodput_timing"))
+            .map(CheckpointWallTime::deserialize)
+            .transpose()?;
+        self.startup_recovery_ns = with_elapsed(
+            previous.map_or(0, |time| time.startup_recovery_ns),
+            started.elapsed() - permit_wait,
+        )?;
+        self.checkpoint_ns = previous.map_or(0, |time| time.checkpoint_ns);
+        Ok(())
     }
 
     pub(super) fn registry(&self) -> Registry<'_> {
@@ -118,6 +149,51 @@ impl Attempt {
         Ok(())
     }
 
+    pub(super) fn record_stress(&mut self, report: &StressReport) -> Result<()> {
+        self.event(
+            EventKind::Stress,
+            &StressPayload {
+                attempted_step: report.attempted_step.get(),
+                status: match report.status {
+                    TrainStressStatus::Committed => StressStatus::Committed,
+                    TrainStressStatus::NonfiniteLossOrLogits => StressStatus::NonfiniteLossOrLogits,
+                    TrainStressStatus::NonfiniteGradientOrUpdate => {
+                        StressStatus::NonfiniteGradientOrUpdate
+                    }
+                    TrainStressStatus::AveragingFailed => StressStatus::AveragingFailed,
+                    TrainStressStatus::InvalidActivationDiagnostics => {
+                        StressStatus::InvalidActivationDiagnostics
+                    }
+                },
+                lr_multiplier: report.lr_multiplier,
+                loss_nats: report.loss,
+                loss_reference_samples: report.loss_reference_samples,
+                loss_median_nats: report.loss_median,
+                loss_spike: report.loss_spike,
+                loss_spikes: report.loss_spikes,
+                gradient_norm: report.gradient_norm,
+                gradient_samples: report.gradient_samples,
+                gradient_clipped: report.gradient_clipped,
+                gradient_p50: report.gradient_p50,
+                gradient_p95: report.gradient_p95,
+                max_abs_activation: report.max_abs_activation,
+                max_abs_logit: report.max_abs_logit,
+                gate_samples: report.gate_samples,
+                gate_saturated: report.gate_saturated,
+                gate_saturation_fraction: report.gate_saturation_fraction,
+            },
+        )
+    }
+
+    pub(super) fn seal_validation(&mut self, payload: &ValidationPayload) -> Result<u64> {
+        let (event, digest) =
+            self.metrics
+                .append_durable_with_digest(EventKind::Validation, payload, &self.clock)?;
+        self.ctx
+            .record_validation_boundary(payload.optimizer_step, event.sequence, digest)?;
+        Ok(event.sequence)
+    }
+
     pub(super) fn authorize_work(&mut self) -> Result<Control> {
         if self.ctx.cancellation_token().is_cancelled() {
             return Ok(Control::Stop(StopReason::Cancelled));
@@ -125,7 +201,13 @@ impl Attempt {
         if std::mem::take(&mut self.first) {
             return Ok(Control::Continue);
         }
-        match self.ctx.authorize_step() {
+        let started = self.setup_started.as_ref().map(|_| Instant::now());
+        let authorized = self.ctx.authorize_step();
+        if let Some(((_, total), started)) = self.setup_started.as_mut().zip(started) {
+            // Only setup work belongs in startup/recovery; grants are gaps.
+            *total += started.elapsed();
+        }
+        match authorized {
             Ok(()) => Ok(Control::Continue),
             // STOP may mean cancellation or budget denial. Only the supervisor
             // knows which and it owns the durable terminal state.
@@ -163,6 +245,16 @@ impl Attempt {
                 "published checkpoint failed independent verification",
             ));
         }
+        let (started, committed_training, training) = self
+            .checkpoint_started
+            .take()
+            .ok_or_else(|| invalid("checkpoint publication lacked a timing boundary"))?;
+        let bytes = checkpoint_bytes(&published.path, &published.manifest)?;
+        let timing = CheckpointWallTime {
+            training,
+            startup_recovery_ns: self.startup_recovery_ns,
+            checkpoint_ns: with_elapsed(self.checkpoint_ns, started.elapsed())?,
+        };
         let record = CheckpointRecord {
             id: published.manifest.checkpoint_id,
             run_id: meta.lineage.run_id,
@@ -171,8 +263,10 @@ impl Attempt {
             optimizer_step: meta.step.get(),
             kind: checkpoint_kind(meta.kind).into(),
             path_digest: digest.to_string(),
-            bytes: checkpoint_bytes(&published.path, &published.manifest)?,
-            metrics_json: json!({"metrics_sequence": self.metrics_sequence(), "latest_train_step": &self.latest_metrics}),
+            bytes,
+            metrics_json: json!({"metrics_sequence": self.metrics_sequence(),
+                "latest_train_step": &self.latest_metrics,
+                "committed_training": committed_training, "goodput_timing": timing}),
             parent_checkpoint_id: self.head,
             created_at: Timestamp::now(),
             verified: true,
@@ -187,10 +281,7 @@ impl Attempt {
             ));
         }
         self.head = Some(record.id);
-        let started = self
-            .checkpoint_started
-            .take()
-            .ok_or_else(|| invalid("checkpoint publication lacked a timing boundary"))?;
+        self.checkpoint_ns = timing.checkpoint_ns;
         self.event(
             EventKind::Checkpoint,
             &CheckpointPayload {
@@ -221,10 +312,14 @@ impl Attempt {
 }
 
 impl Hooks for Attempt {
-    fn authorize(&mut self, operation: Operation, _: &Progress) -> Result<Control> {
+    fn authorize(&mut self, operation: Operation, progress: &Progress) -> Result<Control> {
         let permit = self.authorize_work()?;
         if permit == Control::Continue && matches!(operation, Operation::Checkpoint(_)) {
-            self.checkpoint_started = Some(Instant::now());
+            let started = Instant::now();
+            let timing = progress
+                .timing
+                .ok_or_else(|| invalid("checkpoint progress lacked a timing cut"))?;
+            self.checkpoint_started = Some((started, CommittedTraining::from(progress), timing));
         }
         Ok(permit)
     }
@@ -276,6 +371,7 @@ impl Hooks for Attempt {
                 }
                 Ok(())
             }
+            Event::Stress { report, .. } => self.record_stress(report),
             Event::Validation {
                 progress,
                 report,
@@ -287,23 +383,28 @@ impl Hooks for Attempt {
                     valid_tokens: progress.valid_tokens.get(),
                     estimated_model_flops: progress.estimated_flops,
                 });
-                let (event, digest) = self.metrics.append_durable_with_digest(
-                    EventKind::Validation,
-                    &payload,
-                    &self.clock,
-                )?;
-                match self.ctx.record_validation_boundary(
-                    payload.optimizer_step,
-                    event.sequence,
-                    digest,
-                ) {
-                    Ok(()) | Err(WorkerError::Stopped) => Ok(()),
-                    Err(error) => Err(error.into()),
+                match self.seal_validation(&payload) {
+                    Ok(_) => Ok(()),
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<WorkerError>(),
+                            Some(WorkerError::Stopped)
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
                 }
             }
             Event::Checkpoint(published) => self.record_checkpoint(published),
         }
     }
+}
+
+fn with_elapsed(previous_ns: u64, elapsed: Duration) -> Result<u64> {
+    previous_ns
+        .checked_add(u64::try_from(elapsed.as_nanos())?)
+        .ok_or_else(|| invalid("cumulative goodput timing overflow"))
 }
 
 fn group_name(group: Group) -> &'static str {
@@ -317,7 +418,7 @@ fn group_name(group: Group) -> &'static str {
     }
 }
 
-fn train_step(progress: &Progress, report: &StepReport) -> Result<TrainStepPayload> {
+pub(super) fn train_step(progress: &Progress, report: &StepReport) -> Result<TrainStepPayload> {
     let groups = &report.optimizer.group_rates;
     let valid = report.valid_tokens.get();
     let processed = report.processed_tokens.get();
@@ -436,6 +537,7 @@ pub(super) fn validation_payload(
             sha256: digest.to_string(),
             policy: ByteCoveragePolicy::ScoredNaturalTargetsV1,
         }),
+        retention: None,
         training_progress: None,
         exposure: None,
         documents: None,

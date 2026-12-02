@@ -34,6 +34,7 @@ uuid.workspace = true
 color-eyre.workspace = true
 hex.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
@@ -45,7 +46,6 @@ nvml = ["lillm-train/nvml", "lillm-telemetry/nvml"]
 [dev-dependencies]
 assert_cmd.workspace = true
 predicates.workspace = true
-tempfile.workspace = true
 axum.workspace = true
 burn-pack.workspace = true
 tower.workspace = true

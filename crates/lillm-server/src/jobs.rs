@@ -11,7 +11,7 @@ use lillm_inference::sampling::Sampler;
 use lillm_registry::specs::{ExportDtype, JobEnvelope, JobSpec};
 use lillm_registry::{
     CheckpointRecord, Db, EnqueueOutcome, JobFilter, JobKind, JobRecord, JobStatus, NewJob, Page,
-    ResourceStatus, SystemLiveness, Watchdog, WorkerLiveness, WorkerState,
+    RegistryError, ResourceStatus, SystemLiveness, Watchdog, WorkerLiveness, WorkerState,
 };
 use lillm_telemetry::ledger::Ledger;
 use serde::de::IntoDeserializer;
@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::errors::{AdmissionError, ApiError, ApiResult, ErrorBody, Id, Input, Params};
 use crate::guard::single;
+use crate::statistical;
 use crate::wire::{JobInput, JobState, Listing, Operation, Pagination, listing, redact};
 
 #[derive(Serialize, ToSchema)]
@@ -99,7 +100,10 @@ async fn workers(db: &Db, now: Timestamp) -> ApiResult<Workers> {
                     if !support.cpu.contains(&kind) {
                         support.cpu.push(kind);
                     }
-                    if record.identity.cuda && !support.cuda.contains(&kind) {
+                    if record.identity.cuda
+                        && !kind.is_statistical()
+                        && !support.cuda.contains(&kind)
+                    {
                         support.cuda.push(kind);
                     }
                 }
@@ -367,6 +371,11 @@ pub async fn admit_job(
             "Exports and quantisation require the CPU worker",
         ));
     }
+    if envelope.requires_cuda && matches!(kind, JobKind::Benchmark | JobKind::Qualify) {
+        return Err(ApiError::invalid(
+            "Benchmark and qualification jobs are only supported on CPU",
+        ));
+    }
     let run_id = validate_spec(db, &envelope.spec, kind).await?;
     let time = Timestamp::now();
     let (support, energy, approval) = tokio::try_join!(
@@ -422,8 +431,14 @@ pub async fn admit_job(
             idempotency_key: envelope.idempotency_key,
             payload: payload.clone(),
         })
-        .await?
-    {
+        .await
+        .map_err(|error| match error {
+            RegistryError::StatisticalFitConflict(_) => ApiError::conflict(
+                "statistical_fit_conflict",
+                "A live or published fit already owns this statistical model ID",
+            ),
+            other => ApiError::from(other),
+        })? {
         EnqueueOutcome::Created(record) => Ok(record),
         EnqueueOutcome::Existing(record) => replay(record, &payload),
     }
@@ -508,7 +523,30 @@ async fn validate_spec(db: &Db, spec: &JobSpec, kind: JobKind) -> ApiResult<Opti
                 Some(uuid_field(tokenizer_id)?),
             )
         }
+        JobSpec::Benchmark {
+            run_id,
+            config_toml,
+        } => {
+            if run_id.is_some() {
+                return Err(ApiError::invalid(
+                    "Benchmark is independent of registered runs",
+                ));
+            }
+            parse_config(config_toml)?;
+            let recipe = lillm_train::benchmark::BenchmarkRecipe::from_toml(config_toml).map_err(
+                |error| {
+                    ApiError::invalid("Invalid CPU benchmark recipe")
+                        .details(json!({"reason": error.to_string()}))
+                },
+            )?;
+            (Some(recipe.dataset_id), Some(recipe.tokenizer_id))
+        }
         JobSpec::TrainTokenizer { dataset_id, .. } => (Some(uuid_field(dataset_id)?), None),
+        JobSpec::StatisticalFit {
+            dataset_id,
+            tokenizer_id,
+            ..
+        } => (Some(*dataset_id), Some(*tokenizer_id)),
         _ => (None, None),
     };
     if let Some(id) = dataset {
@@ -535,6 +573,10 @@ async fn validate_spec(db: &Db, spec: &JobSpec, kind: JobKind) -> ApiResult<Opti
             ));
         }
     }
+    if kind.is_statistical() {
+        statistical::validate_sources(db, spec).await?;
+        return Ok(None);
+    }
     let run_id = match spec {
         JobSpec::Pretrain {
             run_id,
@@ -547,6 +589,21 @@ async fn validate_spec(db: &Db, spec: &JobSpec, kind: JobKind) -> ApiResult<Opti
             resume_checkpoint_id,
         }
         | JobSpec::Lora {
+            run_id,
+            config_toml,
+            resume_checkpoint_id,
+        }
+        | JobSpec::Dpo {
+            run_id,
+            config_toml,
+            resume_checkpoint_id,
+        }
+        | JobSpec::Grpo {
+            run_id,
+            config_toml,
+            resume_checkpoint_id,
+        }
+        | JobSpec::Distill {
             run_id,
             config_toml,
             resume_checkpoint_id,
@@ -585,12 +642,6 @@ async fn validate_spec(db: &Db, spec: &JobSpec, kind: JobKind) -> ApiResult<Opti
             }
             return Ok(Some(*run_id));
         }
-        JobSpec::Dpo { .. } | JobSpec::Grpo { .. } | JobSpec::Distill { .. } => {
-            return Err(ApiError::unavailable(
-                "worker_unavailable",
-                "DPO, GRPO and distillation are not available as worker jobs",
-            ));
-        }
         JobSpec::Evaluate {
             run_id,
             checkpoint_id,
@@ -600,23 +651,25 @@ async fn validate_spec(db: &Db, spec: &JobSpec, kind: JobKind) -> ApiResult<Opti
             parse_config(config_toml)?;
             *run_id
         }
-        JobSpec::Benchmark {
-            run_id,
-            config_toml,
-        } => {
-            parse_config(config_toml)?;
-            *run_id
-        }
+        JobSpec::Benchmark { .. } => None,
         JobSpec::Qualify { run_id, suites, .. } => {
-            if suites.is_empty()
-                || suites.len() > 16
-                || suites.iter().any(|name| {
-                    name.is_empty()
-                        || name.len() > 48
-                        || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                })
-            {
-                return Err(ApiError::invalid("Invalid qualification suite selection"));
+            let probes = lillm_train::qualification::parse_suites(suites, run_id.is_some())
+                .map_err(|error| {
+                    ApiError::invalid("Invalid CPU qualification suite")
+                        .details(json!({"reason": error.to_string()}))
+                })?;
+            if probes.contains(&lillm_train::qualification::Suite::Checkpoint) {
+                let id =
+                    run_id.ok_or_else(|| ApiError::invalid("Checkpoint suite requires a run"))?;
+                let run = registry
+                    .get_run(id)
+                    .await?
+                    .ok_or_else(|| ApiError::missing("Run not found"))?;
+                if run.kind != JobKind::Pretrain || run.last_checkpoint_id.is_none() {
+                    return Err(ApiError::invalid(
+                        "Checkpoint suite needs a verified pretraining head",
+                    ));
+                }
             }
             *run_id
         }

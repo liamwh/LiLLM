@@ -66,8 +66,13 @@ pub(crate) async fn create_pretrain_run(
     config_toml: String,
     dataset_id: Uuid,
     tokenizer_id: Uuid,
+    experiment: Option<Uuid>,
 ) -> Result<RunRecord> {
     let config = inputs::training_recipe(&config_toml, DeviceSelection::Cpu)?;
+    if let Some(id) = experiment {
+        lillm_server::verify_experiment_candidate(registry, id, dataset_id, tokenizer_id, &config)
+            .await?;
+    }
     let prepared = Prepared::open(home, registry, dataset_id, tokenizer_id).await?;
     prepared.training_source(&config, NonZeroUsize::MIN)?;
     let model = config.model;
@@ -111,7 +116,7 @@ pub(crate) async fn create_pretrain_run(
         id: Uuid::now_v7(),
         kind: JobKind::Pretrain,
         stage: JobKind::Pretrain.as_str().into(),
-        experiment_id: None,
+        experiment_id: experiment,
         parent_run_id: None,
         config_digest: digest,
         config_toml,

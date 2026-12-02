@@ -2,13 +2,13 @@ use std::path::Path;
 use std::time::Instant;
 
 use jiff::Timestamp;
-use lillm_core::loss::CeOutput;
 use lillm_core::units::OptimizerStep;
+use lillm_data::dataset::Split;
 use lillm_registry::CheckpointRecord;
 use lillm_telemetry::events::{CheckpointPayload, EventKind, ResumePayload};
-use lillm_train::checkpoint::PendingCheckpoint;
-use lillm_train::posttrain::data::ResponseBatch;
-use lillm_train::posttrain::{PosttrainError, SftStep};
+use lillm_train::checkpoint::{PendingCheckpoint, Stage};
+use lillm_train::evaluation::EvaluationReport;
+use lillm_train::posttrain::{DistillMetrics, DpoMetrics};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -25,8 +25,31 @@ const STATE_VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 pub(super) struct Score {
     pub ce_nats: f64,
-    response_tokens: u64,
-    examples: usize,
+    pub response_tokens: u64,
+    pub examples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<ObjectiveScore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<EvaluationReport>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub(super) enum ObjectiveScore {
+    Dpo(DpoMetrics),
+    Grpo {
+        prompts: usize,
+        mean_reward: f64,
+        success_rate: f64,
+        invalid_completions: usize,
+        zero_variance_groups: usize,
+    },
+    Distill {
+        metrics: DistillMetrics,
+        raw_bytes: usize,
+        student_bpb: f64,
+        teacher_bpb: f64,
+    },
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -37,50 +60,53 @@ pub(super) struct HeldOut {
 }
 
 impl HeldOut {
-    /// Mean NLL on assistant targets only, weighted by the number of targets.
-    /// No held-out batch is passed to the trainer's update method.
     pub fn score(
-        attempt: &mut Attempt,
         batches: &Batches,
-        mut objective: impl FnMut(&ResponseBatch) -> std::result::Result<CeOutput, PosttrainError>,
+        mut score: impl FnMut(&super::recipe::HeldOutBatch, Split) -> Result<Score>,
     ) -> Result<Self> {
-        let mut score = |batch: &ResponseBatch, examples| -> Result<_> {
-            attempt.permit()?;
-            let loss = objective(batch)?;
-            let ce_nats = loss.loss.into_scalar::<f64>();
-            if !ce_nats.is_finite() || loss.n_valid != batch.target_count() {
-                return Err(invalid(
-                    "held-out SFT loss or response target count is invalid",
-                ));
-            }
-            Ok(Score {
-                ce_nats,
-                response_tokens: loss.n_valid,
-                examples,
-            })
-        };
         Ok(Self {
-            validation: score(&batches.validation, batches.validation_examples)?,
-            test: score(&batches.test, batches.test_examples)?,
+            validation: score(&batches.validation, Split::Validation)?,
+            test: score(&batches.test, Split::Test)?,
         })
     }
 
-    fn matches(self, batches: &Batches) -> bool {
+    fn matches(self, batches: &Batches, stage: Stage) -> bool {
         [
-            (
-                self.validation,
-                &batches.validation,
-                batches.validation_examples,
-            ),
-            (self.test, &batches.test, batches.test_examples),
+            (self.validation, &batches.validation),
+            (self.test, &batches.test),
         ]
         .into_iter()
-        .all(|(score, batch, examples)| {
-            score.ce_nats.is_finite()
-                && score.response_tokens == batch.target_count()
-                && score.examples == examples
+        .all(|(score, batch)| {
+            let objective_matches = match (stage, score.objective) {
+                (Stage::Sft | Stage::Lora, None) => true,
+                (Stage::Dpo, Some(ObjectiveScore::Dpo(_))) => true,
+                (Stage::Grpo, Some(ObjectiveScore::Grpo { prompts, .. })) => {
+                    prompts == batch.rollouts.len()
+                }
+                (
+                    Stage::Distillation,
+                    Some(ObjectiveScore::Distill {
+                        metrics, raw_bytes, ..
+                    }),
+                ) => {
+                    raw_bytes == batch.raw_bytes && metrics.response_tokens == score.response_tokens
+                }
+                _ => false,
+            };
+            objective_matches
+                && score.retention.is_some() == matches!(stage, Stage::Dpo | Stage::Grpo)
+                && score.ce_nats.is_finite()
+                && score.response_tokens == batch.response().target_count()
+                && score.examples == batch.examples
         })
     }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Rollouts {
+    pub completed: u64,
+    pub zero_variance: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -91,48 +117,106 @@ pub(super) struct State {
     pub next_example: usize,
     pub response_tokens: u64,
     pub unchanged: HeldOut,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollouts: Option<Rollouts>,
 }
 
 impl State {
-    pub fn start(unchanged: HeldOut) -> Self {
+    pub fn start(unchanged: HeldOut, recipe: &Recipe) -> Self {
         Self {
             version: STATE_VERSION,
             step: OptimizerStep::ZERO,
             next_example: 0,
             response_tokens: 0,
             unchanged,
+            rollouts: recipe.grpo.map(|_| Rollouts::default()),
         }
     }
 
     pub fn validate(&self, batches: &Batches, recipe: &Recipe, step: OptimizerStep) -> Result<()> {
+        let progress_matches = match (&self.rollouts, recipe.grpo) {
+            (None, None) => {
+                self.next_example == batches.train.cursor(step.get())
+                    && batches.train.target_count(step)? == Some(self.response_tokens)
+            }
+            (Some(cursor), Some(grpo)) => {
+                let group = grpo.rollout.group_size as u64;
+                let max_epochs = grpo.rollout.rollout_epochs as u64;
+                let updated = if grpo.rollout.kl_coefficient == 0.0 {
+                    cursor.completed.saturating_sub(cursor.zero_variance)
+                } else {
+                    cursor.completed
+                };
+                recipe
+                    .rollout_limit()
+                    .is_some_and(|limit| cursor.completed <= limit.get())
+                    && cursor.zero_variance <= cursor.completed
+                    && self.next_example == batches.train.cursor(cursor.completed)
+                    && step.get() == updated.saturating_mul(max_epochs).min(recipe.limit().get())
+                    && self.response_tokens >= cursor.completed.saturating_mul(group)
+                    && self.response_tokens
+                        <= cursor
+                            .completed
+                            .saturating_mul(group)
+                            .saturating_mul(grpo.rollout.max_new_tokens as u64)
+            }
+            _ => false,
+        };
         if self.version != STATE_VERSION
             || self.step != step
             || self.step > recipe.limit()
-            || self.next_example != batches.cursor(step)
-            || self.response_tokens != batches.target_count(step)?
-            || !self.unchanged.matches(batches)
+            || !progress_matches
+            || !self.unchanged.matches(batches, recipe.stage())
         {
             return Err(invalid(
-                "SFT checkpoint does not match the exact step, data cursor or held-out coverage",
+                "post-training checkpoint does not match the objective, step, cursor or held-out coverage",
             ));
         }
         Ok(())
     }
 
-    pub fn commit_update(&mut self, batches: &Batches, report: &SftStep) -> Result<()> {
-        if report.response_tokens != batches.train[self.next_example].target_count() {
-            return Err(invalid("SFT update did not use the exact response mask"));
-        }
+    pub fn advance(&mut self, batches: &Batches, response_tokens: u64) -> Result<()> {
+        self.advance_step()?;
+        self.next_example = batches.train.cursor(self.step.get());
+        self.add_tokens(response_tokens)
+    }
+
+    pub fn advance_step(&mut self) -> Result<()> {
         self.step = self
             .step
             .checked_next()
             .ok_or_else(|| invalid("post-training step overflow"))?;
-        self.next_example = batches.cursor(self.step);
+        Ok(())
+    }
+
+    pub fn finish_rollout(
+        &mut self,
+        batches: &Batches,
+        tokens: u64,
+        zero_variance: bool,
+    ) -> Result<()> {
+        let rollouts = self
+            .rollouts
+            .as_mut()
+            .ok_or_else(|| invalid("missing GRPO cursor"))?;
+        rollouts.completed += 1;
+        rollouts.zero_variance += u64::from(zero_variance);
+        self.next_example = batches.train.cursor(rollouts.completed);
+        self.add_tokens(tokens)
+    }
+
+    fn add_tokens(&mut self, tokens: u64) -> Result<()> {
         self.response_tokens = self
             .response_tokens
-            .checked_add(report.response_tokens)
+            .checked_add(tokens)
             .ok_or_else(|| invalid("post-training response token count overflow"))?;
         Ok(())
+    }
+
+    pub fn cadence(&self) -> u64 {
+        self.rollouts
+            .as_ref()
+            .map_or_else(|| self.step.get(), |groups| groups.completed)
     }
 }
 
@@ -141,6 +225,7 @@ pub(super) fn record(
     branch: &Branch,
     head: &mut Option<Uuid>,
     root: &Path,
+    retention_validation_sequence: Option<u64>,
     stage: impl FnOnce(&Path) -> Result<PendingCheckpoint>,
 ) -> Result<Uuid> {
     attempt.permit()?;
@@ -148,6 +233,10 @@ pub(super) fn record(
     let staged = stage(root)?;
     let published = staged.publication();
     let meta = &published.manifest.metadata;
+    let mut metrics = json!({"metrics_sequence": attempt.metrics_sequence()});
+    if let Some(sequence) = retention_validation_sequence {
+        metrics["retention_validation_sequence"] = json!(sequence);
+    }
     let record = CheckpointRecord {
         id: published.manifest.checkpoint_id,
         run_id: meta.lineage.run_id,
@@ -157,7 +246,7 @@ pub(super) fn record(
         kind: checkpoint_kind(meta.kind).into(),
         path_digest: published.digest.to_string(),
         bytes: staged.bytes(),
-        metrics_json: json!({"metrics_sequence": attempt.metrics_sequence()}),
+        metrics_json: metrics,
         parent_checkpoint_id: head.or(Some(branch.parent.checkpoint_id)),
         created_at: Timestamp::now(),
         verified: true,

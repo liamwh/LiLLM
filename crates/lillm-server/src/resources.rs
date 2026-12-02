@@ -1,18 +1,23 @@
 use std::io::Read;
+use std::num::NonZeroU8;
 use std::path::Path;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use lillm_core::config::{Family, ModelConfig};
 use lillm_core::registry::{
     NgramCost, count_trainable_parameters, count_unique_parameters, ngram_cost, parameter_layout,
 };
 use lillm_data::dataset::{CorpusManifest, Split, sample_split};
+use lillm_data::prepared::{PreparedManifest, verify_source};
+use lillm_data::shards::validate_manifest;
 use lillm_data::tokenizer::BpeTokenizer;
 use lillm_inference::capability::{ExportTarget, GgufPrecision, preflight};
-use lillm_registry::ResourceStatus;
+use lillm_registry::{DatasetRecord, ResourceStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -404,6 +409,36 @@ fn simple_file(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// The stored corpus manifest, checked against its immutable registry record.
+fn registered_corpus(root: &Root, id: Uuid, record: &DatasetRecord) -> ApiResult<CorpusManifest> {
+    let dir = Path::new("datasets").join(id.to_string());
+    let bytes = small_file(root, &dir.join("manifest.json"), 128 * 1024)?;
+    let invalid = || {
+        ApiError::conflict(
+            "dataset_integrity",
+            "Dataset manifest did not match its registry record",
+        )
+    };
+    let manifest = serde_json::from_slice::<CorpusManifest>(&bytes).map_err(|error| {
+        tracing::error!(%error, "stored dataset manifest is not valid");
+        invalid()
+    })?;
+    let registered = CorpusManifest::deserialize(
+        record
+            .manifest_json
+            .get("corpus")
+            .unwrap_or(&record.manifest_json),
+    )
+    .map_err(|error| {
+        tracing::error!(%error, "registered dataset manifest is not valid");
+        invalid()
+    })?;
+    if manifest != registered || manifest.format != lillm_data::dataset::CORPUS_FORMAT {
+        return Err(invalid());
+    }
+    Ok(manifest)
+}
+
 #[utoipa::path(get, path = "/datasets/{id}/samples", params(("id" = Uuid, Path), Samples),
     responses((status = 200, body = [Sample]), (status = 404, body = ErrorBody), (status = 409, body = ErrorBody), (status = 422, body = ErrorBody)))]
 pub(crate) async fn dataset_samples(
@@ -431,25 +466,13 @@ pub(crate) async fn dataset_samples(
     let split = query.split.unwrap_or(Split::Train);
     blocking(&state, move || {
         let dir = Path::new("datasets").join(id.to_string());
-        let manifest_bytes = small_file(&root, &dir.join("manifest.json"), 128 * 1024)?;
+        let manifest = registered_corpus(&root, id, &record)?;
         let invalid = || {
             ApiError::conflict(
                 "dataset_integrity",
                 "Dataset manifest did not match its registry and split metadata",
             )
         };
-        let manifest =
-            serde_json::from_slice::<CorpusManifest>(&manifest_bytes).map_err(|_| invalid())?;
-        let registered = CorpusManifest::deserialize(
-            record
-                .manifest_json
-                .get("corpus")
-                .unwrap_or(&record.manifest_json),
-        )
-        .map_err(|_| invalid())?;
-        if manifest != registered || manifest.format != lillm_data::dataset::CORPUS_FORMAT {
-            return Err(invalid());
-        }
         let entry = &manifest.splits[split as usize];
         if entry.split != split
             || !simple_file(&entry.raw.path)
@@ -483,6 +506,189 @@ pub(crate) async fn dataset_samples(
                 })
                 .collect(),
         ))
+    })
+    .await
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DifficultyQuery {
+    /// Tokenizer whose prepared collection holds the fit.
+    tokenizer_id: Uuid,
+    /// Bucket count the fit was computed for, 1 to 255.
+    #[param(minimum = 1, maximum = 255)]
+    buckets: u8,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct DifficultyInspection {
+    dataset_id: Uuid,
+    tokenizer_id: Uuid,
+    /// Bucket count the fit was computed for.
+    buckets: u8,
+    /// SHA-256 a curriculum recipe binds as its `scores_sha256`.
+    sha256: String,
+    #[schema(value_type = SplitName)]
+    split: Split,
+    /// Corpus identifier of the fitted training source.
+    corpus_id: String,
+    source_documents_sha256: String,
+    /// Eligible training documents fitted and scored.
+    documents: u64,
+    algorithm_sha256: String,
+    /// Versioned feature definitions and tie rules.
+    definition: String,
+    unicode_version: [u8; 3],
+    /// Fitted feature minima in millionths, in definition order.
+    minimum: [u64; 4],
+    /// Fitted feature maxima in millionths, in definition order.
+    maximum: [u64; 4],
+    /// Upper-inclusive score boundaries for all but the last bucket.
+    upper_bounds: Vec<u32>,
+    /// Counts in ascending difficulty order, including empty buckets.
+    bucket_counts: Vec<u64>,
+    /// Digest of the exact training shard manifest a recipe binds as its dataset.
+    shards_sha256: String,
+    eligible_documents: u64,
+    /// Raw next-target positions in one full pass, excluding BOS and EOS.
+    eligible_raw_targets: u64,
+    /// Original UTF-8 bytes of all eligible documents.
+    eligible_raw_bytes: u64,
+}
+
+/// An absent optional artefact is an explicit unprepared state rather than a
+/// missing route or an internal failure.
+fn absent(error: ApiError, code: &'static str, message: &'static str) -> ApiError {
+    if error.code() == "not_found" {
+        ApiError::new(StatusCode::NOT_FOUND, code, message)
+    } else {
+        error
+    }
+}
+
+fn prepared_integrity() -> ApiError {
+    ApiError::conflict(
+        "dataset_integrity",
+        "Prepared dataset does not match its registered corpus and tokenizer",
+    )
+}
+
+fn difficulty_error(error: lillm_data::curriculum::DifficultyError) -> ApiError {
+    tracing::error!(%error, "stored difficulty scores failed verification");
+    ApiError::conflict(
+        "difficulty_integrity",
+        "Published difficulty scores did not pass verification",
+    )
+}
+
+#[utoipa::path(get, path = "/datasets/{id}/difficulty", params(("id" = Uuid, Path), DifficultyQuery),
+    responses((status = 200, body = DifficultyInspection), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody), (status = 409, body = ErrorBody), (status = 422, body = ErrorBody)))]
+pub(crate) async fn dataset_difficulty(
+    State(state): State<crate::State>,
+    Id(id): Id<Uuid>,
+    Params(query): Params<DifficultyQuery>,
+) -> ApiResult<Json<DifficultyInspection>> {
+    let buckets = NonZeroU8::new(query.buckets)
+        .ok_or_else(|| ApiError::invalid("Bucket count must be within 1 to 255"))?;
+    let record = state
+        .db
+        .registry()
+        .get_dataset(id)
+        .await?
+        .ok_or_else(|| ApiError::missing("Dataset not found"))?;
+    if record.status != ResourceStatus::Ready {
+        return Err(ApiError::conflict(
+            "dataset_unavailable",
+            "Dataset is not prepared for use",
+        ));
+    }
+    let tokenizer = tokenizer(&state, query.tokenizer_id).await?;
+    let tokenizer_id = query.tokenizer_id;
+    let root = state.root.clone();
+    blocking(&state, move || {
+        let corpus = registered_corpus(&root, id, &record)?;
+        let collection = Path::new("datasets")
+            .join(id.to_string())
+            .join("shards")
+            .join(tokenizer_id.to_string());
+        let unprepared = |error| {
+            absent(
+                error,
+                "dataset_unprepared",
+                "Dataset is not prepared for this tokenizer",
+            )
+        };
+        let collection_manifest =
+            small_file(&root, &collection.join("manifest.json"), 128 * 1024).map_err(unprepared)?;
+        let prepared: PreparedManifest =
+            serde_json::from_slice(&collection_manifest).map_err(|error| {
+                tracing::error!(%error, "stored prepared dataset manifest is not valid");
+                prepared_integrity()
+            })?;
+        prepared
+            .validate_identity(&id.to_string(), &tokenizer_id.to_string())
+            .map_err(|_| prepared_integrity())?;
+        let bytes = small_file(
+            &root,
+            &collection.join("train").join("manifest.json"),
+            4 << 20,
+        )
+        .map_err(unprepared)?;
+        let train = validate_manifest(&bytes).map_err(|error| {
+            tracing::error!(%error, "stored shard manifest failed validation");
+            prepared_integrity()
+        })?;
+        let tokenizer_sha256 = tokenizer.digest().map_err(tokenizer_error)?;
+        prepared
+            .verify_shards(Split::Train, &train, Sha256::digest(&bytes).into())
+            .map_err(|_| prepared_integrity())?;
+        verify_source(
+            Split::Train,
+            &train,
+            &corpus,
+            tokenizer_sha256,
+            tokenizer.vocab_size(),
+        )
+        .map_err(|_| prepared_integrity())?;
+        let name = lillm_data::curriculum::difficulty_cache_name(&train, buckets)
+            .map_err(difficulty_error)?;
+        let path = collection
+            .join("difficulty")
+            .join(buckets.to_string())
+            .join(name);
+        let file = root.file(&path).map_err(|error| {
+            absent(
+                resource_file_error(error),
+                "difficulty_unfitted",
+                "Difficulty scores were not fitted for this bucket count",
+            )
+        })?;
+        let scores = lillm_data::curriculum::read_difficulty(file, &train, buckets)
+            .map_err(difficulty_error)?;
+        let metadata = scores.metadata();
+        let (major, minor, patch) = metadata.unicode_version;
+        Ok(Json(DifficultyInspection {
+            dataset_id: id,
+            tokenizer_id,
+            buckets: buckets.get(),
+            sha256: hex::encode(scores.digest()),
+            split: train.split,
+            corpus_id: metadata.dataset_id.clone(),
+            source_documents_sha256: metadata.source_documents_sha256.clone(),
+            documents: metadata.documents,
+            algorithm_sha256: hex::encode(metadata.algorithm_sha256),
+            definition: metadata.definition.clone(),
+            unicode_version: [major, minor, patch],
+            minimum: metadata.minimum,
+            maximum: metadata.maximum,
+            upper_bounds: metadata.upper_bounds.clone(),
+            bucket_counts: metadata.bucket_counts.clone(),
+            shards_sha256: hex::encode(Sha256::digest(&bytes)),
+            eligible_documents: train.documents,
+            eligible_raw_targets: train.eligible_raw_targets().get(),
+            eligible_raw_bytes: train.text_bytes,
+        }))
     })
     .await
 }

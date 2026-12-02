@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use lillm_data::units::TokenCount;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// NVIDIA Ampere GA102 whitepaper v2.1, Table 9, pp. 44–45.
 pub const RTX_3090_PEAK_REFERENCE: &str =
@@ -92,6 +92,59 @@ pub fn mfu(model_flops: Option<f64>, elapsed: Duration, mode: ComputeMode) -> Mf
         compute_mode: mode,
         peak_source: RTX_3090_PEAK_REFERENCE,
         exceeds_peak: fraction > 1.0,
+    }
+}
+
+/// Disjoint host intervals carried by pretraining progress. These measure
+/// time on the host's training path, not GPU kernel execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingWallTime {
+    /// Committed step at which timing began. Earlier productive time is unknown.
+    pub measured_from_step: u64,
+    /// Forward/backward and gradient accumulation for committed updates.
+    pub forward_backward_ns: u64,
+    /// Optimiser work for committed updates, including required finite checks.
+    pub optimizer_ns: u64,
+    /// Muon orthogonalisation within optimiser time, not an additive category.
+    pub muon_orthogonalization_ns: u64,
+    /// Fetching training data, excluding permission waits and held-out reads.
+    pub data_ns: u64,
+    /// EMA work on the committed training path.
+    pub averaging_ns: u64,
+    /// Held-out evaluation work, including its data reads but not permission waits.
+    pub validation_ns: u64,
+    /// Measured forward/backward work from an abandoned accumulation.
+    pub discarded_ns: u64,
+}
+
+/// Timing cut atomically registered with a verified pretraining checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointWallTime {
+    /// Timing saved with the trainer's committed state.
+    pub training: TrainingWallTime,
+    /// Cumulative worker setup and resume verification before the training loop.
+    pub startup_recovery_ns: u64,
+    /// Cumulative checkpoint writes and verification before registry publication.
+    pub checkpoint_ns: u64,
+}
+
+impl CheckpointWallTime {
+    /// Sum only known non-overlapping intervals, not a reconstruction of wall time.
+    pub fn classified_ns(&self) -> Option<u64> {
+        [
+            self.training.forward_backward_ns,
+            self.training.optimizer_ns,
+            self.training.data_ns,
+            self.training.averaging_ns,
+            self.training.validation_ns,
+            self.training.discarded_ns,
+            self.startup_recovery_ns,
+            self.checkpoint_ns,
+        ]
+        .into_iter()
+        .try_fold(0, u64::checked_add)
     }
 }
 

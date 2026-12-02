@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -86,6 +87,9 @@ pub enum Command {
     Qualify {
         #[arg(long = "suite")]
         suites: Vec<String>,
+        /// Verify the native training head with `--suite checkpoint`.
+        #[arg(long)]
+        run: Option<Uuid>,
         #[command(flatten)]
         submission: Submission,
     },
@@ -123,6 +127,84 @@ pub enum Command {
     /// Inspect a registered experiment or compare its actual runs.
     #[command(subcommand)]
     Experiment(Experiment),
+    /// Fit, score or sample a persisted statistical n-gram baseline.
+    #[command(subcommand)]
+    Statistical(Statistical),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum BaselineOrder {
+    Unigram,
+    Bigram,
+    Trigram,
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+pub enum HeldOut {
+    #[default]
+    Validation,
+    Test,
+}
+
+#[derive(Subcommand)]
+pub enum Statistical {
+    Fit {
+        #[arg(long)]
+        dataset: Uuid,
+        #[arg(long)]
+        tokenizer: Uuid,
+        #[arg(long, value_enum)]
+        order: BaselineOrder,
+        #[arg(long, default_value_t = 1.0)]
+        alpha: f64,
+        #[arg(long, default_value = "1")]
+        rows: NonZeroU64,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value = "1")]
+        epochs: NonZeroUsize,
+        /// Reuse this pretraining run's selected train split and sampler.
+        #[arg(long)]
+        comparator: Option<Uuid>,
+        #[arg(long, default_value = "1000000")]
+        max_valid_tokens: NonZeroU64,
+        #[arg(long, default_value = "4096")]
+        max_batches: NonZeroU64,
+        #[arg(long, default_value = "60000")]
+        max_elapsed_ms: NonZeroU64,
+        #[arg(long, default_value = "250000")]
+        max_entries: NonZeroU64,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    Evaluate {
+        model: Uuid,
+        #[arg(long, value_enum, default_value = "validation")]
+        split: HeldOut,
+        #[arg(long, default_value = "128")]
+        max_batches: NonZeroU64,
+        #[arg(long)]
+        compare_checkpoint: Option<Uuid>,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    Generate {
+        model: Uuid,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        sample: bool,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value = "32")]
+        max_new_tokens: NonZeroUsize,
+        #[command(flatten)]
+        submission: Submission,
+    },
+    Show {
+        model: Uuid,
+    },
+    List,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -387,16 +469,22 @@ pub enum Train {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-pub enum SupervisedStage {
+pub enum PostTrainingStage {
     Sft,
     Lora,
+    Dpo,
+    Grpo,
+    Distill,
 }
 
-impl From<SupervisedStage> for JobKind {
-    fn from(stage: SupervisedStage) -> Self {
+impl From<PostTrainingStage> for JobKind {
+    fn from(stage: PostTrainingStage) -> Self {
         match stage {
-            SupervisedStage::Sft => Self::Sft,
-            SupervisedStage::Lora => Self::Lora,
+            PostTrainingStage::Sft => Self::Sft,
+            PostTrainingStage::Lora => Self::Lora,
+            PostTrainingStage::Dpo => Self::Dpo,
+            PostTrainingStage::Grpo => Self::Grpo,
+            PostTrainingStage::Distill => Self::Distill,
         }
     }
 }
@@ -411,17 +499,24 @@ pub enum Run {
         dataset: Uuid,
         #[arg(long)]
         tokenizer: Uuid,
+        /// Bind this run to a frozen experiment candidate.
+        #[arg(long)]
+        experiment: Option<Uuid>,
     },
-    /// Register a CPU SFT or LoRA branch from a verified pretraining checkpoint.
+    /// Register a CPU post-training branch from a verified checkpoint.
     CreateStage {
         #[arg(long, value_enum)]
-        stage: SupervisedStage,
+        stage: PostTrainingStage,
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
         checkpoint: Uuid,
     },
     Status {
+        id: Uuid,
+    },
+    /// Report whole-job active time and goodput for this training run.
+    Goodput {
         id: Uuid,
     },
     Logs {
@@ -501,6 +596,19 @@ pub struct Generate {
 pub enum Experiment {
     Plan {
         id: Uuid,
+    },
+    /// Show realised fixed TPP at a verified checkpoint.
+    FixedTpp {
+        run: Uuid,
+        #[arg(long)]
+        checkpoint: Option<Uuid>,
+    },
+    /// Score pinned runs against their experiment's frozen screening policy.
+    Screen {
+        id: Uuid,
+        /// JSON array of {run_id, checkpoint_id?} objects, one per candidate.
+        #[arg(long)]
+        runs: PathBuf,
     },
     /// List an experiment's runs, or compare the committed validation of two runs.
     Compare {

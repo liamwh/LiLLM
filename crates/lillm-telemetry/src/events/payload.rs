@@ -394,6 +394,85 @@ pub struct EvaluationTrainingProgress {
     pub estimated_model_flops: f64,
 }
 
+/// Whether one fixed-batch stress update reached the optimiser commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StressStatus {
+    /// The update and its diagnostics are finite.
+    Committed,
+    /// Loss or logits are nonfinite; no update committed.
+    NonfiniteLossOrLogits,
+    /// Nonfinite gradient, parameter, optimiser state or update.
+    NonfiniteGradientOrUpdate,
+    /// EMA rejected the proposed update.
+    AveragingFailed,
+    /// A captured activation diagnostic did not yield valid numbers.
+    InvalidActivationDiagnostics,
+}
+
+/// Fixed-batch stress evidence, including attempted but uncommitted updates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StressPayload {
+    /// One-based candidate optimiser step.
+    pub attempted_step: u64,
+    /// Commit or failure result.
+    pub status: StressStatus,
+    /// Constant factor on scheduled LR.
+    pub lr_multiplier: f64,
+    /// Token-average loss in nats, if calculable.
+    pub loss_nats: Option<f64>,
+    /// Number of prior observations in the rolling comparison window.
+    pub loss_reference_samples: usize,
+    /// Median previous loss in nats, if the sample minimum is met.
+    pub loss_median_nats: Option<f64>,
+    /// Whether this loss exceeds the predeclared median ratio.
+    pub loss_spike: Option<bool>,
+    /// Cumulative count of committed losses crossing the threshold.
+    pub loss_spikes: u64,
+    /// Global pre-clip gradient L2 after normalisation by valid targets.
+    pub gradient_norm: Option<f64>,
+    /// Committed gradient norms in the bounded window.
+    pub gradient_samples: usize,
+    /// Cumulative count of committed updates subject to clipping.
+    pub gradient_clipped: u64,
+    /// Nearest-rank median, absent for small samples.
+    pub gradient_p50: Option<f64>,
+    /// Nearest-rank 95th percentile, absent for small samples.
+    pub gradient_p95: Option<f64>,
+    /// Maximum absolute sampled internal activation, if captured.
+    pub max_abs_activation: Option<f64>,
+    /// Maximum absolute sampled logit, if captured.
+    pub max_abs_logit: Option<f64>,
+    /// Number of sampled gate values.
+    pub gate_samples: usize,
+    /// Count of sampled gate values at or beyond the 1% and 99% thresholds.
+    pub gate_saturated: usize,
+    /// Saturated count divided by sample count, null when no gates were sampled.
+    pub gate_saturation_fraction: Option<f64>,
+}
+
+/// Retention evaluation before or after an adaptation run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionPhase {
+    /// Frozen starting checkpoint, before the first update.
+    Unchanged,
+    /// Policy after the committed adaptation updates.
+    Trained,
+}
+
+/// Additional evidence for verifying a retention BPB cut.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionEvidence {
+    /// Relative to the shared starting checkpoint.
+    pub phase: RetentionPhase,
+    /// Sum of natural-target NLLs in nats, excluding controls.
+    pub text_sum_nll: Option<f64>,
+    /// Declared inference repeats, absent for dense models.
+    pub loop_count: Option<u32>,
+}
+
 /// Evaluation on one split at a given step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidationPayload {
@@ -413,6 +492,9 @@ pub struct ValidationPayload {
     pub raw_bytes: Option<u64>,
     /// Proof of which natural target bytes contributed to BPB, absent in legacy logs.
     pub raw_coverage: Option<RawEvaluationCoverage>,
+    /// Same-corpus retention evidence for supported adaptation stages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<RetentionEvidence>,
     /// Committed training work at the evaluation, absent on standalone eval jobs.
     pub training_progress: Option<EvaluationTrainingProgress>,
     /// Committed training source exposure at this evaluation boundary.

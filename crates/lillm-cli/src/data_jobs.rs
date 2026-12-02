@@ -18,7 +18,7 @@ pub(crate) use corpus::{
     download_dataset, load_registered_corpus, load_registered_tokenizer, train_tokenizer,
 };
 pub(crate) use metrics::export_metrics;
-pub(crate) use prepared::{PreparedManifest, prepare_dataset};
+pub(crate) use prepared::{PreparedDataset, prepare_dataset};
 
 pub(crate) const KINDS: &[JobKind] = &[
     JobKind::DownloadDataset,
@@ -178,10 +178,6 @@ fn check_running(context: &ChildContext) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn hex_digest(digest: [u8; 32]) -> String {
-    hex::encode(digest)
 }
 
 struct Scratch(PathBuf);

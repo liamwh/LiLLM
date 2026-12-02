@@ -103,7 +103,7 @@ impl Ledger {
         let attempt = attempt.to_string();
         let run: String = sqlx::query_scalar(
             "SELECT r.run_id FROM energy_reservations r JOIN jobs j ON j.id = r.job_id
-             WHERE r.id = ?1 AND r.run_id = j.run_id AND j.kind = 'pretrain'
+             WHERE r.id = ?1 AND r.run_id = j.run_id AND j.kind IN ('pretrain', 'dpo', 'grpo')
                AND j.status IN ('running', 'cancel_requested')
                AND json_extract(j.progress_json, '$.attempt_id') = ?2",
         )
@@ -112,7 +112,7 @@ impl Ledger {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(LedgerError::Invalid(
-            "validation receipt does not belong to the live pretrain attempt",
+            "validation receipt does not belong to a live comparable training attempt",
         ))?;
         let sequence = sqlite_u64(boundary.sequence)?;
         let step = sqlite_u64(boundary.optimizer_step)?;
@@ -174,12 +174,15 @@ macro_rules! run_reservations {
     ($tail:literal) => {
         concat!(
             "WITH origin AS (
-                SELECT seq FROM energy_entries WHERE reservation_id = ?2 AND reason = 'reservation'
+                SELECT e.seq, j.kind FROM energy_entries e
+                JOIN energy_reservations r ON r.id = e.reservation_id
+                JOIN jobs j ON j.id = r.job_id
+                WHERE e.reservation_id = ?2 AND e.reason = 'reservation'
              ), previous AS (
                 SELECT r.id, r.status, r.finalized FROM energy_reservations r
                 JOIN jobs j ON j.id = r.job_id
                 JOIN energy_entries e ON e.reservation_id = r.id AND e.reason = 'reservation'
-                WHERE r.run_id = ?1 AND j.kind = 'pretrain' AND e.seq < (SELECT seq FROM origin)
+                WHERE r.run_id = ?1 AND j.kind = (SELECT kind FROM origin) AND e.seq < (SELECT seq FROM origin)
              )",
             $tail
         )

@@ -1,3 +1,5 @@
+pub(crate) mod planning;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -250,9 +252,13 @@ pub(crate) struct ExperimentInput {
     parent_id: Option<Uuid>,
     name: String,
     objective: String,
-    allocated_cost_micro_eur: i64,
+    pub(crate) allocated_cost_micro_eur: i64,
     selection_rule: SelectionRule,
-    candidates: Vec<ExperimentCandidate>,
+    pub(crate) candidates: Vec<ExperimentCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_tpp: Option<planning::FixedTpp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) screening: Option<crate::comparison::screening::ScreeningPolicy>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -264,19 +270,28 @@ enum SelectionRule {
 
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct ExperimentCandidate {
+pub(crate) struct ExperimentCandidate {
     model_config_digest: String,
     dataset_id: Uuid,
     tokenizer_id: Uuid,
     /// Decimal representation preserves the full seed in browser clients.
     seed: String,
-    cost_cap_micro_eur: i64,
+    pub(crate) cost_cap_micro_eur: i64,
+}
+
+impl ExperimentCandidate {
+    pub(crate) fn matches_run(&self, run: &RunRecord) -> bool {
+        self.model_config_digest == run.config_digest
+            && self.dataset_id == run.dataset_id
+            && self.tokenizer_id == run.tokenizer_id
+            && self.seed.parse::<u64>() == Ok(run.seed)
+    }
 }
 
 async fn validate_experiment(
     state: &crate::State,
     input: ExperimentInput,
-) -> ApiResult<ExperimentRecord> {
+) -> ApiResult<(ExperimentRecord, Vec<planning::CandidateTarget>)> {
     if input.name.trim().is_empty()
         || input.name.len() > 160
         || input.objective.trim().is_empty()
@@ -291,6 +306,8 @@ async fn validate_experiment(
     let registry = state.db.registry();
     let mut total = 0i64;
     let mut identities = std::collections::BTreeSet::new();
+    let mut targets = Vec::new();
+    let mut fixed_controls = None;
     for candidate in &input.candidates {
         let seed = candidate
             .seed
@@ -312,7 +329,7 @@ async fn validate_experiment(
         )) {
             return Err(ApiError::invalid("Duplicate experiment candidate"));
         }
-        registry
+        let registered = registry
             .get_model_config(&candidate.model_config_digest)
             .await?
             .ok_or_else(|| ApiError::missing("Candidate model configuration not found"))?;
@@ -333,6 +350,24 @@ async fn validate_experiment(
                 "Candidate tokenizer and dataset must be ready and agree on training provenance",
             ));
         }
+        if let Some(plan) = input.fixed_tpp {
+            let model = lillm_core::config::ModelConfig::from_toml_str(&registered.toml)
+                .map_err(ApiError::internal)?;
+            let controls = (dataset.id, tokenizer.id, model.shape().context_length);
+            if fixed_controls
+                .replace(controls)
+                .is_some_and(|earlier| earlier != controls)
+            {
+                return Err(ApiError::invalid(
+                    "Fixed TPP candidates must share corpus, tokenizer and context length",
+                ));
+            }
+            targets.push(planning::CandidateTarget::new(
+                candidate.model_config_digest.clone(),
+                candidate.seed.clone(),
+                plan.project(&model)?,
+            ));
+        }
     }
     if total > input.allocated_cost_micro_eur
         || input.allocated_cost_micro_eur > state.ledger.status().await?.budget_remaining_micro_eur
@@ -341,6 +376,26 @@ async fn validate_experiment(
             "budget_unavailable",
             "Plan would exceed the available electricity budget",
         ));
+    }
+    if let Some(policy) = input.screening {
+        let cap = input.candidates[0].cost_cap_micro_eur;
+        if !matches!(
+            input.selection_rule,
+            SelectionRule::LowestValidationBitsPerByte
+        ) || input
+            .candidates
+            .iter()
+            .any(|candidate| candidate.cost_cap_micro_eur != cap)
+        {
+            return Err(ApiError::invalid(
+                "Screening requires equal candidate cost caps and validation BPB",
+            ));
+        }
+        policy.resolve(
+            cap,
+            input.candidates.len(),
+            MicroEuros::new(input.allocated_cost_micro_eur).map_err(ApiError::internal)?,
+        )?;
     }
     let version = match input.parent_id {
         Some(id) => registry
@@ -352,7 +407,7 @@ async fn validate_experiment(
             .ok_or_else(|| ApiError::invalid("Experiment version overflow"))?,
         None => 1,
     };
-    Ok(ExperimentRecord {
+    let experiment = ExperimentRecord {
         id: Uuid::now_v7(),
         parent_id: input.parent_id,
         version,
@@ -362,7 +417,8 @@ async fn validate_experiment(
         selection_rule: serde_json::to_value(&input.selection_rule).map_err(ApiError::internal)?,
         config_json: serde_json::to_value(input).map_err(ApiError::internal)?,
         created_at: Timestamp::now(),
-    })
+    };
+    Ok((experiment, targets))
 }
 
 #[utoipa::path(post, path = "/experiments", request_body = ExperimentInput,
@@ -371,7 +427,7 @@ pub(crate) async fn create_experiment(
     State(state): State<crate::State>,
     Input(input): Input<ExperimentInput>,
 ) -> ApiResult<(StatusCode, Json<ExperimentView>)> {
-    let plan = validate_experiment(&state, input).await?;
+    let (plan, _) = validate_experiment(&state, input).await?;
     state.db.registry().insert_experiment(&plan).await?;
     Ok((StatusCode::CREATED, Json(plan.into())))
 }
@@ -381,6 +437,7 @@ pub(crate) struct PlanCheck {
     version: u32,
     candidates: usize,
     allocated_cost_micro_eur: i64,
+    fixed_tpp_targets: Vec<planning::CandidateTarget>,
 }
 
 #[utoipa::path(post, path = "/experiments/dry-run", request_body = ExperimentInput,
@@ -390,10 +447,11 @@ pub(crate) async fn dry_run_experiment(
     Input(input): Input<ExperimentInput>,
 ) -> ApiResult<Json<PlanCheck>> {
     let candidates = input.candidates.len();
-    let plan = validate_experiment(&state, input).await?;
+    let (plan, fixed_tpp_targets) = validate_experiment(&state, input).await?;
     Ok(Json(PlanCheck {
         version: plan.version,
         candidates,
         allocated_cost_micro_eur: plan.allocated_cost_micro_eur.get(),
+        fixed_tpp_targets,
     }))
 }

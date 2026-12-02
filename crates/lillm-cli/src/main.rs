@@ -6,6 +6,7 @@
 mod args;
 mod data_jobs;
 mod inference_jobs;
+mod statistical_command;
 mod train_jobs;
 mod weight_selection;
 
@@ -96,12 +97,7 @@ async fn run(cli: Cli) -> Result<()> {
             dry_run: true,
             submission,
             ..
-        })
-        | Command::Benchmark {
-            config,
-            dry_run: true,
-            submission,
-        } => {
+        }) => {
             let config = read_text(&config)?
                 .parse::<toml::Value>()?
                 .try_into::<TrainConfig>()?;
@@ -114,6 +110,16 @@ async fn run(cli: Cli) -> Result<()> {
                 "max_cost_micro_eur": submission.max_cost_eur, "energy_estimate": null}),
                 compact,
             );
+        }
+        Command::Benchmark {
+            config,
+            dry_run: true,
+            submission,
+        } => {
+            let plan =
+                train_jobs::validate_benchmark(&read_text(&config)?, submission.device.into())
+                    .map_err(|error| eyre!("validate benchmark: {error}"))?;
+            return print(&plan, compact);
         }
         Command::WorkerChild => {
             return run_child(dispatch).await.map_err(Into::into);
@@ -469,6 +475,7 @@ async fn run(cli: Cli) -> Result<()> {
             config,
             dataset,
             tokenizer,
+            experiment,
         }) => {
             let record = train_jobs::create_pretrain_run(
                 &home,
@@ -476,6 +483,7 @@ async fn run(cli: Cli) -> Result<()> {
                 read_text(&config)?,
                 dataset,
                 tokenizer,
+                experiment,
             )
             .await
             .map_err(|error| eyre!("register pretraining recipe: {error}"))?;
@@ -504,6 +512,9 @@ async fn run(cli: Cli) -> Result<()> {
                 .ok_or_else(|| eyre!("run {id} not found"))?,
             compact,
         ),
+        Command::Run(Run::Goodput { id }) => {
+            print(&lillm_server::pretrain_goodput(&db, id).await?, compact)
+        }
         Command::Run(Run::Logs { id, attempt }) => print_log(
             &home,
             "runs",
@@ -587,12 +598,16 @@ async fn run(cli: Cli) -> Result<()> {
                     .map_err(Into::into)
             }
         }
-        Command::Qualify { suites, submission } => {
+        Command::Qualify {
+            suites,
+            run,
+            submission,
+        } => {
             submit(
                 &db,
                 &ledger,
                 JobSpec::Qualify {
-                    run_id: None,
+                    run_id: run,
                     suites,
                 },
                 submission,
@@ -615,6 +630,9 @@ async fn run(cli: Cli) -> Result<()> {
                 compact,
             )
             .await
+        }
+        Command::Statistical(command) => {
+            statistical_command::run(&db, &ledger, command, compact).await
         }
         Command::Eval {
             checkpoint,
@@ -672,6 +690,17 @@ async fn run(cli: Cli) -> Result<()> {
                 .ok_or_else(|| eyre!("experiment {id} not found"))?,
             compact,
         ),
+        Command::Experiment(Experiment::FixedTpp { run, checkpoint }) => print(
+            &lillm_server::fixed_tpp_report(&db, run, checkpoint).await?,
+            compact,
+        ),
+        Command::Experiment(Experiment::Screen { id, runs }) => {
+            let runs = serde_json::from_str(&read_text(&runs)?)?;
+            print(
+                &lillm_server::screening_report(&db, &home, id, runs).await?,
+                compact,
+            )
+        }
         Command::Experiment(Experiment::Compare {
             id: None,
             baseline: Some(baseline),
@@ -694,7 +723,7 @@ async fn run(cli: Cli) -> Result<()> {
                 },
             };
             print(
-                &lillm_server::compare_pretrain_runs(&db, &home, query).await?,
+                &lillm_server::compare_runs(&db, &home, query).await?,
                 compact,
             )
         }
@@ -943,6 +972,21 @@ fn stage_spec(
             resume_checkpoint_id,
         },
         JobKind::Lora => JobSpec::Lora {
+            run_id,
+            config_toml,
+            resume_checkpoint_id,
+        },
+        JobKind::Dpo => JobSpec::Dpo {
+            run_id,
+            config_toml,
+            resume_checkpoint_id,
+        },
+        JobKind::Grpo => JobSpec::Grpo {
+            run_id,
+            config_toml,
+            resume_checkpoint_id,
+        },
+        JobKind::Distill => JobSpec::Distill {
             run_id,
             config_toml,
             resume_checkpoint_id,

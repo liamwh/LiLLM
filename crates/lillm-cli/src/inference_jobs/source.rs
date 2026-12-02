@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use burn::prelude::Device;
 use lillm_core::model::Model;
 use lillm_data::dataset::{Corpus, CorpusManifest, Split};
+use lillm_data::prepared::verify_source;
 use lillm_data::tokenizer::BpeTokenizer;
 use lillm_registry::{CheckpointRecord, Db, ResourceStatus};
 use lillm_train::checkpoint::{self, Manifest, Stage};
 use lillm_train::config::Sha256Digest;
 use uuid::Uuid;
 
-use crate::data_jobs::{PreparedManifest, load_registered_corpus};
+use crate::data_jobs::{PreparedDataset, load_registered_corpus};
 
 use super::{JobResult, invalid};
 
@@ -142,22 +143,20 @@ impl Source {
         let corpus = load_registered_corpus(home, &dataset)?;
         // Tie the raw held-out corpus to the immutable train shards actually
         // used by the checkpoint, not just the current run's dataset UUID.
-        let prepared = PreparedManifest::open(home, self.dataset_id, self.tokenizer_id)?;
+        let prepared = PreparedDataset::open(home, self.dataset_id, self.tokenizer_id)?;
         let train = prepared.open_split(Split::Train)?;
-        let manifest = train.manifest();
-        let original = corpus.manifest();
-        if Sha256Digest::from(train.digest()) != self.manifest.metadata.data.dataset
-            || Sha256Digest::from(manifest.tokenizer_sha256)
-                != self.manifest.metadata.data.tokenizer
-            || manifest.dataset_id != original.dataset_id
-            || manifest.provenance != original.provenance
-            || manifest.source_documents_sha256
-                != original.splits[Split::Train as usize].documents_sha256
-        {
+        if Sha256Digest::from(train.digest()) != self.manifest.metadata.data.dataset {
             return Err(
                 invalid("held-out corpus does not match the checkpoint's training shards").into(),
             );
         }
+        verify_source(
+            Split::Train,
+            train.manifest(),
+            corpus.manifest(),
+            self.manifest.metadata.data.tokenizer.into(),
+            self.manifest.metadata.model.shape().vocab_size,
+        )?;
         Ok(corpus)
     }
 }

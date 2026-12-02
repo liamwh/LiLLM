@@ -12,6 +12,7 @@ use sqlx::{Row, Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::db::{Column, conversion_error, text_enum};
+use crate::specs::{JobEnvelope, JobSpec, StatisticalOrder, StatisticalSource};
 use crate::{ClaimedJob, Db, JobKind, JobStatus, Page, RegistryError, WorkerRecord};
 
 text_enum! {
@@ -341,6 +342,48 @@ record! {
     insert insert_export, get get_export(id: Uuid => id.encode()), list list_exports ordered by "created_at, id";
 }
 
+/// An immutable and verified sparse-counts artefact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatisticalModelRecord {
+    /// Stable model ID reserved by its fit job.
+    pub id: Uuid,
+    /// Version of the persisted counts and fit facts.
+    pub format_version: u32,
+    /// SHA-256 of the precise manifest bytes and name of the artefact directory.
+    pub artifact_digest: String,
+    /// Combined manifest and counts size in bytes.
+    pub bytes: u64,
+    /// Registered corpus used for training.
+    pub dataset_id: Uuid,
+    /// Registered tokenizer used for training and held-out scoring.
+    pub tokenizer_id: Uuid,
+    /// Source settings admitted for this fit.
+    pub source: StatisticalSource,
+    /// Original durable job that published these counts.
+    pub fit_job_id: Uuid,
+    /// Verified facts from the versioned manifest, including split and content digests.
+    pub facts: Value,
+    /// Publication time.
+    pub created_at: Timestamp,
+}
+
+impl sqlx::FromRow<'_, SqliteRow> for StatisticalModelRecord {
+    fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: Column::decode(row, "id")?,
+            format_version: Column::decode(row, "format_version")?,
+            artifact_digest: Column::decode(row, "artifact_digest")?,
+            bytes: Column::decode(row, "bytes")?,
+            dataset_id: Column::decode(row, "dataset_id")?,
+            tokenizer_id: Column::decode(row, "tokenizer_id")?,
+            source: row.try_get::<Json<_>, _>("source")?.0,
+            fit_job_id: Column::decode(row, "fit_job_id")?,
+            facts: Column::decode(row, "facts")?,
+            created_at: Column::decode(row, "created_at")?,
+        })
+    }
+}
+
 /// Current binding of an idempotency key. Only the queue may write these rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdempotencyKeyRecord {
@@ -445,6 +488,136 @@ impl<'db> Registry<'db> {
             return Err(RegistryError::StaleFence(id));
         }
         Ok(tx)
+    }
+
+    /// Read a published statistical model, if present.
+    pub async fn get_statistical_model(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<StatisticalModelRecord>, RegistryError> {
+        Ok(
+            sqlx::query_as("SELECT * FROM statistical_models WHERE id = ?1")
+                .bind(id.encode())
+                .fetch_optional(self.db.pool())
+                .await?,
+        )
+    }
+
+    /// List published statistical models in creation order.
+    pub async fn list_statistical_models(
+        &self,
+        page: Page,
+    ) -> Result<Vec<StatisticalModelRecord>, RegistryError> {
+        let (limit, offset) = page.bounds()?;
+        Ok(sqlx::query_as(
+            "SELECT * FROM statistical_models ORDER BY created_at, id LIMIT ?1 OFFSET ?2",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.db.pool())
+        .await?)
+    }
+
+    /// Publish verified counts for this live fit. Cancellation, recovery and
+    /// duplicate publication cannot execute the filesystem callback.
+    ///
+    /// The callback may only rename the staged artefact without replacement and
+    /// sync its parent. If the process dies after the rename but before the
+    /// transaction commits, the digest directory is not registered or selectable.
+    pub async fn publish_statistical_model(
+        &self,
+        record: &StatisticalModelRecord,
+        path: &Path,
+        publish: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<bool, RegistryError> {
+        let claim = self.attempt.ok_or(RegistryError::NotAttemptBound)?;
+        if claim.record.id != record.fit_job_id || record.format_version != 1 || record.bytes == 0 {
+            return Ok(false);
+        }
+        let digest = &record.artifact_digest;
+        if !is_sha256(digest) || path.file_name().and_then(|name| name.to_str()) != Some(digest) {
+            return Err(RegistryError::InvalidPathDigest(digest.clone()));
+        }
+
+        let mut tx = self.begin_publish().await?;
+        let payload = sqlx::query_scalar::<_, Json<JobEnvelope>>(
+            "SELECT payload FROM jobs WHERE id = ?1 AND kind = 'statistical_fit'",
+        )
+        .bind(record.fit_job_id.encode())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(Json(JobEnvelope {
+            spec:
+                JobSpec::StatisticalFit {
+                    model_id,
+                    dataset_id,
+                    tokenizer_id,
+                    source,
+                    order,
+                    alpha,
+                    limits,
+                },
+            ..
+        })) = payload
+        else {
+            return Ok(false);
+        };
+        let facts = &record.facts;
+        if record.id != model_id
+            || record.dataset_id != dataset_id
+            || record.tokenizer_id != tokenizer_id
+            || record.source != source
+            || Uuid::deserialize(&facts["model_id"]).ok() != Some(model_id)
+            || StatisticalOrder::deserialize(&facts["order"]).ok() != Some(order)
+            || facts["alpha"].as_f64() != Some(alpha)
+            || facts["split"].as_str() != Some("train")
+            || !facts["data"]["dataset"].as_str().is_some_and(is_sha256)
+            || !facts["data"]["tokenizer"].as_str().is_some_and(is_sha256)
+            || !facts["valid_targets"]
+                .as_u64()
+                .is_some_and(|targets| (1..=limits.max_valid_tokens.get()).contains(&targets))
+            || !facts["batches"]
+                .as_u64()
+                .is_some_and(|batches| (1..=limits.max_batches.get()).contains(&batches))
+            || !facts["entries"]
+                .as_u64()
+                .is_some_and(|entries| (1..=limits.max_entries.get()).contains(&entries))
+            || !matches!(
+                facts["stop"].as_str(),
+                Some("exhausted" | "token_limit" | "batch_limit" | "time_limit")
+            )
+        {
+            return Ok(false);
+        }
+
+        let inserted = sqlx::query(
+            "INSERT INTO statistical_models (
+                id, format_version, artifact_digest, bytes, dataset_id, tokenizer_id,
+                source, fit_job_id, facts, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(record.id.encode())
+        .bind(record.format_version)
+        .bind(digest)
+        .bind(record.bytes.encode())
+        .bind(record.dataset_id.encode())
+        .bind(record.tokenizer_id.encode())
+        .bind(Json(record.source))
+        .bind(record.fit_job_id.encode())
+        .bind(record.facts.encode())
+        .bind(record.created_at.encode())
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Ok(false);
+        }
+        publish().map_err(|source| RegistryError::Filesystem {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Change dataset availability; returns whether the row exists.

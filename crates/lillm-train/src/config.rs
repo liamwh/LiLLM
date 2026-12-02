@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::averaging::{AveragingError, EmaConfig};
 use crate::optim::{OptimError, OptimizerConfig};
 use crate::scheduler::{Schedule, ScheduleError};
+use crate::stress::StressConfig;
 
 /// Canonical lowercase SHA-256, encoded as a 64-digit hex string.
 #[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
@@ -75,6 +76,12 @@ impl From<Sha256Digest> for String {
 impl From<[u8; 32]> for Sha256Digest {
     fn from(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+}
+
+impl From<Sha256Digest> for [u8; 32] {
+    fn from(digest: Sha256Digest) -> Self {
+        digest.0
     }
 }
 
@@ -215,9 +222,9 @@ pub struct TrainConfig {
     pub device: DeviceConfig,
     /// Compute precision.
     pub precision: Precision,
-    /// Maximum rows per micro-batch. Context length comes from the model.
+    /// Fixed row budget per micro-batch from the first update, independent of LR warmup.
     pub micro_batch_rows: NonZeroU64,
-    /// Micro-batches per update, except for an explicit final partial update.
+    /// Fixed micro-batches per update, except for an explicit final partial update.
     pub accumulate_batches: NonZeroU64,
     /// Maximum global L2 of the token-averaged gradient.
     pub max_grad_norm: f64,
@@ -225,6 +232,9 @@ pub struct TrainConfig {
     pub optimizer: OptimizerConfig,
     /// Rate multiplier as a function of committed updates.
     pub schedule: Schedule,
+    /// Optional, independently bounded learning-rate stress pilot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stress: Option<StressConfig>,
     /// Optional detached FP32 exponential moving average of committed updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ema: Option<EmaConfig>,
@@ -313,6 +323,10 @@ impl TrainConfig {
         }
         self.optimizer.validate()?;
         self.schedule.validate()?;
+        if let Some(stress) = self.stress {
+            stress.validate(self.limits.max_steps)?;
+            self.optimizer.validate_rate_scale(stress.lr_multiplier)?;
+        }
         if let Some(ema) = self.ema {
             ema.validate()?;
         }

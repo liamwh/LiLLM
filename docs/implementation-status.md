@@ -39,17 +39,17 @@ Defects found and fixed by these tests, each with a regression test:
 | A07 | Partial CPU | All five presets and their committed `configs/*.toml` files match exactly (`materialised_profiles_and_exact_counts`). Loop, Qwen and recurrence profiles match only their declared axes (`committed_recurrence_profiles_match_only_the_declared_axes`). |
 | A08 | Partial CPU | The CPU worker accepts pinned TinyStories V1. Local Hub tests verify range resume, pinned hashes, disjoint frozen splits, and cancellation before a complete corpus is published. The real upstream download has not run. |
 | A09 | Partial CPU | `saved_vocab_matches_hugging_face_literal_and_special_encoding` proves literal and control-token parity with Hugging Face `tokenizers` for both profiles; `merge_ties_are_resolved_by_symbol_ids_not_document_order` pins the hand-counted merge order. |
-| A10 | Partial CPU | Independent f64 AdamW and Muon tests pass. The variable-depth CLI fixture trained with RMS-matched Muon; step events include optimiser wall time. Semantic slicing and dedicated overhead comparisons remain open. |
+| A10 | Partial CPU | Independent f64 AdamW and Muon tests pass. The variable-depth CLI fixture trained with RMS-matched Muon. Semantic slicing and nested orthogonalisation time are verified on CPU; dedicated CUDA comparisons remain open. |
 | A11 | Partial CPU | `schedules_have_explicit_boundary_indices` and the real CLI resume fixture verify WSD. The worker emitted the expected matrix LR at each update and kept the decay coefficient constant across warmup, hold and decay. Research sweeps were not run. |
 | A12 | Partial CPU | `unequal_microbatches_match_concatenation_and_flush_at_exhaustion` and `clipping_rejects_nonfinite_gradients_without_mutating_slots` pass. |
 | A13 | CPU fixture verified | `cpu_fixture_through_cli_worker` imported the fixture, trained BPE on train only, prepared all three splits, trained from random weights with AdamW, persisted the metrics and generated `"  eed"` from the saved checkpoint. Same-batch training CE fell from 5.608897 to 3.845372. |
-| A14 | Partial CPU | Full SFT and LoRA SFT run through the worker from the same verified pretraining checkpoint. The fixture checks held-out scoring against an unchanged control, native adapter/resume parity, independent merge and generation. DPO, GRPO and distillation have library update tests but no worker dispatch yet. |
+| A14 | CPU fixture verified | SFT and LoRA branch from the same pretrained checkpoint; DPO and GRPO branch from the same terminal SFT checkpoint; distillation pins a separate teacher and student. The worker fixture verifies held-out splits, unchanged controls, exact restart, adapter merge and generation. |
 | A15 | Partial CPU | The real worker published INT8 and signed packed INT4 SafeTensors. Both were reloaded and scored against FP32 on the same frozen raw test bytes. API and CLI refused same-size corruption. Studio and wider research comparisons remain open. |
 | A16 | Partial CPU | Sampling order, seed replay, sign-aware penalty, UTF-8 streaming, stop reasons, cancellation and cached-versus-full-prefix parity across depths 1, 3 and 4 pass (`lillm-inference sampling::tests`, `generation::tests`). |
-| A17 | Partial CPU | The CLI fixture checks held-out CE 4.570322, perplexity 96.575249 and BPB 5.274866 against an independent f64 log-sum-exp on the frozen validation batch. Multi-run matched-quality and cost comparisons remain open. |
+| A17 | Partial CPU | Independent f64 log-sum-exp reproduces CE, perplexity and BPB on frozen validation bytes. Matched-quality readers compare checkpoint-pinned runs; research comparisons with physical energy remain open. |
 | A18 | Partial CPU | Ledger tests pass for the EUR 15/12/3 cap, reservations, missing readings, crash reconciliation and the rev1→rev2→rev3 migrations. The supervised worker settles only after its process group is empty. Production spend is still unmeasured. |
 | A19 | Partial | The pinned Nix CPU shell builds and enters (`nix develop`, 2026-12-01). A clean packaged build and static serving are open. |
-| A20 | Partial CPU | Scalar autodiff exercises pass in `lillm-core`. Learning chapters are not written. |
+| A20 | CPU fixture verified | Scalar autodiff exercises pass. The [learning guide](learning/README.md) follows the CLI fixture and covers model arithmetic, adaptation and fair comparisons. Studio presentation remains open. |
 | A21 | Open | No Studio yet. |
 | A22 | Partial CPU | The worker publishes bounded Parquet snapshots for `metrics export --run` and `--all`. Independent readback, both API downloads, preserved source bytes, captured watermarks during append, corruption, ordering and cancellation pass. Studio download remains open. |
 | A23 | Partial CPU | ONNX Runtime 1.27.1 loaded dynamic dense and Qwen graphs and fixed Loop graphs at depths 1 and 3. Fixture probes cover lengths, masks, FP32 logits and greedy output. The metered worker published independently validated Qwen ONNX. Studio evidence remains open. |
@@ -62,16 +62,16 @@ Defects found and fixed by these tests, each with a regression test:
 | A30 | CPU fixture verified | K=2/4 read/write against an independent f64 oracle, central differences, exact counts, shared unroll, cache, branch state size and canonical reload pass. The K=2 Loop worker fixture lowers same-batch CE and reproduces all five updates, final weights and optimiser state across cancellation and restart. |
 | A31 | CPU fixture verified | Dense/Loop hash vectors, segment and future isolation, duplicate gradients, reserved rows, cache reset and native reload pass. The Loop worker learns both tables and the projection, records collisions on training slots, keeps row zero fixed, and resumes weights and optimiser state exactly. |
 | A32 | Partial CPU | Q/K/V-head splitting with unequal GQA and gated MLP projections matches an independently sliced fused-matrix reference. Tests pin Polar Express coefficients and check FP32 results, decay ownership and momentum restore, including legacy projection checkpoints. The worker logs host orthogonalisation time inside optimiser time. CUDA overhead and energy comparisons have not run. |
-| A33 | Open | Advanced fixed-batch recipes, stress diagnostics, nullable telemetry and end-to-end workflows. |
+| A33 | Partial CPU | Fixed-batch stress uses an immutable LR multiplier independent of schedule and batch dimensions. The worker records genuine bounded logits, post-gate activation and saturation samples. Tests cover nonfinite stops, nullable short-window quantiles, exact restart and typed Parquet. Named plans and Studio remain open. |
 | A34 | Partial CPU | Dense and Loop GatedNorm, widened residual and hashed memory reload from canonical SafeTensors. External graph exports reject these native variants; strict Qwen rejects their configurations. Full variant workflows in Studio remain open. |
 | A35 | CPU fixture verified | The sampler accounts for unique and repeated raw positions, original bytes and distinct documents without counting EOS as raw text. Two passes and legacy cursor replay pass. The worker stops at an explicit epoch cap and records exact exposure in step, validation and summary records. |
-| A36 | Partial CPU | The metered prepare job fits difficulty on the eligible training prefix. CLI preview supplies the digest for an immutable recipe. Tests cover tied scores, empty buckets, transition, exact cursor replay and equal fixed-window multisets. The worker fixture completes both epochs and reports the observed histogram. HTTP preview and Studio remain open. |
+| A36 | CPU fixture verified | Metered preparation fits only eligible training documents. CLI and HTTP preview the same published score digest without refitting. Tests cover tampering, tied scores, empty buckets, deterministic resume, and equal fixed-window multisets. The worker completes both epochs and reports the observed histogram. |
 | A37 | CPU fixture verified | EMA restores its detached FP32 state exactly across a discarded micro-batch. Ordered uniform and weighted tail averages preserve provenance, tied weights and recurrent logits against independent arithmetic. The worker exports and scores both variants on the same held-out bytes without modifying raw weights or optimiser state. |
-| A38 | Partial CPU | CLI and HTTP compare five axes from checkpoint-pinned validation. The CPU fixture reconciles exact elapsed time and simulated bound charges through each evaluation, then replays the same evidence after a later event. Failed and replayed attempts enter the resource totals. Asynchronous wall feeds cannot attest the validation cut; shared-checkpoint adaptation comparisons remain open. |
-| A39 | Partial CPU | The worker counts FLOPs at actual packed dimensions and logical depth, records disjoint step-level host intervals, and reports MFU as unavailable on CPU. Reference tests cover dense RTX 3090 peak choices, overlap rejection, pause and discarded work accounting. Whole-job goodput and CUDA execution evidence remain open. |
-| A40 | Open | Fixed-TPP and minimum-horizon screening with comparable validation and explicit elimination evidence. |
-| A41 | Open | Persisted statistical unigram, bigram and trigram models with independent probability, held-out metric and generation checks. |
-| A42 | Open | End-to-end CLI, API and Studio contracts and typed telemetry for the revision 4 features. |
+| A38 | CPU fixture verified | CLI and HTTP compare five pretrain axes from exact checkpoint-pinned validation receipts. DPO and GRPO report original-text validation and censoring from the same verified SFT checkpoint, with separate branch-incremental receipts. Asynchronous wall feeds cannot attest the same cut. |
+| A39 | CPU fixture verified | CPU timings use actual packed dimensions and logical depth. Goodput excludes queue and pause time, counts attested failed and replayed attempts and leaves unknown denominators unavailable. Reference peak calculations pass; CPU and unqualified hardware MFU stay unavailable. |
+| A40 | Partial CPU | Rational fixed-TPP projection and checkpoint-pinned actual exposure pass. Screening excludes early, missing and incomparable evidence and preserves ties. Canonical reservations enforce cumulative screened candidate and experiment caps across retried jobs and duplicate runs. Manual selection and confirmation workflows remain open. |
+| A41 | CPU fixture verified | Statistical unigram, bigram and trigram probabilities match independent calculations. Worker fit, identical held-out comparison, uniform baseline, seeded generation and corruption refusal pass. Fitting is bound to the attested train prefix. |
+| A42 | Partial CPU | CLI/API expose the fixture-tested worker and reports. Parquet v4 adds nullable stress and retention columns while retaining v1–v3 readback. Studio and full research workflows remain open. |
 
 ## CPU CLI and worker fixture
 
@@ -187,9 +187,10 @@ documents and completes two passes. Every eligible raw target repeats once;
 the original bytes match the source denominator on each pass. The validation
 event records the realised bucket histogram and two effective token epochs.
 
-Parquet `lillm.events.v3` adds typed step timing, MFU and exposure columns.
-Snapshots marked v1 and v2 still read without the new columns. Hardware
-reference peaks come from [NVIDIA's GA102 whitepaper, table 9, pp. 44–45](https://www.nvidia.com/content/PDF/nvidia-ampere-ga-102-gpu-architecture-whitepaper-v2.1.pdf):
+Parquet `lillm.events.v3` added typed step timing, MFU and exposure columns.
+`lillm.events.v4` adds stress and retention measurements. Tests read all four
+versions and preserve unknown values as null. Hardware reference peaks come
+from [NVIDIA's GA102 whitepaper, table 9, pp. 44–45](https://www.nvidia.com/content/PDF/nvidia-ampere-ga-102-gpu-architecture-whitepaper-v2.1.pdf):
 35.6 TFLOP/s for non-tensor FP32 and 71 TFLOP/s for dense BF16 with FP32
 accumulation. These are not measured performance.
 
@@ -208,6 +209,26 @@ work. Its active-time totals include verified failed and replayed attempts;
 missing duration or incompatible energy sources leave the affected axis
 unavailable.
 
+The shared DPO/GRPO fixture seals two receipts per branch, one before updates
+and one at the terminal checkpoint. CLI and HTTP replay the same pinned
+observations and exclude test scores. At threshold `0` BPB both branches are
+censored. No comparable receipt exists for the shared starting SFT cut, so
+the report does not assign that cut zero cost.
+
+## Statistical baseline and scoped budgets
+
+The CPU worker fits a published count table from the same training prefix as
+the selected neural run. Neural, statistical and uniform scores cover the
+same held-out targets; generation replays with the same seed. Independent
+probability tests cover additive smoothing, segment resets and held-out
+isolation. Separate corruption cases reject inconsistent totals, valid
+counts with the wrong digest, and truncation.
+
+The reservation transaction checks screened candidates against the frozen
+plan. Five scoped ledger tests cover concurrent admissions, retry and replay,
+unsettled debt, invalid candidate identity and the independent global cap.
+Plan allocations do not approve electricity use.
+
 ## TinyStories acquisition
 
 The pinned download needs `1,943,728,838` raw bytes and about 2.2 GB for
@@ -221,7 +242,7 @@ only with approved electricity terms and the reconciled project ledger.
 
 - `cargo deny check` (2026-11-30): advisories, bans, licences and sources passed; duplicate-version warnings remain.
 - `rustix` 1 is approved in [ADR-032](adr/032-dependency-governance.md) for safe OS interfaces; it introduces no repository `unsafe`.
-- DPO, GRPO, distillation, benchmark and qualification remain unavailable through the worker.
+- The metered CPU fixture runs DPO, GRPO, distillation, a real-trainer benchmark and numerical qualification. The benchmark reports CPU throughput only for its measured post-warmup window; the qualification probes do not establish CUDA or full-model BF16 parity.
 - The Linux CPU package and both NixOS units evaluated with the default package. The offline dry run needed 2,570 uncached derivations; the package was not built or deployed.
 
 ## Electricity

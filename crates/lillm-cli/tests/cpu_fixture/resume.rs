@@ -116,6 +116,7 @@ pub(super) async fn verify(
     let _worker = start_worker(home, db).await;
     let resumed = job(home, &["run", "resume", &interrupted.id.to_string()]);
     let replayed = head(db, interrupted.id).await.unwrap();
+    super::goodput::verify_resume(home, &at_checkpoint, &replayed).await;
     let run = db
         .registry()
         .get_run(interrupted.id)

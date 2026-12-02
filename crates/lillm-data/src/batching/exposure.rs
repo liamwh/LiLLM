@@ -134,7 +134,7 @@ impl Exposure {
             shards_sha256: digest,
             valid_targets: TokenCount::ZERO,
             eligible_documents: m.documents,
-            eligible_raw_targets: TokenCount::new(m.tokens.get() - 2 * m.documents),
+            eligible_raw_targets: m.eligible_raw_targets(),
             eligible_raw_bytes: m.text_bytes,
             raw_target_exposures: TokenCount::ZERO,
             raw_byte_exposures: bytes.then_some(0),

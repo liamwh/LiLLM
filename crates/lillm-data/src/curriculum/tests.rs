@@ -150,3 +150,98 @@ fn difficulty_artifact_freezes_training_only_fit_and_checks_cached_bytes() {
         "corrupted frozen scores must fail closed"
     );
 }
+
+#[test]
+fn difficulty_descriptor_read_verifies_the_published_cache_without_fitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let corpus_path = dir.path().join("corpus");
+    let corpus = import_fixture(&corpus_path).unwrap();
+    let tokenizer = corpus
+        .train_tokenizer(MIN_VOCAB_SIZE, PretokenizerProfile::LillmDefault)
+        .unwrap();
+    let train = build_shards(
+        &dir.path().join("train"),
+        &corpus,
+        &tokenizer,
+        Split::Train,
+        BuildOptions::default(),
+    )
+    .unwrap();
+    let held = build_shards(
+        &dir.path().join("held"),
+        &corpus,
+        &tokenizer,
+        Split::Validation,
+        BuildOptions::default(),
+    )
+    .unwrap();
+    let count = NonZeroU8::new(3).unwrap();
+    let cache = dir.path().join("scores");
+    let fitted = prepare_difficulty(&cache, &corpus, &train, count, &mut || Ok(())).unwrap();
+    let name = difficulty_cache_name(train.manifest(), count).unwrap();
+    let path = cache.join(&name);
+    assert!(path.is_file(), "the fitted cache is exactly the named file");
+    let published = fs::read(&path).unwrap();
+    let opened = read_difficulty(File::open(&path).unwrap(), train.manifest(), count).unwrap();
+    assert_eq!(
+        opened.digest(),
+        fitted.digest(),
+        "an opened descriptor reproduces the cache identity"
+    );
+    assert_eq!(
+        opened.metadata(),
+        fitted.metadata(),
+        "fit definitions and bucket counts survive the descriptor read"
+    );
+    assert_eq!(
+        (0..3).map(|i| opened.score(i)).collect::<Vec<_>>(),
+        (0..3).map(|i| fitted.score(i)).collect::<Vec<_>>(),
+        "every eligible ordinal keeps its score and bucket"
+    );
+    assert_eq!(
+        fs::read_dir(&cache).unwrap().count(),
+        1,
+        "reading fits or publishes nothing"
+    );
+    assert!(
+        matches!(
+            read_difficulty(File::open(&cache).unwrap(), train.manifest(), count),
+            Err(DifficultyError::Invalid(_))
+        ),
+        "a directory descriptor is not a score artefact"
+    );
+    assert!(
+        matches!(
+            read_difficulty(File::open(&path).unwrap(), held.manifest(), count),
+            Err(DifficultyError::TrainingSplit)
+        ),
+        "held-out shards cannot borrow the training fit"
+    );
+    assert!(
+        matches!(
+            read_difficulty(File::open(&path).unwrap(), train.manifest(), NonZeroU8::MIN),
+            Err(DifficultyError::Invalid(_))
+        ),
+        "another bucket count has different bucket metadata"
+    );
+    let mut tampered = published.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    fs::write(&path, &tampered).unwrap();
+    assert!(
+        matches!(
+            read_difficulty(File::open(&path).unwrap(), train.manifest(), count),
+            Err(DifficultyError::Invalid(
+                "checksum, bucket count or trailing bytes"
+            ))
+        ),
+        "a tampered checksum fails closed through a descriptor"
+    );
+    fs::write(&path, &published[..published.len() - 1]).unwrap();
+    assert!(
+        matches!(
+            read_difficulty(File::open(&path).unwrap(), train.manifest(), count),
+            Err(DifficultyError::Invalid("file header or size"))
+        ),
+        "a truncated artefact is rejected by its length"
+    );
+}

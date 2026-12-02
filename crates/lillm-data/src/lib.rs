@@ -8,6 +8,7 @@ pub mod batching;
 pub mod curriculum;
 pub mod dataset;
 pub mod fixtures;
+pub mod prepared;
 pub mod shards;
 pub mod tokenizer;
 pub mod units;

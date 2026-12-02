@@ -1,5 +1,7 @@
 //! Read-only matched-quality comparisons from checkpoint-committed metrics.
 
+mod adaptation;
+pub(crate) mod screening;
 mod wire;
 
 use std::collections::HashSet;
@@ -7,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use axum::{Json, extract::State};
 use lillm_core::units::OptimizerStep;
-use lillm_registry::{CheckpointRecord, Db, JobKind};
+use lillm_registry::{CheckpointRecord, Db, JobKind, RunRecord};
 use lillm_telemetry::events::{
-    ByteCoveragePolicy, EventKind, StreamId, StreamKind, ValidationPayload,
+    ByteCoveragePolicy, EventKind, RawEvent, StreamId, StreamKind, ValidationPayload,
 };
 use lillm_telemetry::jsonl::visit_checkpoint_prefix_hashed;
 use lillm_telemetry::ledger::ValidationReceipt;
@@ -47,7 +49,7 @@ pub(crate) async fn matched_quality(
 }
 
 /// Shared CLI reader for the same matched-quality contract as the HTTP API.
-pub async fn compare_pretrain_runs(
+pub async fn compare_runs(
     db: &Db,
     home: &Path,
     query: ComparisonQuery,
@@ -75,30 +77,53 @@ async fn compare(
             "Use distinct runs and a finite nonnegative threshold BPB",
         ));
     }
-    let baseline = manifest(db, query.baseline, query.baseline_head).await?;
-    let candidate = manifest(db, query.candidate, query.candidate_head).await?;
+    let baseline = comparison_run(db, query.baseline).await?;
+    let candidate = comparison_run(db, query.candidate).await?;
+    let pretrain = match (baseline.kind, candidate.kind) {
+        (JobKind::Pretrain, JobKind::Pretrain) => [
+            pretrain_manifest(db, baseline, query.baseline_head).await?,
+            pretrain_manifest(db, candidate, query.candidate_head).await?,
+        ],
+        (JobKind::Dpo, JobKind::Grpo) | (JobKind::Grpo, JobKind::Dpo) => {
+            return adaptation::compare(db, root, query, baseline, candidate, slot).await;
+        }
+        _ => {
+            return Err(ApiError::invalid(
+                "Compare two native pretraining runs or a DPO and GRPO pair from the same SFT checkpoint",
+            ));
+        }
+    };
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let mut bytes_remaining = MAX_TOTAL_BYTES;
+        let [baseline, candidate] = pretrain;
         let baseline = read_curve(&root, baseline, &mut bytes_remaining)?;
         let candidate = read_curve(&root, candidate, &mut bytes_remaining)?;
-        let result = matched_quality::compare(
-            baseline.curve(),
-            candidate.curve(),
-            query.threshold_bpb,
-            query.rule.into(),
-        )
-        .map_err(|_| {
-            evidence_conflict("Validation observations are not a valid cumulative trajectory")
-        })?;
-        Ok(ComparisonReport::new(
-            result,
-            query.rule,
-            [baseline.evidence, candidate.evidence],
-        ))
+        compare_trajectories(baseline, candidate, query)
     })
     .await
     .map_err(ApiError::internal)?
+}
+
+fn compare_trajectories(
+    baseline: Trajectory,
+    candidate: Trajectory,
+    query: ComparisonQuery,
+) -> ApiResult<ComparisonReport> {
+    let result = matched_quality::compare(
+        baseline.curve(),
+        candidate.curve(),
+        query.threshold_bpb,
+        query.rule.into(),
+    )
+    .map_err(|_| {
+        evidence_conflict("Validation observations are not a valid cumulative trajectory")
+    })?;
+    Ok(ComparisonReport::new(
+        result,
+        query.rule,
+        [baseline.evidence, candidate.evidence],
+    ))
 }
 
 struct Manifest {
@@ -118,12 +143,18 @@ struct Boundary {
     step: u64,
 }
 
-async fn manifest(db: &Db, id: Uuid, head: Option<Uuid>) -> ApiResult<Manifest> {
-    let registry = db.registry();
-    let run = registry
+async fn comparison_run(db: &Db, id: Uuid) -> ApiResult<RunRecord> {
+    db.registry()
         .get_run(id)
         .await?
-        .ok_or_else(|| ApiError::missing("Comparison run not found"))?;
+        .ok_or_else(|| ApiError::missing("Comparison run not found"))
+}
+
+async fn manifest(db: &Db, id: Uuid, head: Option<Uuid>) -> ApiResult<Manifest> {
+    pretrain_manifest(db, comparison_run(db, id).await?, head).await
+}
+
+async fn pretrain_manifest(db: &Db, run: RunRecord, head: Option<Uuid>) -> ApiResult<Manifest> {
     if run.kind != JobKind::Pretrain
         || run.parent_run_id.is_some()
         || run.base_checkpoint_id.is_some()
@@ -137,15 +168,44 @@ async fn manifest(db: &Db, id: Uuid, head: Option<Uuid>) -> ApiResult<Manifest> 
     let validation = recipe
         .validation
         .ok_or_else(|| evidence_conflict("Run has no frozen validation recipe"))?;
-    let head = head
+    let head = comparison_head(&run, head)?;
+    let boundaries = committed_lineage(db, run.id, head, None, |_, _| Ok(())).await?;
+    let receipts = committed_receipts(db, run.id, &boundaries).await?;
+    Ok(Manifest {
+        run: run.id,
+        head,
+        tokenizer: validation.data.tokenizer,
+        validation_interval: validation.every_steps.get(),
+        boundaries,
+        receipts,
+    })
+}
+
+fn comparison_head(run: &RunRecord, requested: Option<Uuid>) -> ApiResult<Uuid> {
+    requested
         .or(run.last_checkpoint_id)
-        .ok_or_else(|| evidence_conflict("Run has no verified checkpoint"))?;
+        .ok_or_else(|| evidence_conflict("Run has no verified checkpoint"))
+}
+
+// Walk only the pinned surviving lineage. Superseded attempts may contribute
+// to supervisor receipts, but their observations cannot contribute quality.
+async fn committed_lineage(
+    db: &Db,
+    run: Uuid,
+    head: Uuid,
+    origin: Option<Uuid>,
+    mut visit: impl FnMut(&CheckpointRecord, Boundary) -> ApiResult<()>,
+) -> ApiResult<Vec<Boundary>> {
+    let registry = db.registry();
     let mut current = Some(head);
     let mut boundaries: Vec<Boundary> = Vec::new();
     let mut seen = HashSet::new();
     let mut seen_attempts = HashSet::new();
-    let mut latest_step = u64::MAX;
-    while let Some(id) = current {
+    let mut previous: Option<Boundary> = None;
+    while current != origin {
+        let id = current.ok_or_else(|| {
+            evidence_conflict("Comparison lineage does not reach the declared starting checkpoint")
+        })?;
         if seen.len() == MAX_CHECKPOINTS {
             return Err(ApiError::invalid(
                 "Comparison checkpoint lineage exceeds its read limit",
@@ -158,19 +218,20 @@ async fn manifest(db: &Db, id: Uuid, head: Option<Uuid>) -> ApiResult<Manifest> 
             .get_checkpoint(id)
             .await?
             .ok_or_else(|| ApiError::missing("Comparison checkpoint not found"))?;
-        if checkpoint.run_id != run.id
+        let boundary = boundary(&checkpoint)?;
+        if checkpoint.run_id != run
             || !checkpoint.verified
-            || checkpoint.optimizer_step > latest_step
+            || previous.is_some_and(|last| {
+                boundary.step > last.step
+                    || (last.attempt == boundary.attempt
+                        && (boundary.job != last.job || boundary.watermark > last.watermark))
+            })
         {
             return Err(evidence_conflict(
                 "Checkpoint is not verified for this surviving run lineage",
             ));
         }
-        latest_step = checkpoint.optimizer_step;
-        if boundaries
-            .last()
-            .is_none_or(|last| last.attempt != checkpoint.attempt_id)
-        {
+        if previous.is_none_or(|last| last.attempt != boundary.attempt) {
             if boundaries.len() == MAX_STREAMS {
                 return Err(ApiError::invalid(
                     "Comparison attempt count exceeds its read limit",
@@ -181,22 +242,32 @@ async fn manifest(db: &Db, id: Uuid, head: Option<Uuid>) -> ApiResult<Manifest> 
                     "Checkpoint lineage repeats an attempt after a resume",
                 ));
             }
-            boundaries.push(boundary(&checkpoint)?);
+            boundaries.push(boundary);
         }
+        visit(&checkpoint, boundary)?;
+        previous = Some(boundary);
         current = checkpoint.parent_checkpoint_id;
     }
-    if latest_step != 0 {
+    if previous.is_none_or(|first| first.step != 0) {
         return Err(evidence_conflict(
             "Comparison lineage has no verified starting checkpoint",
         ));
     }
     boundaries.reverse();
+    Ok(boundaries)
+}
+
+async fn committed_receipts(
+    db: &Db,
+    run: Uuid,
+    boundaries: &[Boundary],
+) -> ApiResult<Vec<Vec<ValidationReceipt>>> {
     let mut remaining = MAX_OBSERVATIONS;
     let mut receipts = Vec::with_capacity(boundaries.len());
-    for boundary in &boundaries {
+    for boundary in boundaries {
         let rows = db
             .validation_receipts(
-                run.id,
+                run,
                 boundary.attempt,
                 boundary.watermark,
                 (remaining + 1) as u32,
@@ -208,14 +279,7 @@ async fn manifest(db: &Db, id: Uuid, head: Option<Uuid>) -> ApiResult<Manifest> 
         })?;
         receipts.push(rows);
     }
-    Ok(Manifest {
-        run: run.id,
-        head,
-        tokenizer: validation.data.tokenizer,
-        validation_interval: validation.every_steps.get(),
-        boundaries,
-        receipts,
-    })
+    Ok(receipts)
 }
 
 fn boundary(checkpoint: &CheckpointRecord) -> ApiResult<Boundary> {
@@ -252,6 +316,36 @@ impl Trajectory {
     }
 }
 
+fn read_metrics_prefix(
+    root: &Root,
+    run: Uuid,
+    boundary: Boundary,
+    bytes_remaining: &mut u64,
+    visit: impl FnMut(RawEvent, &[u8]),
+) -> ApiResult<String> {
+    let stream = StreamId::new(run, boundary.attempt, StreamKind::Metrics);
+    let path = PathBuf::from("runs")
+        .join(run.to_string())
+        .join("attempts")
+        .join(boundary.attempt.to_string())
+        .join(stream.stream.file_name());
+    let file = root.file(&path).map_err(|_| {
+        evidence_conflict("Committed metrics stream is missing or not a regular file")
+    })?;
+    let length = file.metadata().map_err(ApiError::internal)?.len();
+    let cap = (*bytes_remaining).min(MAX_STREAM_BYTES);
+    if length > cap {
+        return Err(ApiError::invalid(
+            "Comparison metrics exceed the read byte limit",
+        ));
+    }
+    *bytes_remaining -= length;
+    let digest =
+        visit_checkpoint_prefix_hashed(file, &path, stream, boundary.watermark, length, visit)
+            .map_err(|_| evidence_conflict("Checkpoint metric prefix failed integrity checks"))?;
+    Ok(Sha256Digest::from(digest).to_string())
+}
+
 fn read_curve(root: &Root, manifest: Manifest, bytes_remaining: &mut u64) -> ApiResult<Trajectory> {
     let mut observations = Vec::new();
     let mut sources = Vec::with_capacity(manifest.boundaries.len());
@@ -261,30 +355,12 @@ fn read_curve(root: &Root, manifest: Manifest, bytes_remaining: &mut u64) -> Api
     for (boundary, receipts) in manifest.boundaries.into_iter().zip(manifest.receipts) {
         let mut receipts = receipts.into_iter().peekable();
         let mut used_receipts = Vec::new();
-        let stream = StreamId::new(manifest.run, boundary.attempt, StreamKind::Metrics);
-        let path = PathBuf::from("runs")
-            .join(manifest.run.to_string())
-            .join("attempts")
-            .join(boundary.attempt.to_string())
-            .join(stream.stream.file_name());
-        let file = root.file(&path).map_err(|_| {
-            evidence_conflict("Committed metrics stream is missing or not a regular file")
-        })?;
-        let length = file.metadata().map_err(ApiError::internal)?.len();
-        let cap = (*bytes_remaining).min(MAX_STREAM_BYTES);
-        if length > cap {
-            return Err(ApiError::invalid(
-                "Comparison metrics exceed the read byte limit",
-            ));
-        }
-        *bytes_remaining -= length;
         let mut payload_error = None;
-        let digest = visit_checkpoint_prefix_hashed(
-            file,
-            &path,
-            stream,
-            boundary.watermark,
-            length,
+        let digest = read_metrics_prefix(
+            root,
+            manifest.run,
+            boundary,
+            bytes_remaining,
             |event, line| {
                 if payload_error.is_some() {
                     return;
@@ -301,7 +377,7 @@ fn read_curve(root: &Root, manifest: Manifest, bytes_remaining: &mut u64) -> Api
                 let result = (|| {
                     let payload: ValidationPayload = serde_json::from_value(event.payload)
                         .map_err(|_| evidence_conflict("Malformed validation record"))?;
-                    if payload.split != "validation" {
+                    if payload.split != "validation" || payload.retention.is_some() {
                         if receipt.is_some() {
                             return Err(evidence_conflict(
                                 "Resource receipt is not for held-out validation",
@@ -351,7 +427,7 @@ fn read_curve(root: &Root, manifest: Manifest, bytes_remaining: &mut u64) -> Api
                             boundary,
                             event.sequence,
                             step,
-                            line,
+                            Sha256Digest::of(line),
                             receipt,
                             &mut resources,
                             &mut bound_policy,
@@ -378,8 +454,7 @@ fn read_curve(root: &Root, manifest: Manifest, bytes_remaining: &mut u64) -> Api
                     payload_error = Some(error);
                 }
             },
-        )
-        .map_err(|_| evidence_conflict("Checkpoint metric prefix failed integrity checks"))?;
+        )?;
         if let Some(error) = payload_error {
             return Err(error);
         }
@@ -391,12 +466,15 @@ fn read_curve(root: &Root, manifest: Manifest, bytes_remaining: &mut u64) -> Api
         sources.push(StreamEvidence {
             attempt_id: boundary.attempt,
             inclusive_watermark: boundary.watermark,
-            prefix_sha256: Sha256Digest::from(digest).to_string(),
+            prefix_sha256: digest,
             validation_receipts: used_receipts,
         });
     }
     let (raw_coverage, evaluation_policy) = raw.ok_or_else(|| {
-        evidence_conflict("Run has no validation observation with verified raw byte coverage")
+        ApiError::conflict(
+            "comparison_unscored",
+            "Run has no validation observation with verified raw byte coverage",
+        )
     })?;
     let basis = Basis {
         raw_coverage,
@@ -426,13 +504,13 @@ fn apply_receipt(
     boundary: Boundary,
     sequence: u64,
     step: u64,
-    line: &[u8],
+    digest: Sha256Digest,
     receipt: ValidationReceipt,
     resources: &mut Resources,
     bound_policy: &mut Option<BoundEvidence>,
 ) -> ApiResult<ReceiptEvidence> {
-    let digest = Sha256Digest::of(line);
-    if receipt.job_id != boundary.job
+    if receipt.boundary.sequence != sequence
+        || receipt.job_id != boundary.job
         || receipt.boundary.optimizer_step != step
         || Sha256Digest::from(receipt.boundary.event_sha256) != digest
     {
@@ -500,7 +578,7 @@ mod tests {
                 boundary,
                 9,
                 17,
-                b"{\"optimizer_step\": 17}\n",
+                Sha256Digest::of(b"{\"optimizer_step\": 17}\n"),
                 receipt,
                 &mut resources,
                 &mut policy,
@@ -509,7 +587,16 @@ mod tests {
             "an equivalent JSON value with different bytes cannot borrow a receipt"
         );
         assert!(
-            apply_receipt(boundary, 9, 16, line, receipt, &mut resources, &mut policy).is_err(),
+            apply_receipt(
+                boundary,
+                9,
+                16,
+                Sha256Digest::of(line),
+                receipt,
+                &mut resources,
+                &mut policy
+            )
+            .is_err(),
             "a receipt is not transferable to a different step"
         );
         assert_eq!(
@@ -517,7 +604,16 @@ mod tests {
             "invalid receipts attach no resources"
         );
         assert!(
-            apply_receipt(boundary, 9, 17, line, receipt, &mut resources, &mut policy).is_ok(),
+            apply_receipt(
+                boundary,
+                9,
+                17,
+                Sha256Digest::of(line),
+                receipt,
+                &mut resources,
+                &mut policy
+            )
+            .is_ok(),
             "the exact committed bytes accept their own receipt"
         );
         assert_eq!(

@@ -38,6 +38,8 @@ pub enum MetricType {
     Float64,
     /// UTF-8 string.
     Utf8,
+    /// Boolean, without numeric coercion.
+    Boolean,
 }
 
 impl MetricType {
@@ -50,6 +52,7 @@ impl MetricType {
             MetricType::Float32 => "Float32",
             MetricType::Float64 => "Float64",
             MetricType::Utf8 => "Utf8",
+            MetricType::Boolean => "Boolean",
         }
     }
 
@@ -61,6 +64,7 @@ impl MetricType {
             }
             MetricType::Float32 | MetricType::Float64 => "a number",
             MetricType::Utf8 => "a string",
+            MetricType::Boolean => "a boolean",
         }
     }
 }
@@ -144,6 +148,27 @@ pub const METRIC_COLUMNS: &[MetricColumn] = &[
     col("effective_token_epochs", MetricType::Float64),
     col("open_buckets", MetricType::UInt16),
     col("muon_orthogonalization_ms", MetricType::UInt64),
+    col("stress_attempted_step", MetricType::UInt64),
+    col("stress_status", MetricType::Utf8),
+    col("stress_lr_multiplier", MetricType::Float64),
+    col("stress_loss_nats", MetricType::Float64),
+    col("stress_loss_reference_samples", MetricType::UInt64),
+    col("stress_loss_median_nats", MetricType::Float64),
+    col("stress_loss_spike", MetricType::Boolean),
+    col("stress_loss_spikes", MetricType::UInt64),
+    col("stress_gradient_norm", MetricType::Float64),
+    col("stress_gradient_samples", MetricType::UInt64),
+    col("stress_gradient_clipped", MetricType::UInt64),
+    col("stress_gradient_p50", MetricType::Float64),
+    col("stress_gradient_p95", MetricType::Float64),
+    col("stress_max_abs_activation", MetricType::Float64),
+    col("stress_max_abs_logit", MetricType::Float64),
+    col("stress_gate_samples", MetricType::UInt64),
+    col("stress_gate_saturated", MetricType::UInt64),
+    col("stress_gate_saturation_fraction", MetricType::Float64),
+    col("retention_phase", MetricType::Utf8),
+    col("retention_text_sum_nll", MetricType::Float64),
+    col("retention_loop_count", MetricType::UInt32),
 ];
 
 /// Name of the lossless payload column.
@@ -169,11 +194,13 @@ pub enum MetricValue {
     Float64(f64),
     /// UTF-8 string.
     Utf8(String),
+    /// Boolean outcome, not a count.
+    Boolean(bool),
 }
 
 impl MetricValue {
     /// Numeric value as `f64` (integers lose precision above 2^53); `None`
-    /// for strings.
+    /// for strings and booleans.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             MetricValue::UInt16(v) => Some(f64::from(*v)),
@@ -181,7 +208,7 @@ impl MetricValue {
             MetricValue::UInt64(v) => Some(*v as f64),
             MetricValue::Float32(v) => Some(f64::from(*v)),
             MetricValue::Float64(v) => Some(*v),
-            MetricValue::Utf8(_) => None,
+            MetricValue::Utf8(_) | MetricValue::Boolean(_) => None,
         }
     }
 
@@ -191,6 +218,7 @@ impl MetricValue {
             MetricValue::UInt16(_) | MetricValue::UInt32(_) | MetricValue::UInt64(_) => "integer",
             MetricValue::Float32(_) | MetricValue::Float64(_) => "number",
             MetricValue::Utf8(_) => "string",
+            MetricValue::Boolean(_) => "boolean",
         }
     }
 }
@@ -207,11 +235,21 @@ pub fn extract_metric(
     column: &str,
 ) -> Result<Option<MetricValue>, EventError> {
     let spec = metric_column(column).ok_or_else(|| EventError::UnknownColumn(column.to_owned()))?;
+    if let Some(field) = column.strip_prefix("stress_") {
+        return if kind == EventKind::Stress {
+            convert(payload.get(field), spec)
+        } else {
+            Ok(None)
+        };
+    }
     let nested = match column {
         "raw_coverage_sha256" => Some(("raw_coverage", "sha256")),
         "byte_coverage_policy" => Some(("raw_coverage", "policy")),
         "cumulative_valid_tokens" => Some(("training_progress", "valid_tokens")),
         "cumulative_model_flops" => Some(("training_progress", "estimated_model_flops")),
+        "retention_phase" => Some(("retention", "phase")),
+        "retention_text_sum_nll" => Some(("retention", "text_sum_nll")),
+        "retention_loop_count" => Some(("retention", "loop_count")),
         "eligible_raw_targets"
         | "eligible_raw_bytes"
         | "eligible_documents"
@@ -281,6 +319,8 @@ fn convert(raw: Option<&Value>, spec: &MetricColumn) -> Result<Option<MetricValu
         found: describe(raw),
     };
     match (spec.ty, raw) {
+        (MetricType::Boolean, Value::Bool(v)) => Ok(Some(MetricValue::Boolean(*v))),
+        (MetricType::Boolean, _) => Err(mismatch()),
         (MetricType::Utf8, Value::String(s)) => Ok(Some(MetricValue::Utf8(s.clone()))),
         (MetricType::Utf8, _) => Err(mismatch()),
         (MetricType::Float32, Value::Number(n)) => n

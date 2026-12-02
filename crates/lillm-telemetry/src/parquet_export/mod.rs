@@ -2,7 +2,7 @@
 //! row A22).
 //!
 //! JSONL is canonical; the Parquet file is a regenerable derived artefact
-//! with the current typed schema `lillm.events.v3` ([`arrow_schema`]).
+//! with the current typed schema `lillm.events.v4` ([`arrow_schema`]).
 //! Nothing here writes to the source logs.
 //!
 //! # Behaviour
@@ -68,10 +68,10 @@ use crate::jsonl::{ExportSnapshot, JsonlError};
 pub use schema::{Row, arrow_schema, arrow_schema_json, row_at};
 
 /// Schema version of the export (manifest layout and Arrow schema).
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Revision of the exporter logic, recorded in the manifest and footer.
-pub const EXPORTER_REVISION: &str = "4";
+pub const EXPORTER_REVISION: &str = "5";
 
 /// Batch/row-group bound used when a request leaves `max_batch_rows` at `0`.
 pub const DEFAULT_MAX_BATCH_ROWS: usize = 8192;
@@ -1060,7 +1060,7 @@ mod tests {
             std::fs::metadata(&outcome.parquet_path).unwrap().len()
         );
         assert_eq!(manifest.arrow_schema_json, arrow_schema_json());
-        assert_eq!(manifest.arrow_schema_json["name"], "lillm.events.v3");
+        assert_eq!(manifest.arrow_schema_json["name"], "lillm.events.v4");
         let src = &manifest.sources[0];
         assert_eq!(
             (src.inclusive_watermark, src.records, src.is_active_snapshot),
@@ -1181,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn older_snapshots_remain_readable_without_new_timing_columns() {
+    fn older_snapshots_remain_readable_without_new_columns() {
         use parquet::basic::ZstdLevel;
         use parquet::file::{metadata::KeyValue, properties::WriterProperties};
 
@@ -1198,7 +1198,7 @@ mod tests {
         rows.push(Row::from_event(StreamKind::Metrics, &event, 0).unwrap());
         let batch = rows.take_batch(arrow_schema()).unwrap();
 
-        for name in ["lillm.events.v1", "lillm.events.v2"] {
+        for name in ["lillm.events.v1", "lillm.events.v2", "lillm.events.v3"] {
             let legacy = schema::schema_by_name(name).unwrap();
             let payload = batch.num_columns() - 1;
             let keep = legacy.fields().len() - 1;
@@ -1236,9 +1236,10 @@ mod tests {
             );
             assert_eq!(
                 decoded[0].metric("forward_backward_host_ms"),
-                None,
-                "{name} must not invent timing"
+                (name == "lillm.events.v3").then_some(&MetricValue::UInt64(8)),
+                "{name} preserves timing only when its schema contains it"
             );
+            assert_eq!(decoded[0].metric("stress_status"), None);
         }
     }
 
@@ -1367,6 +1368,11 @@ mod tests {
                         sha256: "a1".repeat(32),
                         policy: crate::events::ByteCoveragePolicy::ScoredNaturalTargetsV1,
                     }),
+                    retention: Some(crate::events::RetentionEvidence {
+                        phase: crate::events::RetentionPhase::Trained,
+                        text_sum_nll: Some(12.5),
+                        loop_count: Some(3),
+                    }),
                     training_progress: Some(crate::events::EvaluationTrainingProgress {
                         valid_tokens: 9_007_199_254_740_993,
                         estimated_model_flops: 123.5,
@@ -1385,6 +1391,17 @@ mod tests {
                 &clock,
             )
             .unwrap();
+            log.append(
+                EventKind::Stress,
+                &json!({
+                    "attempted_step": 4, "status": "committed", "lr_multiplier": 1.5,
+                    "loss_reference_samples": 3, "loss_spike": false, "loss_spikes": 0,
+                    "gradient_samples": 4, "gradient_clipped": 0, "max_abs_logit": 7.5,
+                    "gate_samples": 0, "gate_saturated": 0,
+                }),
+                &clock,
+            )
+            .unwrap();
             log.close().unwrap();
             stream.path_in(dir.path())
         };
@@ -1395,7 +1412,7 @@ mod tests {
             8192,
         );
         let rows = read_rows(&outcome.parquet_path);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].metric("ce_nats"), Some(&MetricValue::Float64(2.5)));
         assert_eq!(rows[0].metric("perplexity"), None);
         assert_eq!(rows[0].metric("bpb"), Some(&MetricValue::Float64(0.75)));
@@ -1425,6 +1442,29 @@ mod tests {
             Some(&MetricValue::Float64(123.5))
         );
         assert_eq!(rows[1].metric("cumulative_model_flops"), None);
+        assert_eq!(
+            rows[0].metric("retention_phase"),
+            Some(&MetricValue::Utf8("trained".into()))
+        );
+        assert_eq!(
+            rows[0].metric("retention_text_sum_nll"),
+            Some(&MetricValue::Float64(12.5))
+        );
+        assert_eq!(
+            rows[0].metric("retention_loop_count"),
+            Some(&MetricValue::UInt32(3))
+        );
+        assert_eq!(rows[1].metric("retention_phase"), None);
+        assert_eq!(rows[0].metric("stress_loss_spike"), None);
+        assert_eq!(
+            rows[2].metric("stress_loss_spike"),
+            Some(&MetricValue::Boolean(false))
+        );
+        assert_eq!(
+            rows[2].metric("stress_max_abs_logit"),
+            Some(&MetricValue::Float64(7.5))
+        );
+        assert_eq!(rows[2].metric("stress_max_abs_activation"), None);
         assert_eq!(
             rows[0].payload_json.parse::<serde_json::Value>().unwrap()["payload"]["n_valid_tokens"],
             json!(99)

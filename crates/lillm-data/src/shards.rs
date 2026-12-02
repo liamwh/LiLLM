@@ -148,62 +148,79 @@ pub struct ShardSet {
     digest: [u8; 32],
 }
 
+impl ShardManifest {
+    /// Raw next-target positions in one full pass: every stored token except
+    /// one BOS and one EOS per document. Validation requires at least three
+    /// stored tokens per document, so the difference is never negative.
+    pub fn eligible_raw_targets(&self) -> TokenCount {
+        TokenCount::new(self.tokens.get() - 2 * self.documents)
+    }
+}
+
+/// Validates one already read split manifest document, such as one opened
+/// through a symlink-free descriptor, without loading any token shard. The
+/// caller addresses the listed shards itself.
+pub fn validate_manifest(bytes: &[u8]) -> Result<ShardManifest, ShardError> {
+    let manifest: ShardManifest = serde_json::from_slice(bytes)?;
+    validate_build(manifest.split, manifest.vocab_size, manifest.build)?;
+    if manifest.format != SHARD_MANIFEST_FORMAT
+        || manifest.dtype != "u16"
+        || manifest.endian != "little"
+        || fsutil::parse_digest32(&manifest.source_documents_sha256).is_none()
+        || manifest.shards.is_empty()
+        || manifest.text_bytes == 0
+    {
+        return Err(ShardError::Invalid(
+            "invalid shard manifest metadata".into(),
+        ));
+    }
+    let mut tokens = TokenCount::ZERO;
+    let mut documents = 0u64;
+    for shard in &manifest.shards {
+        if fsutil::parse_digest32(&shard.file.sha256).is_none()
+            || shard.file.path != format!("{}.lts", shard.file.sha256)
+            || shard.documents == 0
+            || shard.tokens.get() / 3 < shard.documents
+            || shard.file.bytes > manifest.build.max_shard_bytes as u64
+            || format::encoded_len(shard.documents, shard.tokens.get()) != Some(shard.file.bytes)
+        {
+            return Err(ShardError::Invalid(format!(
+                "invalid shard manifest entry {}",
+                shard.file.path
+            )));
+        }
+        tokens = tokens.checked_add(shard.tokens)?;
+        documents = documents
+            .checked_add(shard.documents)
+            .ok_or_else(|| ShardError::Invalid("document count overflow".into()))?;
+    }
+    if tokens != manifest.tokens
+        || documents != manifest.documents
+        || manifest
+            .build
+            .train_token_limit
+            .is_some_and(|limit| tokens > limit)
+        || manifest
+            .build
+            .max_documents
+            .is_some_and(|limit| documents > limit)
+    {
+        return Err(ShardError::Invalid("invalid shard manifest totals".into()));
+    }
+    Ok(manifest)
+}
+
 impl ShardSet {
     /// Opens and validates a manifest without loading any token shard.
     pub fn open(root: &Path) -> Result<Self, ShardError> {
         let path = root.join("manifest.json");
         let bytes = fsutil::read_manifest(&path).map_err(io_error(&path))?;
-        let manifest: ShardManifest = serde_json::from_slice(&bytes)?;
-        validate_build(manifest.split, manifest.vocab_size, manifest.build)?;
-        if manifest.format != SHARD_MANIFEST_FORMAT
-            || manifest.dtype != "u16"
-            || manifest.endian != "little"
-            || fsutil::parse_digest32(&manifest.source_documents_sha256).is_none()
-            || manifest.shards.is_empty()
-            || manifest.text_bytes == 0
-        {
-            return Err(ShardError::Invalid(
-                "invalid shard manifest metadata".into(),
-            ));
-        }
-        let mut tokens = TokenCount::ZERO;
-        let mut documents = 0u64;
-        for shard in &manifest.shards {
-            if fsutil::parse_digest32(&shard.file.sha256).is_none()
-                || shard.file.path != format!("{}.lts", shard.file.sha256)
-                || shard.documents == 0
-                || shard.tokens.get() / 3 < shard.documents
-                || shard.file.bytes > manifest.build.max_shard_bytes as u64
-                || format::encoded_len(shard.documents, shard.tokens.get())
-                    != Some(shard.file.bytes)
-            {
-                return Err(ShardError::Invalid(format!(
-                    "invalid shard manifest entry {}",
-                    shard.file.path
-                )));
-            }
-            tokens = tokens.checked_add(shard.tokens)?;
-            documents = documents
-                .checked_add(shard.documents)
-                .ok_or_else(|| ShardError::Invalid("document count overflow".into()))?;
-        }
-        if tokens != manifest.tokens
-            || documents != manifest.documents
-            || manifest
-                .build
-                .train_token_limit
-                .is_some_and(|limit| tokens > limit)
-            || manifest
-                .build
-                .max_documents
-                .is_some_and(|limit| documents > limit)
-        {
-            return Err(ShardError::Invalid("invalid shard manifest totals".into()));
-        }
+        let manifest = validate_manifest(&bytes)?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
         Ok(Self {
             root: root.to_path_buf(),
             manifest,
-            digest: Sha256::digest(&bytes).into(),
+            digest,
         })
     }
 

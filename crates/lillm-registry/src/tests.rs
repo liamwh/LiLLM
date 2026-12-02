@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -14,6 +15,11 @@ use uuid::Uuid;
 
 use super::*;
 use crate::db::Column;
+use crate::records::StatisticalModelRecord;
+use crate::specs::{
+    DeviceSelection, JobEnvelope, JobSpec, StatisticalFitLimits, StatisticalOrder,
+    StatisticalSource,
+};
 
 fn job(kind: JobKind, key: Option<&str>, priority: i32, requires_cuda: bool) -> NewJob {
     NewJob {
@@ -199,6 +205,382 @@ async fn registry_fixture(db: &Db) -> RegistryFixture {
         checkpoint,
         export,
     }
+}
+
+#[tokio::test]
+async fn statistical_migration_preserves_populated_queue_foreign_keys_and_receipts() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("registry.sqlite3");
+    let pool = migration::open(&path).await.unwrap();
+    let previous = &combined_migrations()[..combined_migrations().len() - 1];
+    assert_eq!(previous.last().unwrap().version, 1002);
+    migration::apply(&pool, previous).await.unwrap();
+    let run = Uuid::now_v7();
+    let primary = Uuid::now_v7();
+    let checkpoint = Uuid::now_v7();
+    let attempt = Uuid::now_v7();
+    let export = Uuid::now_v7();
+    let reservation = Uuid::now_v7();
+    sqlx::query("INSERT INTO datasets VALUES ('dataset', 'fixture', 'ready', '{}', ?1)")
+        .bind(STALE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO tokenizers VALUES ('tokenizer', 'fixture', 'dataset', 'ready', '{}', ?1)",
+    )
+    .bind(STALE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO model_configs VALUES (?1, '', '{}', 0, 'dense', 'fixture')")
+        .bind("b".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id, kind, stage, config_digest, config_toml, dataset_id, tokenizer_id,
+             seed, status, created_at, attempt_count, lineage_json)
+         VALUES (?1, 'pretrain', 'fixture', ?2, '', 'dataset', 'tokenizer', '7', 'queued', ?3, 0, '{}')",
+    )
+    .bind(run.encode()).bind("b".repeat(64)).bind(STALE).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO workers (worker_id, hostname, pid, cuda, versions_json, last_heartbeat_at, state)
+         VALUES ('worker', 'fixture', 1, 0, '{}', ?1, 'online')",
+    )
+    .bind(STALE).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, status, run_id, payload, priority, idempotency_key, created_at)
+         VALUES (?1, 'pretrain', 'queued', ?2, '{\"requires_cuda\":false}', 2, 'old-key', ?3)",
+    )
+    .bind(primary.encode()).bind(run.encode()).bind(STALE).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE jobs SET status = 'running', claimed_by = 'worker', fence = 7, attempt = 1,
+            started_at = ?2, heartbeat_at = ?2, progress_json = '{\"step\":17}' WHERE id = ?1",
+    )
+    .bind(primary.encode())
+    .bind(STALE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO idempotency_keys VALUES ('old-key', ?1, ?2)")
+        .bind(primary.encode())
+        .bind(STALE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO checkpoints VALUES (?1, ?2, ?3, ?4, 17, 'periodic', ?5, 37, '{}', NULL, ?6, 1)",
+    )
+    .bind(checkpoint.encode()).bind(run.encode()).bind(attempt.encode()).bind(primary.encode())
+    .bind("c".repeat(64)).bind(STALE).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE runs SET last_checkpoint_id = ?1 WHERE id = ?2")
+        .bind(checkpoint.encode())
+        .bind(run.encode())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO exports (id, kind, format, source_checkpoint_id, source_run_ids, request_json,
+              status, runtime_versions_json, created_at)
+         VALUES (?1, 'model', 'safe_tensors', ?2, '[]', '{}', 'running', '{}', ?3)",
+    )
+    .bind(export.encode())
+    .bind(checkpoint.encode())
+    .bind(STALE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, status, payload, priority, created_at)
+         VALUES (?1, 'export_model', 'running', json_object('export_id', ?2), 0, ?3)",
+    )
+    .bind(Uuid::now_v7().encode())
+    .bind(export.encode())
+    .bind(STALE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO energy_approvals (id, source_kind, tariff_micro_eur_per_kwh, bound_watts_milli,
+             approved_by, provenance, valid_from, valid_until, allow_reserve, fixture)
+         VALUES ('approval', 'conservative_bound', 3600000, 1000000, 'test', '{}', ?1, ?1, 0, 0)",
+    )
+    .bind(STALE).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO energy_reservations (id, job_id, run_id, approval_id, reserved_at, max_micro_eur,
+             remaining_micro_eur, shutdown_margin_micro_eur, status, fixture)
+         VALUES (?1, ?2, ?3, 'approval', ?4, 100, 100, 10, 'held', 0)",
+    )
+    .bind(reservation.encode()).bind(primary.encode()).bind(run.encode()).bind(STALE)
+    .execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO energy_validation_receipts
+             (run_id, attempt_id, sequence, optimizer_step, event_sha256, reservation_id, elapsed_ms)
+         VALUES (?1, ?2, 3, 17, zeroblob(32), ?3, 5)",
+    )
+    .bind(run.encode()).bind(attempt.encode()).bind(reservation.encode()).execute(&pool).await.unwrap();
+    let rows = sqlx::query_as::<_, JobRecord>("SELECT * FROM jobs ORDER BY created_at, id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let old_migrations = migration::applied(&pool).await.unwrap();
+    let old_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema WHERE tbl_name = 'jobs' AND type = 'index' ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    let db = Db::open(&path).await.unwrap();
+    let registry = db.registry();
+    let queue = db.jobs();
+    let migrations = migration::applied(db.pool()).await.unwrap();
+    assert_eq!(
+        migrations.split_last().unwrap().1,
+        old_migrations.as_slice()
+    );
+    assert_eq!(
+        sqlx::query_as::<_, JobRecord>("SELECT * FROM jobs ORDER BY created_at, id")
+            .fetch_all(db.pool())
+            .await
+            .unwrap(),
+        rows
+    );
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema WHERE tbl_name = 'jobs' AND type = 'index'
+           AND name <> 'jobs_statistical_fit_target' ORDER BY name",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(indexes, old_indexes);
+    let receipts = db.validation_receipts(run, attempt, 3, 10).await.unwrap();
+    assert_eq!(receipts[0].job_id, primary);
+    assert_eq!(receipts[0].boundary.optimizer_step, 17);
+    assert_eq!(receipts[0].elapsed_ms, Some(5));
+    assert_eq!(
+        registry
+            .get_idempotency_key("old-key")
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        primary
+    );
+    assert_eq!(
+        registry
+            .get_export(export)
+            .await
+            .unwrap()
+            .unwrap()
+            .source_checkpoint_id,
+        Some(checkpoint)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pragma_foreign_key_check")
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        sqlx::query("DELETE FROM jobs WHERE id = ?1")
+            .bind(primary.encode())
+            .execute(db.pool())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        queue.enqueue(NewJob {
+            payload: json!({"export_id": export}),
+            ..job(JobKind::ExportModel, None, 0, false)
+        }).await,
+        Err(RegistryError::ExportJobConflict(id)) if id == export
+    ));
+    queue
+        .complete(primary, "worker", 7, json!({"ok": true}))
+        .await
+        .unwrap();
+    let run = sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT status, attempt_count, last_checkpoint_id FROM runs WHERE id = ?1",
+    )
+    .bind(run.encode())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        run,
+        ("completed".into(), 1, checkpoint.to_string()),
+        "the old fence and run projection still work after rebuilding jobs"
+    );
+}
+
+#[tokio::test]
+async fn statistical_model_publication_needs_the_live_fit_and_owns_the_id() {
+    let db = Db::open_in_memory().await.unwrap();
+    let fixture = registry_fixture(&db).await;
+    let queue = db.jobs();
+    let registry = db.registry();
+    let worker = worker(1, false);
+    let model_id = Uuid::now_v7();
+    let source = StatisticalSource {
+        rows: NonZeroU64::MIN,
+        seed: 678,
+        epochs: NonZeroUsize::MIN,
+        comparator_run_id: Some(fixture.run.id),
+    };
+    let fit = |key| NewJob {
+        payload: serde_json::to_value(JobEnvelope::new(
+            JobSpec::StatisticalFit {
+                model_id,
+                dataset_id: fixture.dataset.id,
+                tokenizer_id: fixture.tokenizer.id,
+                source,
+                order: StatisticalOrder::Bigram,
+                alpha: 0.5,
+                limits: StatisticalFitLimits {
+                    max_valid_tokens: NonZeroU64::new(4).unwrap(),
+                    max_batches: NonZeroU64::MIN,
+                    max_elapsed_ms: NonZeroU64::MIN,
+                    max_entries: NonZeroU64::new(2).unwrap(),
+                },
+            },
+            DeviceSelection::Cpu,
+            None,
+        ))
+        .unwrap(),
+        ..job(JobKind::StatisticalFit, Some(key), 0, false)
+    };
+    let claim_fit = || queue.claim_next_with_kinds(&worker, &[JobKind::StatisticalFit]);
+    let first = enqueue(&queue, fit("first-fit")).await;
+    assert_eq!(
+        queue.enqueue(fit("first-fit")).await.unwrap(),
+        EnqueueOutcome::Existing(first.clone())
+    );
+    assert!(matches!(
+        queue.enqueue(fit("competing-fit")).await,
+        Err(RegistryError::StatisticalFitConflict(id)) if id == model_id
+    ));
+    let cancelled = claim_fit().await.unwrap().unwrap();
+    queue.request_cancel(first.id, "test").await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let staged = root.path().join("pending");
+    let contents = b"staged counts fixture";
+    std::fs::write(&staged, contents).unwrap();
+    let artifact_digest = "d".repeat(64);
+    let published = root.path().join(&artifact_digest);
+    let publish = || std::fs::rename(&staged, &published);
+    let mut record = StatisticalModelRecord {
+        id: model_id,
+        format_version: 1,
+        artifact_digest,
+        bytes: contents.len() as u64,
+        dataset_id: fixture.dataset.id,
+        tokenizer_id: fixture.tokenizer.id,
+        source,
+        fit_job_id: first.id,
+        facts: json!({
+            "model_id": model_id,
+            "order": "bigram",
+            "alpha": 0.5,
+            "split": "train",
+            "data": {"dataset": "e".repeat(64), "tokenizer": "f".repeat(64)},
+            "valid_targets": 4,
+            "batches": 1,
+            "entries": 2,
+            "stop": "token_limit",
+        }),
+        created_at: Timestamp::now(),
+    };
+    assert!(matches!(
+        registry.for_attempt(&cancelled).publish_statistical_model(&record, &published, publish).await,
+        Err(RegistryError::StaleFence(id)) if id == first.id
+    ));
+    queue
+        .finish_cancelled(first.id, &cancelled.worker_id, cancelled.fence)
+        .await
+        .unwrap();
+    let failed = enqueue(&queue, fit("failed-fit")).await;
+    let failed_claim = claim_fit().await.unwrap().unwrap();
+    queue
+        .fail(
+            failed.id,
+            &failed_claim.worker_id,
+            failed_claim.fence,
+            json!({}),
+        )
+        .await
+        .unwrap();
+
+    let final_job = enqueue(&queue, fit("final-fit")).await;
+    let claim = claim_fit().await.unwrap().unwrap();
+    record.fit_job_id = final_job.id;
+    let live = registry.for_attempt(&claim);
+    let mut bad_record = record.clone();
+    bad_record.facts["split"] = "validation".into();
+    assert!(
+        !live
+            .publish_statistical_model(&bad_record, &published, publish)
+            .await
+            .unwrap()
+    );
+    assert!(staged.exists() && !published.exists());
+    let missing = root.path().join("missing");
+    assert!(matches!(
+        live.publish_statistical_model(&record, &published, || std::fs::rename(
+            &missing, &published
+        ))
+        .await,
+        Err(RegistryError::Filesystem { .. })
+    ));
+    assert!(
+        registry
+            .get_statistical_model(model_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        live.publish_statistical_model(&record, &published, publish)
+            .await
+            .unwrap()
+    );
+    assert_eq!(std::fs::read(&published).unwrap(), contents);
+    assert_eq!(
+        registry
+            .get_statistical_model(model_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&record)
+    );
+    assert_eq!(
+        registry
+            .list_statistical_models(Page::default())
+            .await
+            .unwrap(),
+        vec![record.clone()]
+    );
+    assert!(
+        !live
+            .publish_statistical_model(&record, &published, publish)
+            .await
+            .unwrap()
+    );
+    queue
+        .complete(
+            final_job.id,
+            &claim.worker_id,
+            claim.fence,
+            json!({"model_id": model_id}),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        queue.enqueue(fit("new-fit")).await,
+        Err(RegistryError::StatisticalFitConflict(id)) if id == model_id
+    ));
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ use lillm_core::config::ModelConfig;
 use lillm_data::batching::{BatchConfig, CurriculumPlan};
 use lillm_data::curriculum::{DifficultyScores, load_difficulty};
 use lillm_data::dataset::{CorpusManifest, Split};
+use lillm_data::prepared::verify_source;
 use lillm_data::tokenizer::BpeTokenizer;
 use lillm_registry::specs::DeviceSelection;
 use lillm_registry::{CheckpointRecord, JobKind, Registry, RunRecord};
@@ -14,7 +15,7 @@ use lillm_train::pretrain::{BatchSource, ShardSource};
 use uuid::Uuid;
 
 use super::{Result, invalid};
-use crate::data_jobs::{PreparedManifest, load_registered_corpus, load_registered_tokenizer};
+use crate::data_jobs::{PreparedDataset, load_registered_corpus, load_registered_tokenizer};
 
 pub(super) fn check_device(recipe: DeviceConfig, envelope: DeviceSelection) -> Result<()> {
     match (recipe, envelope) {
@@ -94,7 +95,7 @@ impl Tokenizer {
 
 pub(super) struct Prepared {
     corpus: CorpusManifest,
-    collection: PreparedManifest,
+    collection: PreparedDataset,
     pub tokenizer: Tokenizer,
 }
 
@@ -111,7 +112,7 @@ impl Prepared {
             .ok_or_else(|| invalid(format!("dataset {dataset} not found")))?;
         let corpus = load_registered_corpus(home, &record)?.manifest().clone();
         let tokenizer_bits = Tokenizer::load(home, registry, tokenizer).await?;
-        let collection = PreparedManifest::open(home, dataset, tokenizer)?;
+        let collection = PreparedDataset::open(home, dataset, tokenizer)?;
         Ok(Self {
             corpus,
             collection,
@@ -120,7 +121,7 @@ impl Prepared {
     }
 
     pub(super) fn sequence_len(&self) -> u32 {
-        self.collection.seq_len
+        self.collection.manifest.sequence_len()
     }
 
     pub(super) fn identity(&self, split: Split) -> Result<DataIdentity> {
@@ -132,17 +133,13 @@ impl Prepared {
 
     fn checked_shards(&self, split: Split) -> Result<lillm_data::shards::ShardSet> {
         let shards = self.collection.open_split(split)?;
-        let m = shards.manifest();
-        let expected = &self.corpus.splits[split as usize];
-        if m.split != split
-            || m.dataset_id != self.corpus.dataset_id
-            || m.provenance != self.corpus.provenance
-            || m.source_documents_sha256 != expected.documents_sha256
-        {
-            return Err(invalid(
-                "prepared shards do not bind the exact registered corpus split",
-            ));
-        }
+        verify_source(
+            split,
+            shards.manifest(),
+            &self.corpus,
+            self.tokenizer.digest.into(),
+            self.tokenizer.model.vocab_size(),
+        )?;
         Ok(shards)
     }
 
@@ -183,10 +180,21 @@ impl Prepared {
         self.shard_source(model, identity, split, plan, None)
     }
 
+    pub(super) fn statistical_source(
+        &self,
+        split: Split,
+        rows: NonZeroU64,
+        seed: u64,
+        epochs: NonZeroUsize,
+    ) -> Result<ShardSource<'_>> {
+        let plan = self.batch_plan(rows, seed, epochs)?;
+        ShardSource::new(self.checked_shards(split)?, plan, &self.tokenizer.model)
+    }
+
     fn batch_plan(&self, rows: NonZeroU64, seed: u64, epochs: NonZeroUsize) -> Result<BatchConfig> {
         Ok(BatchConfig {
             rows: NonZeroUsize::try_from(usize::try_from(rows.get())?)?,
-            sequence_len: NonZeroUsize::try_from(self.collection.seq_len as usize)?,
+            sequence_len: NonZeroUsize::try_from(self.sequence_len() as usize)?,
             seed,
             epochs,
         })

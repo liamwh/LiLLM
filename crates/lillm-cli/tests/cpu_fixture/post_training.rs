@@ -13,13 +13,17 @@ use lillm_data::dataset::Split;
 use lillm_data::fixtures::{PostTrainingFixture, ResponseTokens, encode_response};
 use lillm_data::tokenizer::{BpeTokenizer, ChatTemplate};
 use lillm_registry::specs::{DeviceSelection, JobEnvelope, JobSpec};
-use lillm_registry::{CancelOutcome, CheckpointRecord, Db, JobRecord, JobStatus, Page, RunRecord};
+use lillm_registry::{
+    CancelOutcome, CheckpointRecord, Db, JobKind, JobRecord, JobStatus, Page, RunRecord,
+};
 use lillm_server::{ServerConfig, router};
 use lillm_telemetry::events::{EventKind, PostTrainMetricsPayload, ResumePayload};
 use lillm_telemetry::ledger::{Ledger, Owner};
 use lillm_train::checkpoint::{self, Stage};
+use lillm_train::config::TrainConfig;
 use lillm_train::optim::Group;
 use lillm_train::posttrain::data::{BatchLayout, ResponseBatch, ResponseExample};
+use lillm_train::posttrain::grpo::{RolloutAudit, story_prompt_fixture};
 use lillm_train::posttrain::{LoraConfig, LoraTrainer, StageOptimisation};
 use serde::Deserialize;
 use serde_json::Value;
@@ -37,7 +41,7 @@ const COMMON: &str = "max_steps=4\ncheckpoint_every=1\n\
 const ADAPTER: &str = "[lora]\nrank=2\nalpha=4.0\nseed=23\ntargets=['q', 'v']\n";
 
 #[tokio::test]
-async fn sft_and_lora_branch_through_cpu_worker() {
+async fn post_training_branches_through_cpu_worker() {
     exercise_training(Fixture::PostTraining).await;
 }
 
@@ -92,7 +96,17 @@ pub(super) async fn verify(
     ))
     .await
     .unwrap();
-    let lora_job = submit_api(&app, db, &lora).await;
+    let lora_job = submit_api(
+        &app,
+        db,
+        JobSpec::Lora {
+            run_id: lora.id,
+            config_toml: lora.config_toml.clone(),
+            resume_checkpoint_id: None,
+        },
+        lora.id,
+    )
+    .await;
     let control = (&fixture, &tokenizer, &unchanged, base);
     let full_checkpoint = verify_branch(home, db, control, &full_job, Stage::Sft).await;
     let lora_checkpoint = verify_branch(home, db, control, &lora_job, Stage::Lora).await;
@@ -116,6 +130,17 @@ pub(super) async fn verify(
         &lora_dir,
     )
     .await;
+
+    verify_policy_branches(
+        home,
+        db,
+        ledger,
+        &app,
+        (&fixture, &tokenizer),
+        &full_checkpoint,
+    )
+    .await;
+    verify_distillation(home, db, ledger, pretrain, base, (&fixture, &tokenizer)).await;
 
     let generated = job(
         home,
@@ -176,17 +201,9 @@ fn train_args<'a>(stage: &'a str, path: &'a str, run: &'a str) -> [&'a str; 6] {
     ["train", stage, "--config", path, "--run", run]
 }
 
-async fn submit_api(app: &axum::Router, db: &Db, run: &RunRecord) -> JobRecord {
-    let envelope = JobEnvelope::new(
-        JobSpec::Lora {
-            run_id: run.id,
-            config_toml: run.config_toml.clone(),
-            resume_checkpoint_id: None,
-        },
-        DeviceSelection::Cpu,
-        None,
-    )
-    .with_idempotency_key(format!("fixture-lora-{}", run.id));
+async fn submit_api(app: &axum::Router, db: &Db, spec: JobSpec, id: Uuid) -> JobRecord {
+    let envelope = JobEnvelope::new(spec, DeviceSelection::Cpu, None)
+        .with_idempotency_key(format!("fixture-stage-{id}"));
     let response = app
         .clone()
         .oneshot(
@@ -220,7 +237,7 @@ async fn submit_api(app: &axum::Router, db: &Db, run: &RunRecord) -> JobRecord {
         }
     })
     .await
-    .expect("API LoRA job must execute, not remain queued")
+    .expect("API stage job must execute, not remain queued")
 }
 
 async fn get_run(db: &Db, id: Uuid) -> RunRecord {
@@ -253,6 +270,506 @@ fn metric(row: &PostTrainMetricsPayload, name: &str) -> f64 {
         .find(|entry| entry.group == name)
         .unwrap()
         .value
+}
+
+async fn verify_policy_branches(
+    home: &Path,
+    db: &Db,
+    ledger: &Ledger,
+    app: &axum::Router,
+    data: (&PostTrainingFixture, &BpeTokenizer),
+    base: &CheckpointRecord,
+) {
+    let (fixture, tokenizer) = data;
+    let base_dir = directory(home, base);
+    let (control, original) = checkpoint::load_model(&base_dir, &Device::flex()).unwrap();
+    let original_run = get_run(db, base.run_id).await;
+    let dpo = recipe(home, "dpo", "[dpo]\nbeta=0.3\n");
+    let grpo = recipe(
+        home,
+        "grpo",
+        "[grpo]\nseed=23\n[grpo.rollout]\ngroup_size=2\nmax_new_tokens=4\nrollout_epochs=2\n",
+    );
+    let mut checkpoints = Vec::new();
+    for (stage, method, path) in [(Stage::Dpo, "dpo", &dpo), (Stage::Grpo, "grpo", &grpo)] {
+        let run = register(home, method, path, base.id);
+        let continuous = if stage == Stage::Dpo {
+            submit_api(
+                app,
+                db,
+                JobSpec::Dpo {
+                    run_id: run.id,
+                    config_toml: run.config_toml.clone(),
+                    resume_checkpoint_id: None,
+                },
+                run.id,
+            )
+            .await
+        } else {
+            job(home, &train_args(method, path, &run.id.to_string()))
+        };
+        let (summary, terminal, terminal_id) =
+            verify_native_stage(home, db, &run, stage, base).await;
+        checkpoints.push((run.id, terminal_id));
+        check_distinct_splits(&summary);
+        for split in ["validation", "test"] {
+            let baseline = &summary["unchanged"][split];
+            let trained = &summary["trained"][split];
+            assert!(
+                baseline["retention"]["bits_per_byte"].as_f64().unwrap() > 0.0,
+                "source BPB is measured on the original corpus"
+            );
+            assert_eq!(
+                baseline["retention"]["raw_coverage"], trained["retention"]["raw_coverage"],
+                "retention compares identical natural target bytes"
+            );
+        }
+        let steps = step_metrics(home, &continuous);
+        assert_eq!(
+            steps.len(),
+            STEPS as usize,
+            "one real optimiser report per configured update"
+        );
+        if stage == Stage::Dpo {
+            let first = fixture.examples(Split::Train).next().unwrap();
+            let logp = |text| {
+                -nll(
+                    &control,
+                    encode_response(tokenizer, &first.prompt, text, 192).unwrap(),
+                )
+                .0
+            };
+            assert_near(
+                metric(&steps[0], "dpo_loss"),
+                std::f64::consts::LN_2,
+                1e-6,
+                "policy starts at its exact reference",
+            );
+            assert_near(
+                metric(&steps[0], "chosen_logp"),
+                logp(&first.chosen),
+                1e-4,
+                "DPO uses summed chosen response log probabilities",
+            );
+            assert_near(
+                metric(&steps[0], "rejected_logp"),
+                logp(&first.rejected),
+                1e-4,
+                "DPO uses summed rejected response log probabilities",
+            );
+            assert!(
+                steps.iter().all(|row| metric(row, "update_l2") > 0.0),
+                "pairwise training moves the policy"
+            );
+            assert_near(
+                summary["unchanged"]["test"]["objective"]["loss"]
+                    .as_f64()
+                    .unwrap(),
+                std::f64::consts::LN_2,
+                1e-6,
+                "held-out DPO control starts at its reference",
+            );
+        } else {
+            let train_audits = rollout_audits(home, &continuous, "training");
+            assert_eq!(train_audits.len(), 2, "two epochs reuse each frozen group");
+            for (index, audit) in train_audits.iter().enumerate() {
+                assert_eq!(
+                    audit.policy_step.get(),
+                    (index * 2) as u64,
+                    "snapshot step is before both group epochs"
+                );
+                assert_eq!(
+                    audit.prompt_id,
+                    story_prompt_fixture(Split::Train)[index].id,
+                    "only train prompts can update GRPO"
+                );
+                assert_near(
+                    metric(&steps[index * 2], "mean_ratio"),
+                    1.0,
+                    1e-4,
+                    "the current policy agrees with its frozen behaviour at the first epoch",
+                );
+                for sample in &audit.completions {
+                    let mut sequence = audit
+                        .prompt_tokens
+                        .iter()
+                        .chain(&sample.token_ids)
+                        .map(|&id| i32::from(id))
+                        .collect::<Vec<_>>();
+                    let targets = sequence[1..].to_vec();
+                    sequence.pop();
+                    let action_mask = (0..targets.len())
+                        .map(|i| i + 1 >= audit.prompt_tokens.len())
+                        .collect();
+                    let expected = nll(
+                        &control,
+                        ResponseTokens {
+                            input_ids: sequence,
+                            target_ids: targets,
+                            loss_mask: action_mask,
+                        },
+                    );
+                    assert_near(
+                        sample
+                            .reference_logp
+                            .iter()
+                            .map(|&value| f64::from(value))
+                            .sum(),
+                        -expected.0,
+                        1e-4,
+                        "every rollout uses the same immutable SFT reference",
+                    );
+                }
+            }
+            let unchanged = rollout_audits(home, &continuous, "unchanged");
+            let trained = rollout_audits(home, &continuous, "trained");
+            assert_eq!(
+                unchanged.len(),
+                2,
+                "both held-out reward splits were scored"
+            );
+            for (i, (before, after)) in unchanged.iter().zip(&trained).enumerate() {
+                let split = [Split::Validation, Split::Test][i];
+                assert_eq!(
+                    before.prompt_id,
+                    story_prompt_fixture(split)[0].id,
+                    "held-out sampling uses its own prompt"
+                );
+                assert_eq!(
+                    (&before.prompt_id, before.seed),
+                    (&after.prompt_id, after.seed),
+                    "held-out policies see the same seeded sampling recipe"
+                );
+            }
+        }
+        let interrupted = register(home, method, path, base.id);
+        verify_resume(home, db, ledger, &interrupted, path, &continuous, &terminal).await;
+    }
+    let [baseline, candidate] = checkpoints.try_into().unwrap();
+    verify_retention_comparison(home, app, base, baseline, candidate).await;
+    assert_eq!(
+        get_run(db, base.run_id).await,
+        original_run,
+        "both policy branches preserve their common source run"
+    );
+    assert_eq!(
+        checkpoint::verify(&base_dir).unwrap(),
+        original,
+        "their unchanged control checkpoint still verifies byte for byte"
+    );
+}
+
+async fn verify_retention_comparison(
+    home: &Path,
+    app: &axum::Router,
+    base: &CheckpointRecord,
+    (baseline, baseline_head): (Uuid, Uuid),
+    (candidate, candidate_head): (Uuid, Uuid),
+) {
+    let report: Value = cli(
+        home,
+        &[
+            "experiment",
+            "compare",
+            "--baseline",
+            &baseline.to_string(),
+            "--candidate",
+            &candidate.to_string(),
+            "--baseline-head",
+            &baseline_head.to_string(),
+            "--candidate-head",
+            &candidate_head.to_string(),
+            "--threshold-bpb",
+            "0",
+        ],
+    );
+    let response = app.clone().oneshot(Request::get(format!(
+        "/api/v1/experiments/matched-quality?baseline={baseline}&candidate={candidate}&baseline_head={baseline_head}&candidate_head={candidate_head}&threshold_bpb=0"
+    )).header("host", "127.0.0.1:8080").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let api: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(
+        report, api,
+        "CLI and HTTP replay the same pinned retention cuts"
+    );
+    let adaptation = &report["adaptation"];
+    assert_eq!(
+        adaptation["shared_start"]["checkpoint_id"],
+        base.id.to_string()
+    );
+    assert_eq!(
+        adaptation["shared_start"]["resources"]["status"],
+        "unavailable"
+    );
+    for (index, objective) in ["dpo", "grpo"].into_iter().enumerate() {
+        let curve = &adaptation["retention_validation"][index];
+        assert_eq!(curve["objective"], objective);
+        assert_eq!(curve["outcome"]["status"], "censored");
+        let cuts = curve["observations"].as_array().unwrap();
+        assert_eq!(cuts.len(), 2);
+        assert_eq!(cuts[0]["weights"], "unchanged");
+        assert_eq!(cuts[0]["optimizer_step"], 0);
+        assert_eq!(cuts[1]["weights"], "trained");
+        assert_eq!(cuts[1]["optimizer_step"], STEPS);
+        let receipt_count = report["sources"][index]["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|stream| stream["validation_receipts"].as_array().unwrap().len())
+            .sum::<usize>();
+        assert_eq!(
+            receipt_count, 2,
+            "{objective} seals both real validation cuts"
+        );
+    }
+}
+
+async fn verify_distillation(
+    home: &Path,
+    db: &Db,
+    ledger: &Ledger,
+    student_run: &RunRecord,
+    student: &CheckpointRecord,
+    data: (&PostTrainingFixture, &BpeTokenizer),
+) {
+    let mut recipe: TrainConfig = toml::from_str(&student_run.config_toml).unwrap();
+    let mut shape = serde_json::to_value(&recipe.model).unwrap();
+    shape["shape"]["n_layers"] = serde_json::json!(2);
+    recipe.model = lillm_core::config::ModelConfig::from_json_value(shape).unwrap();
+    let teacher_file = home.join("teacher.toml");
+    fs::write(&teacher_file, toml::to_string_pretty(&recipe).unwrap()).unwrap();
+    let teacher_file = teacher_file.to_str().unwrap();
+    let draft: RunRecord = cli(
+        home,
+        &[
+            "run",
+            "create",
+            "--config",
+            teacher_file,
+            "--dataset",
+            &student_run.dataset_id.to_string(),
+            "--tokenizer",
+            &student_run.tokenizer_id.to_string(),
+        ],
+    );
+    job(
+        home,
+        &train_args("pretrain", teacher_file, &draft.id.to_string()),
+    );
+    let teacher_run = get_run(db, draft.id).await;
+    let teacher = head(db, &teacher_run).await;
+    let teacher_dir = directory(home, &teacher);
+    let device = Device::flex();
+    let (teacher_model, teacher_manifest) = checkpoint::load_model(&teacher_dir, &device).unwrap();
+    let (student_model, _) = checkpoint::load_model(&directory(home, student), &device).unwrap();
+
+    let distill = self::recipe(
+        home,
+        "distill",
+        &format!(
+            "[distill]\nteacher_checkpoint_id='{}'\ntemperature=2.0\nalpha=0.7\n",
+            teacher.id
+        ),
+    );
+    let branch = register(home, "distill", &distill, student.id);
+    let continuous = job(
+        home,
+        &train_args("distill", &distill, &branch.id.to_string()),
+    );
+    let (summary, terminal, _) =
+        verify_native_stage(home, db, &branch, Stage::Distillation, student).await;
+    check_distinct_splits(&summary);
+    assert_eq!(
+        summary["branch"]["teacher"]["parent"]["checkpoint_id"],
+        teacher.id.to_string(),
+        "record the exact frozen teacher checkpoint"
+    );
+    assert_eq!(
+        summary["branch"]["teacher"]["manifest"], teacher.path_digest,
+        "bind the teacher's immutable manifest"
+    );
+    assert!(
+        summary["branch"]["teacher"]["parameters"].as_u64().unwrap()
+            > summary["total_parameters"].as_u64().unwrap(),
+        "the student is actually smaller"
+    );
+    let (trained, _) = checkpoint::load_model(&terminal, &device).unwrap();
+    let (fixture, tokenizer) = data;
+    for (label, split) in [("validation", Split::Validation), ("test", Split::Test)] {
+        let bpb = |model| {
+            let (nll_sum, bytes) = fixture
+                .examples(split)
+                .map(|item| {
+                    let mut row =
+                        encode_response(tokenizer, &item.prompt, &item.chosen, 192).unwrap();
+                    let n = row.loss_mask.len();
+                    row.loss_mask[n - 2..].fill(false); // SEP and EOS are not raw text.
+                    (nll(model, row).0, item.chosen.len())
+                })
+                .fold((0.0, 0), |(sum, n), (value, bytes)| {
+                    (sum + value, n + bytes)
+                });
+            nll_sum / (std::f64::consts::LN_2 * bytes as f64)
+        };
+        for (name, model) in [("unchanged", &student_model), ("trained", &trained)] {
+            let report = &summary[name][label]["objective"];
+            assert_near(
+                report["teacher_bpb"].as_f64().unwrap(),
+                bpb(&teacher_model),
+                1e-5,
+                "teacher BPB uses the same held-out natural bytes",
+            );
+            assert_near(
+                report["student_bpb"].as_f64().unwrap(),
+                bpb(model),
+                1e-5,
+                "student BPB uses an independent masked softmax oracle",
+            );
+            assert!(
+                report["metrics"]["kl"].as_f64().unwrap() >= 0.0,
+                "held-out KL is measured for both student weights"
+            );
+        }
+    }
+    let steps = step_metrics(home, &continuous);
+    assert_eq!(
+        steps.len(),
+        STEPS as usize,
+        "distillation commits one student optimiser update per step"
+    );
+    for row in &steps {
+        assert_near(
+            metric(row, "distill_loss"),
+            0.7 * 4.0 * metric(row, "kl") + 0.3 * metric(row, "student_nll"),
+            1e-5,
+            "distillation applies temperature squared only to teacher KL",
+        );
+        assert!(
+            metric(row, "update_l2") > 0.0,
+            "distillation updates the student weights"
+        );
+    }
+    // Keep the teacher forward and accounting path identical, but set its
+    // objective weight to zero. This is a hard-label control, not a second teacher.
+    let hard_label = self::recipe(
+        home,
+        "distill-hard-label",
+        &format!(
+            "[distill]\nteacher_checkpoint_id='{}'\ntemperature=2.0\nalpha=0.0\n",
+            teacher.id
+        ),
+    );
+    let comparator = register(home, "distill", &hard_label, student.id);
+    let hard_job = job(
+        home,
+        &train_args("distill", &hard_label, &comparator.id.to_string()),
+    );
+    let (hard_summary, hard_terminal, _) =
+        verify_native_stage(home, db, &comparator, Stage::Distillation, student).await;
+    for row in step_metrics(home, &hard_job) {
+        assert_near(
+            metric(&row, "distill_loss"),
+            metric(&row, "student_nll"),
+            1e-6,
+            "hard-label control receives no teacher gradient",
+        );
+    }
+    assert_eq!(
+        hard_summary["unchanged"]["test"]["objective"]["student_bpb"],
+        summary["unchanged"]["test"]["objective"]["student_bpb"],
+        "both student runs start at the identical checkpoint"
+    );
+    assert_ne!(
+        tensors(&hard_terminal.join("model.bpk")),
+        tensors(&terminal.join("model.bpk")),
+        "the teacher objective changes the learned student relative to hard labels alone"
+    );
+    let interrupted = register(home, "distill", &distill, student.id);
+    verify_resume(
+        home,
+        db,
+        ledger,
+        &interrupted,
+        &distill,
+        &continuous,
+        &terminal,
+    )
+    .await;
+    assert_eq!(
+        get_run(db, teacher_run.id).await,
+        teacher_run,
+        "distillation never changes the teacher run"
+    );
+    assert_eq!(
+        checkpoint::verify(&teacher_dir).unwrap(),
+        teacher_manifest,
+        "teacher checkpoint bytes are immutable"
+    );
+}
+
+fn recipe(home: &Path, method: &str, settings: &str) -> String {
+    let path = home.join(format!("{method}.toml"));
+    fs::write(&path, format!("{COMMON}{settings}")).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+async fn verify_native_stage(
+    home: &Path,
+    db: &Db,
+    original: &RunRecord,
+    stage: Stage,
+    base: &CheckpointRecord,
+) -> (Value, PathBuf, Uuid) {
+    let run = get_run(db, original.id).await;
+    let terminal = head(db, &run).await;
+    let dir = directory(home, &terminal);
+    let manifest = checkpoint::verify(&dir).unwrap();
+    assert_eq!(
+        (manifest.metadata.stage, terminal.optimizer_step),
+        (stage, STEPS),
+        "checkpoint holds the final objective and optimiser boundary"
+    );
+    assert_eq!(
+        (run.base_checkpoint_id, run.parent_run_id),
+        (Some(base.id), Some(base.run_id)),
+        "the branch names the exact starting weights"
+    );
+    assert!(
+        manifest.files.adapters.is_none(),
+        "full policies and students persist native trainer state, not merged adapters"
+    );
+    let summary = run.summary_json.unwrap();
+    assert_eq!(
+        summary["branch"]["base_manifest"], base.path_digest,
+        "bind the exact base manifest"
+    );
+    (summary, dir, terminal.id)
+}
+
+fn check_distinct_splits(summary: &Value) {
+    let data = &summary["branch"]["data"];
+    for [a, b] in [
+        ["train", "validation"],
+        ["train", "test"],
+        ["validation", "test"],
+    ] {
+        assert_ne!(
+            data[a]["dataset"], data[b]["dataset"],
+            "each split has a distinct fingerprint"
+        );
+    }
+}
+
+fn rollout_audits(home: &Path, job: &JobRecord, weights: &str) -> Vec<RolloutAudit> {
+    attempt_events(home, job, "metrics")
+        .into_iter()
+        .filter_map(|row| {
+            let provenance = row.payload.get("provenance")?;
+            (row.kind == EventKind::Lifecycle && provenance["weights"] == weights)
+                .then(|| serde_json::from_value(provenance["audit"].clone()).unwrap())
+        })
+        .collect()
 }
 
 async fn verify_branch(
@@ -598,10 +1115,20 @@ async fn verify_resume(
     continuous_dir: &Path,
 ) {
     let (mut meter, approval) = Meter::activate(home, ledger).await;
-    let queued: JobRecord = cli(home, &train_args("lora", path, &run.id.to_string()));
-    // The pre-funded permit restores the base. Five further permits allow
-    // two control evaluations, the initial save, one update, and its save.
-    for _ in 0..5 {
+    let queued: JobRecord = cli(
+        home,
+        &train_args(continuous.kind.as_str(), path, &run.id.to_string()),
+    );
+    // The pre-funded permit loads the base. Explicitly allow its held-out
+    // comparisons, initial save, first update/group and the periodic save.
+    let (permits, expected_step) = match continuous.kind {
+        JobKind::Lora => (5, 1),
+        JobKind::Dpo => (11, 1),
+        JobKind::Grpo => (13, 2),
+        JobKind::Distill => (6, 1),
+        _ => panic!("unexpected resumable test job: {:?}", continuous.kind),
+    };
+    for _ in 0..permits {
         meter.grant_next(ledger, queued.id).await;
     }
     let at_checkpoint = tokio::time::timeout(Duration::from_secs(4), async {
@@ -617,10 +1144,10 @@ async fn verify_resume(
         }
     })
     .await
-    .expect("LoRA must publish a noninitial resumable checkpoint");
+    .expect("post-training must publish a noninitial resumable checkpoint");
     assert_eq!(
         (at_checkpoint.kind.as_str(), at_checkpoint.optimizer_step),
-        ("periodic", 1),
+        ("periodic", expected_step),
         "the meter stopped work immediately after a nonterminal save"
     );
     let cancelled: CancelOutcome = cli(home, &["job", "cancel", &queued.id.to_string()]);
@@ -665,20 +1192,52 @@ async fn verify_resume(
     .unwrap();
     assert_eq!(
         (receipt.from_checkpoint_id, receipt.optimizer_step),
-        (at_checkpoint.id, 1),
+        (at_checkpoint.id, expected_step),
         "resume explicitly uses the fenced periodic state"
     );
-    let combined = step_metrics(home, &stopped)
-        .into_iter()
-        .chain(step_metrics(home, &resumed))
-        .collect::<Vec<_>>();
+    let stable = |mut rows: Vec<PostTrainMetricsPayload>| {
+        for row in &mut rows {
+            row.metrics.retain(|entry| entry.group != "update_seconds");
+        }
+        rows
+    };
+    let combined = stable(
+        step_metrics(home, &stopped)
+            .into_iter()
+            .chain(step_metrics(home, &resumed))
+            .collect(),
+    );
     assert_eq!(
         combined,
-        step_metrics(home, continuous),
+        stable(step_metrics(home, continuous)),
         "exact data cursor, WSD, response loss and updates after resume"
     );
+    if continuous.kind == JobKind::Grpo {
+        let stable = |mut audit: RolloutAudit| {
+            audit.rollout_seconds = 0.0;
+            audit
+        };
+        let actual = rollout_audits(home, &stopped, "training")
+            .into_iter()
+            .chain(rollout_audits(home, &resumed, "training"))
+            .map(stable)
+            .collect::<Vec<_>>();
+        let expected = rollout_audits(home, continuous, "training")
+            .into_iter()
+            .map(stable)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual, expected,
+            "resume reproduces RNG draws, reward, action likelihoods and snapshots"
+        );
+    }
     let replayed = directory(home, &head(db, &complete).await);
-    for file in ["adapters.bpk", "optimizer.bpk", "model.bpk"] {
+    let files: &[_] = if continuous.kind == JobKind::Lora {
+        &["adapters.bpk", "optimizer.bpk", "model.bpk"]
+    } else {
+        &["optimizer.bpk", "model.bpk"]
+    };
+    for file in files {
         assert_packs_match(&continuous_dir.join(file), &replayed.join(file));
     }
     let expected: Value =

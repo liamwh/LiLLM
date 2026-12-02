@@ -3,6 +3,8 @@
 //! The registry stores the [`JobEnvelope`] as the job payload. `kind` and
 //! `requires_cuda` are top-level keys, so routing need not decode the operation.
 
+use std::num::{NonZeroU64, NonZeroUsize};
+
 use lillm_telemetry::units::MicroEuros;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -126,6 +128,66 @@ impl WeightSelection {
     }
 }
 
+/// Conditional next-token model order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatisticalOrder {
+    /// One target without history.
+    Unigram,
+    /// One history token and the target.
+    Bigram,
+    /// Two history tokens and the target.
+    Trigram,
+}
+
+/// Only held-out splits can be requested for statistical evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatisticalSplit {
+    /// The validation split.
+    Validation,
+    /// The frozen test split.
+    Test,
+}
+
+/// Statistical generation selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatisticalGenerationMode {
+    /// Select the highest-probability token.
+    Greedy,
+    /// Sample from the smoothed distribution with a fixed seed.
+    Sample,
+}
+
+/// Deterministic batching plan of the prepared training stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatisticalSource {
+    /// Rows read in each micro-batch.
+    pub rows: NonZeroU64,
+    /// Dataset ordering seed.
+    pub seed: u64,
+    /// Upper bound on passes over the eligible corpus.
+    pub epochs: NonZeroUsize,
+    /// Optional pretraining run whose training stream must match this fit.
+    pub comparator_run_id: Option<Uuid>,
+}
+
+/// Hard bounds for CPU fitting, in addition to the worker's energy guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatisticalFitLimits {
+    /// Maximum loss-masked targets to count.
+    pub max_valid_tokens: NonZeroU64,
+    /// Maximum whole micro-batches to count.
+    pub max_batches: NonZeroU64,
+    /// Maximum active milliseconds before the next micro-batch.
+    pub max_elapsed_ms: NonZeroU64,
+    /// Maximum distinct sparse entries; exceeding this fails the fit.
+    pub max_entries: NonZeroU64,
+}
+
 /// Job payloads. Every variant is `deny_unknown_fields`; unknown keys are a 422 at
 /// the API boundary and a validation error in the CLI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,6 +263,9 @@ pub enum JobSpec {
         run_id: Uuid,
         /// Stage config TOML.
         config_toml: String,
+        /// Explicit verified checkpoint when resuming the same DPO run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     /// Group-relative policy optimisation with verifiable rewards.
     Grpo {
@@ -208,6 +273,9 @@ pub enum JobSpec {
         run_id: Uuid,
         /// Stage config TOML.
         config_toml: String,
+        /// Explicit verified checkpoint when resuming the same GRPO run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     /// Teacher/student distillation.
     Distill {
@@ -215,6 +283,9 @@ pub enum JobSpec {
         run_id: Uuid,
         /// Stage config TOML.
         config_toml: String,
+        /// Explicit verified checkpoint when resuming the same distillation run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     /// Evaluate a checkpoint (CE, perplexity, BPB, samples).
     Evaluate {
@@ -298,6 +369,47 @@ pub enum JobSpec {
         /// Inspection request JSON (`lillm_inference::InspectRequest`).
         request_json: serde_json::Value,
     },
+    /// Count a bounded prepared training stream into a versioned CPU model.
+    StatisticalFit {
+        /// Identity reserved by this fit.
+        model_id: Uuid,
+        /// Registered corpus with a prepared training split.
+        dataset_id: Uuid,
+        /// Registered tokenizer used for the prepared split.
+        tokenizer_id: Uuid,
+        /// Deterministic source settings.
+        source: StatisticalSource,
+        /// Number of tokens in each event.
+        order: StatisticalOrder,
+        /// Additive smoothing constant.
+        alpha: f64,
+        /// Hard fit budget.
+        limits: StatisticalFitLimits,
+    },
+    /// Score a published statistical model on a held-out split.
+    StatisticalEvaluate {
+        /// Published model to load.
+        model_id: Uuid,
+        /// Held-out split of the model's corpus.
+        split: StatisticalSplit,
+        /// Maximum whole micro-batches to score.
+        max_batches: NonZeroU64,
+        /// Optional neural checkpoint to score on exactly the same stream.
+        compare_checkpoint_id: Option<Uuid>,
+    },
+    /// Generate a real bounded continuation from a published statistical model.
+    StatisticalGenerate {
+        /// Published model to load.
+        model_id: Uuid,
+        /// Prompt text for continuation.
+        prompt: String,
+        /// Selection policy.
+        mode: StatisticalGenerationMode,
+        /// Seed for sampling.
+        seed: u64,
+        /// Maximum completion tokens, including an end token.
+        max_new_tokens: NonZeroUsize,
+    },
 }
 
 impl JobSpec {
@@ -321,6 +433,9 @@ impl JobSpec {
             JobSpec::ExportMetrics { .. } => "export_metrics",
             JobSpec::Quantise { .. } => "quantise",
             JobSpec::Inspect { .. } => "inspect",
+            JobSpec::StatisticalFit { .. } => "statistical_fit",
+            JobSpec::StatisticalEvaluate { .. } => "statistical_evaluate",
+            JobSpec::StatisticalGenerate { .. } => "statistical_generate",
         }
     }
 }
@@ -436,10 +551,65 @@ impl JobEnvelope {
             JobSpec::Generate { prompt, .. } if prompt.is_empty() => {
                 return Err(SpecError::Invalid("prompt must not be empty".into()));
             }
+            JobSpec::StatisticalFit {
+                source,
+                alpha,
+                limits,
+                ..
+            } => {
+                require_statistical_cpu(self.device)?;
+                if source.rows.get() > 64
+                    || source.epochs.get() > 16
+                    || limits.max_valid_tokens.get() > 10_000_000
+                    || limits.max_batches.get() > 16_384
+                    || limits.max_elapsed_ms.get() > 900_000
+                    || limits.max_entries.get() > 2_000_000
+                {
+                    return Err(SpecError::Invalid("Statistical fit bounds exceeded".into()));
+                }
+                if (alpha / limits.max_valid_tokens.get() as f64) <= 0.0
+                    || !(alpha * f64::from(u16::MAX)).is_finite()
+                {
+                    return Err(SpecError::Invalid(
+                        "Statistical smoothing must be positive and finite at the supported scale"
+                            .into(),
+                    ));
+                }
+            }
+            JobSpec::StatisticalEvaluate { max_batches, .. } => {
+                require_statistical_cpu(self.device)?;
+                if max_batches.get() > 4096 {
+                    return Err(SpecError::Invalid(
+                        "Statistical evaluation may score at most 4096 batches".into(),
+                    ));
+                }
+            }
+            JobSpec::StatisticalGenerate {
+                prompt,
+                max_new_tokens,
+                ..
+            } => {
+                require_statistical_cpu(self.device)?;
+                if prompt.is_empty() || prompt.len() > 16 * 1024 || max_new_tokens.get() > 512 {
+                    return Err(SpecError::Invalid(
+                        "Statistical generation needs a 1..=16384 byte prompt and at most 512 tokens"
+                            .into(),
+                    ));
+                }
+            }
             _ => {}
         }
         Ok(())
     }
+}
+
+fn require_statistical_cpu(device: DeviceSelection) -> Result<(), SpecError> {
+    if device != DeviceSelection::Cpu {
+        return Err(SpecError::Invalid(
+            "Statistical jobs require the CPU worker".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validation error for a [`JobEnvelope`].
@@ -533,14 +703,17 @@ mod tests {
             JobSpec::Dpo {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: Some(id),
             },
             JobSpec::Grpo {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: None,
             },
             JobSpec::Distill {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: Some(id),
             },
             JobSpec::Evaluate {
                 run_id: Some(id),

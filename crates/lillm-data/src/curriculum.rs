@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    fs,
+    fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
     num::NonZeroU8,
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     dataset::{Corpus, DatasetError, Split, fsutil},
-    shards::ShardSet,
+    shards::{ShardManifest, ShardSet},
 };
 
 const MAGIC: &[u8; 8] = b"LLDIFF01";
@@ -83,8 +83,8 @@ impl DifficultyScores {
         self.records.get(source_document).copied()
     }
 
-    pub(crate) fn matches(&self, shards: &ShardSet) -> bool {
-        let manifest = shards.manifest();
+    /// Whether the fit was computed for exactly this training source.
+    pub(crate) fn matches(&self, manifest: &ShardManifest) -> bool {
         manifest.split == Split::Train
             && manifest.dataset_id == self.metadata.dataset_id
             && manifest.source_documents_sha256 == self.metadata.source_documents_sha256
@@ -130,7 +130,43 @@ pub fn load_difficulty(
     bucket_count: NonZeroU8,
 ) -> Result<DifficultyScores, DifficultyError> {
     let (path, algorithm) = cache_key(cache_dir, shards, bucket_count)?;
-    read_scores(&path, shards, bucket_count, algorithm)
+    read_scores(&path, shards.manifest(), bucket_count, algorithm)
+}
+
+/// File name of the immutable difficulty cache for this training source and
+/// bucket count. The worker publishes it beneath the preparation's
+/// `difficulty/<bucket count>` directory. Nothing is fitted or written.
+pub fn difficulty_cache_name(
+    manifest: &ShardManifest,
+    bucket_count: NonZeroU8,
+) -> Result<String, DifficultyError> {
+    document_count(manifest)?;
+    let mut key = Sha256::new();
+    key.update(MAGIC);
+    key.update(algorithm());
+    key.update(manifest.source_documents_sha256.as_bytes());
+    key.update(manifest.documents.to_le_bytes());
+    key.update([bucket_count.get()]);
+    key.update(manifest.dataset_id.as_bytes());
+    Ok(format!("{}.ldiff", hex::encode(key.finalize())))
+}
+
+/// Loads frozen scores for this training source and bucket count from an
+/// already opened read-only descriptor of a regular file. No path is opened:
+/// the caller decides how the descriptor was obtained, for example through a
+/// symlink-free open beneath a trusted root, and supplies the validated
+/// training shard manifest. Bounded and verified exactly like
+/// [`load_difficulty`].
+pub fn read_difficulty(
+    file: File,
+    manifest: &ShardManifest,
+    bucket_count: NonZeroU8,
+) -> Result<DifficultyScores, DifficultyError> {
+    let path = Path::new("");
+    if !file.metadata().map_err(io_error(path))?.is_file() {
+        return Err(DifficultyError::Invalid("descriptor is not a regular file"));
+    }
+    read_scores_from(file, path, manifest, bucket_count, algorithm())
 }
 
 /// Uses an existing immutable fit or computes it from the eligible training
@@ -154,12 +190,12 @@ pub fn prepare_difficulty(
     {
         return Err(DifficultyError::TrainingSplit);
     }
-    match read_scores(&path, shards, bucket_count, algorithm) {
+    match read_scores(&path, manifest, bucket_count, algorithm) {
         Ok(scores) => return Ok(scores),
         Err(DifficultyError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let count = document_count(shards)?;
+    let count = document_count(manifest)?;
     let mut features = Vec::new();
     let mut lz = Lzss::default();
     let mut documents = corpus.documents(Split::Train)?;
@@ -212,18 +248,27 @@ pub fn prepare_difficulty(
         Err(DifficultyError::Io { source, .. })
             if source.kind() == io::ErrorKind::AlreadyExists =>
         {
-            read_scores(&path, shards, bucket_count, algorithm)
+            read_scores(&path, shards.manifest(), bucket_count, algorithm)
         }
         Err(error) => Err(error),
     }
 }
 
-fn document_count(shards: &ShardSet) -> Result<usize, DifficultyError> {
-    let m = shards.manifest();
-    usize::try_from(m.documents)
+fn document_count(manifest: &ShardManifest) -> Result<usize, DifficultyError> {
+    usize::try_from(manifest.documents)
         .ok()
-        .filter(|n| *n > 0 && m.split == Split::Train)
+        .filter(|n| *n > 0 && manifest.split == Split::Train)
         .ok_or(DifficultyError::TrainingSplit)
+}
+
+// Hash of the exact feature, normalisation and quantile algorithm together
+// with the Unicode version of the word segmenter.
+fn algorithm() -> [u8; 32] {
+    let (major, minor, patch) = char::UNICODE_VERSION;
+    let mut hash = Sha256::new();
+    hash.update(DEFINITION.as_bytes());
+    hash.update([major, minor, patch]);
+    hash.finalize().into()
 }
 
 fn cache_key(
@@ -231,35 +276,33 @@ fn cache_key(
     shards: &ShardSet,
     buckets: NonZeroU8,
 ) -> Result<(PathBuf, [u8; 32]), DifficultyError> {
-    document_count(shards)?;
-    let (major, minor, patch) = char::UNICODE_VERSION;
-    let mut algorithm = Sha256::new();
-    algorithm.update(DEFINITION.as_bytes());
-    algorithm.update([major, minor, patch]);
-    let algorithm: [u8; 32] = algorithm.finalize().into();
-    let m = shards.manifest();
-    let mut key = Sha256::new();
-    key.update(MAGIC);
-    key.update(algorithm);
-    key.update(m.source_documents_sha256.as_bytes());
-    key.update(m.documents.to_le_bytes());
-    key.update([buckets.get()]);
-    key.update(m.dataset_id.as_bytes());
     Ok((
-        dir.join(format!("{}.ldiff", hex::encode(key.finalize()))),
-        algorithm,
+        dir.join(difficulty_cache_name(shards.manifest(), buckets)?),
+        algorithm(),
     ))
 }
 
 fn read_scores(
     path: &Path,
-    shards: &ShardSet,
+    manifest: &ShardManifest,
     buckets: NonZeroU8,
     algorithm: [u8; 32],
 ) -> Result<DifficultyScores, DifficultyError> {
     let file = fsutil::open_regular(path).map_err(io_error(path))?;
+    read_scores_from(file, path, manifest, buckets, algorithm)
+}
+
+// Shared by the path loader and callers holding an already opened descriptor.
+// `path` only labels I/O failures.
+fn read_scores_from(
+    file: File,
+    path: &Path,
+    manifest: &ShardManifest,
+    buckets: NonZeroU8,
+    algorithm: [u8; 32],
+) -> Result<DifficultyScores, DifficultyError> {
     let file_len = file.metadata().map_err(io_error(path))?.len();
-    let count = document_count(shards)?;
+    let count = document_count(manifest)?;
     let mut reader = BufReader::new(file);
     let mut prefix = [0; 12];
     reader.read_exact(&mut prefix).map_err(io_error(path))?;
@@ -327,7 +370,7 @@ fn read_scores(
         records,
         digest,
     };
-    if !scores.matches(shards) {
+    if !scores.matches(manifest) {
         return Err(DifficultyError::Invalid("training source identity"));
     }
     Ok(scores)

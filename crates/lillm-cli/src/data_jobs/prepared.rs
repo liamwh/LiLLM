@@ -4,72 +4,25 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 
 use lillm_data::curriculum::{DifficultyError, load_difficulty, prepare_difficulty};
-use lillm_data::dataset::{CorpusManifest, Split};
+use lillm_data::dataset::Split;
+use lillm_data::prepared::{PreparedManifest, document_limit, validate_options};
 use lillm_data::shards::{BuildOptions, ShardError, ShardSet, build_shards_with_permit};
 use lillm_registry::specs::JobSpec;
 use lillm_train::worker::ChildContext;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Gate, JobResult, MANIFEST, Scratch, blocking, check_running, ensure_dir, hex_digest, invalid,
+    Gate, JobResult, MANIFEST, Scratch, blocking, check_running, ensure_dir, invalid,
     load_registered_corpus, load_registered_tokenizer, open_registry, present, publish_dir,
     require_dir, require_file, sync_dir,
 };
 
-const FORMAT: &str = "lillm.prepared-dataset.v1";
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PreparedManifest {
-    format: String,
-    dataset_id: Uuid,
-    tokenizer_id: Uuid,
-    source_documents: SplitDigests,
-    tokenizer_json_sha256: String,
-    pub(crate) seq_len: u32,
-    pub(crate) max_doc_tokens: u32,
-    pub(crate) max_documents: Option<u64>,
-    splits: SplitDigests,
-    #[serde(skip)]
+pub(crate) struct PreparedDataset {
+    pub(crate) manifest: PreparedManifest,
     root: PathBuf,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SplitDigests {
-    train: String,
-    valid: String,
-    test: String,
-}
-
-impl SplitDigests {
-    fn get(&self, split: Split) -> &str {
-        match split {
-            Split::Train => &self.train,
-            Split::Validation => &self.valid,
-            Split::Test => &self.test,
-        }
-    }
-
-    fn set(&mut self, split: Split, digest: String) {
-        *match split {
-            Split::Train => &mut self.train,
-            Split::Validation => &mut self.valid,
-            Split::Test => &mut self.test,
-        } = digest;
-    }
-
-    fn source(manifest: &CorpusManifest) -> Self {
-        let mut digests = Self::default();
-        for entry in &manifest.splits {
-            digests.set(entry.split, entry.documents_sha256.clone());
-        }
-        digests
-    }
-}
-
-impl PreparedManifest {
+impl PreparedDataset {
     pub(crate) fn open(home: &Path, dataset_id: Uuid, tokenizer_id: Uuid) -> JobResult<Self> {
         let datasets = home.join("datasets");
         let dataset = datasets.join(dataset_id.to_string());
@@ -80,20 +33,10 @@ impl PreparedManifest {
         }
         let path = root.join(MANIFEST);
         require_file(&path)?;
-        let mut manifest: Self = serde_json::from_reader(BufReader::new(File::open(path)?))?;
-        if manifest.format != FORMAT
-            || manifest.dataset_id != dataset_id
-            || manifest.tokenizer_id != tokenizer_id
-        {
-            return Err(invalid("prepared dataset manifest identity mismatch").into());
-        }
-        validate_options(
-            manifest.seq_len,
-            manifest.max_doc_tokens,
-            manifest.max_documents,
-        )?;
-        manifest.root = root;
-        Ok(manifest)
+        let manifest: PreparedManifest =
+            serde_json::from_reader(BufReader::new(File::open(path)?))?;
+        manifest.validate_identity(&dataset_id.to_string(), &tokenizer_id.to_string())?;
+        Ok(Self { manifest, root })
     }
 
     pub(crate) fn open_split(&self, split: Split) -> JobResult<ShardSet> {
@@ -101,20 +44,8 @@ impl PreparedManifest {
         require_dir(&root)?;
         require_file(&root.join(MANIFEST))?;
         let set = ShardSet::open(&root)?;
-        let manifest = set.manifest();
-        if manifest.split != split
-            || manifest.source_documents_sha256 != self.source_documents.get(split)
-            || hex_digest(manifest.tokenizer_sha256) != self.tokenizer_json_sha256
-            || manifest.build.max_documents != train_limit(split, self.max_documents)
-            || manifest.build.max_document_tokens != Some(self.max_doc_tokens)
-            || hex_digest(set.digest()) != self.splits.get(split)
-        {
-            return Err(invalid(format!(
-                "prepared {} shard manifest does not match the collection",
-                split.name()
-            ))
-            .into());
-        }
+        self.manifest
+            .verify_shards(split, set.manifest(), set.digest())?;
         Ok(set)
     }
 
@@ -122,13 +53,12 @@ impl PreparedManifest {
         difficulty_cache(&self.root, buckets)
     }
 
-    fn verify_replay(&self, expected: &Self, mut permit: impl FnMut() -> JobResult) -> JobResult {
-        if self.seq_len != expected.seq_len
-            || self.max_doc_tokens != expected.max_doc_tokens
-            || self.max_documents != expected.max_documents
-            || self.tokenizer_json_sha256 != expected.tokenizer_json_sha256
-            || self.source_documents != expected.source_documents
-        {
+    fn verify_replay(
+        &self,
+        expected: &PreparedManifest,
+        mut permit: impl FnMut() -> JobResult,
+    ) -> JobResult {
+        if !self.manifest.same_preparation(expected) {
             return Err(invalid(
                 "this dataset/tokenizer pair already has a different immutable preparation",
             )
@@ -147,26 +77,6 @@ impl PreparedManifest {
 
 fn difficulty_cache(root: &Path, buckets: NonZeroU8) -> PathBuf {
     root.join("difficulty").join(buckets.to_string())
-}
-
-fn train_limit(split: Split, limit: Option<u64>) -> Option<u64> {
-    if split == Split::Train { limit } else { None }
-}
-
-fn validate_options(
-    seq_len: u32,
-    max_doc_tokens: u32,
-    max_documents: Option<u64>,
-) -> std::io::Result<()> {
-    if !(1..=4096).contains(&seq_len)
-        || !(seq_len.max(3)..=32_768).contains(&max_doc_tokens)
-        || max_documents == Some(0)
-    {
-        return Err(invalid(
-            "invalid sequence length, document token bound or zero training document limit",
-        ));
-    }
-    Ok(())
 }
 
 #[tracing::instrument(skip_all, fields(job_id = %context.job_id()), err)]
@@ -206,18 +116,15 @@ pub(crate) async fn prepare_dataset(context: ChildContext) -> JobResult {
             .join("shards");
         ensure_dir(&parent)?;
         let target = parent.join(tokenizer_id.to_string());
-        let mut manifest = PreparedManifest {
-            format: FORMAT.into(),
-            dataset_id,
-            tokenizer_id,
-            source_documents: SplitDigests::source(corpus.manifest()),
-            tokenizer_json_sha256: hex_digest(tokenizer.digest()?),
+        let mut manifest = PreparedManifest::new(
+            dataset_id.to_string(),
+            tokenizer_id.to_string(),
+            corpus.manifest(),
+            tokenizer.digest()?,
             seq_len,
             max_doc_tokens,
             max_documents,
-            splits: SplitDigests::default(),
-            root: target.clone(),
-        };
+        )?;
         let attempt_id = context.attempt_id();
         // One nonblocking advisory lock per pair protects the immutable publication.
         // Only a live claim can make staged files visible to readers.
@@ -233,7 +140,7 @@ pub(crate) async fn prepare_dataset(context: ChildContext) -> JobResult {
             .open(lock_path)?;
         lock.try_lock().map_err(std::io::Error::from)?;
         if present(&target)? {
-            let existing = PreparedManifest::open(context.home(), dataset_id, tokenizer_id)?;
+            let existing = PreparedDataset::open(context.home(), dataset_id, tokenizer_id)?;
             let mut gate = Gate::new(context);
             let result = (|| -> JobResult<_> {
                 existing.verify_replay(&manifest, || Ok(gate.boundary(ShardError::Cancelled)?))?;
@@ -266,7 +173,7 @@ pub(crate) async fn prepare_dataset(context: ChildContext) -> JobResult {
         let result = (|| -> JobResult {
             for split in Split::ALL {
                 let options = BuildOptions {
-                    max_documents: train_limit(split, max_documents),
+                    max_documents: document_limit(split, max_documents),
                     max_document_tokens: Some(max_doc_tokens),
                     ..BuildOptions::default()
                 };
@@ -279,7 +186,7 @@ pub(crate) async fn prepare_dataset(context: ChildContext) -> JobResult {
                     options,
                     &mut || gate.boundary(ShardError::Cancelled),
                 )?;
-                manifest.splits.set(split, hex_digest(set.digest()));
+                manifest.record_shards(split, set.digest());
                 if split == Split::Train
                     && let Some(buckets) = difficulty_buckets
                 {

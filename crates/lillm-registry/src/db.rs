@@ -49,6 +49,12 @@ pub enum RegistryError {
     /// Another submission already owns this export identifier.
     #[error("export {0} already has a job")]
     ExportJobConflict(Uuid),
+    /// Another live fit or a published statistical artefact owns this model ID.
+    #[error("statistical model {0} already has a live or published fit")]
+    StatisticalFitConflict(Uuid),
+    /// The statistical payload is inconsistent with its queue submission.
+    #[error("invalid statistical job payload")]
+    InvalidStatisticalJob,
     /// A worker ID was used by a different process identity or previously declared dead.
     #[error("worker {0} cannot heartbeat with this process identity")]
     WorkerIdentityMismatch(Uuid),
@@ -151,6 +157,12 @@ const MIGRATIONS: &[SqlMigration] = &[
         "primary_run_lifecycle_and_export_ownership",
         include_str!("queue_lifecycle.sql"),
     ),
+    SqlMigration::new(
+        1003,
+        "registry",
+        "statistical_jobs_and_models",
+        include_str!("statistical_models.sql"),
+    ),
 ];
 
 /// Migrations owned by the registry, beginning at version 1001.
@@ -213,6 +225,76 @@ impl Db {
         limit: u32,
     ) -> Result<Vec<ValidationReceipt>, LedgerError> {
         ledger::validation_receipts(&self.pool, run, attempt, watermark, limit).await
+    }
+
+    /// Read a run's verified-head candidate and terminal pretrain clock evidence in one snapshot.
+    /// The remaining fields are the reservation count, timed reservation count, known active
+    /// nanoseconds, and whether the denominator is complete (including the head's own attempt).
+    pub async fn pretrain_timing_snapshot(
+        &self,
+        run: Uuid,
+    ) -> Result<
+        Option<(
+            crate::JobKind,
+            Option<crate::CheckpointRecord>,
+            u64,
+            u64,
+            u64,
+            bool,
+        )>,
+        RegistryError,
+    > {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT kind, last_checkpoint_id FROM runs WHERE id = ?1")
+            .bind(Column::encode(&run))
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let kind = crate::JobKind::decode(&row, "kind")?;
+        if kind != crate::JobKind::Pretrain {
+            return Ok(Some((kind, None, 0, 0, 0, false)));
+        }
+        let head_id = Option::<Uuid>::decode(&row, "last_checkpoint_id")?;
+        let head = match head_id {
+            Some(id) => Some(
+                sqlx::query_as::<_, crate::CheckpointRecord>(
+                    "SELECT * FROM checkpoints WHERE id = ?1",
+                )
+                .bind(Column::encode(&id))
+                .fetch_one(&mut *tx)
+                .await?,
+            ),
+            None => None,
+        };
+        let head_job = head.as_ref().map(|head| head.job_id);
+        let head_attempt = head.as_ref().map(|head| head.attempt_id);
+        // Jobs with no reservation never received permission to launch. Receipts for
+        // failed jobs still count. A receipt must match the verified head's attempt
+        // if its reservation belongs to the job that published that checkpoint.
+        let total = sqlx::query(
+            "SELECT count(*) AS reservations, count(t.active_ns) AS timed,
+                    coalesce(sum(t.active_ns), 0) AS active_ns,
+                    count(CASE WHEN r.job_id = ?2 AND t.active_ns IS NOT NULL THEN 1 END) AS head_timed
+             FROM energy_reservations r
+             JOIN jobs j ON j.id = r.job_id AND j.run_id = r.run_id AND j.kind = 'pretrain'
+             LEFT JOIN energy_attempt_times t ON t.reservation_id = r.id
+                AND (r.job_id IS NOT ?2 OR t.attempt_id = ?3)
+             WHERE r.run_id = ?1",
+        )
+        .bind(Column::encode(&run))
+        .bind(Column::encode(&head_job))
+        .bind(Column::encode(&head_attempt))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let reservations = u64::decode(&total, "reservations")?;
+        let timed = u64::decode(&total, "timed")?;
+        let known_ns = u64::decode(&total, "active_ns")?;
+        let complete =
+            timed == reservations && (head_id.is_none() || u64::decode(&total, "head_timed")? == 1);
+        Ok(Some((kind, head, reservations, timed, known_ns, complete)))
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {

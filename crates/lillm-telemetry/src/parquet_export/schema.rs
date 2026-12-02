@@ -12,8 +12,8 @@ use std::sync::Arc;
 use arrow::array::Array;
 use arrow::array::cast::AsArray;
 use arrow::array::{
-    ArrayRef, Float32Array, Float64Array, RecordBatch, StringArray, UInt16Array, UInt32Array,
-    UInt64Array,
+    ArrayRef, BooleanArray, Float32Array, Float64Array, RecordBatch, StringArray, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{
     DataType, Field, Float32Type, Float64Type, Schema, SchemaRef, UInt16Type, UInt32Type,
@@ -30,8 +30,12 @@ use crate::events::{
 };
 
 /// Name of the Arrow schema, also stored as schema metadata.
-pub const SCHEMA_NAME: &str = "lillm.events.v3";
-const LEGACY_SCHEMAS: [(&str, usize); 2] = [("lillm.events.v1", 34), ("lillm.events.v2", 38)];
+pub const SCHEMA_NAME: &str = "lillm.events.v4";
+const LEGACY_SCHEMAS: [(&str, usize); 3] = [
+    ("lillm.events.v1", 34),
+    ("lillm.events.v2", 38),
+    ("lillm.events.v3", 63),
+];
 
 /// Identity column names in order.
 pub const IDENTITY_COLUMNS: [&str; 8] = [
@@ -56,6 +60,7 @@ fn arrow_type(ty: MetricType) -> DataType {
         MetricType::Float32 => DataType::Float32,
         MetricType::Float64 => DataType::Float64,
         MetricType::Utf8 => DataType::Utf8,
+        MetricType::Boolean => DataType::Boolean,
     }
 }
 
@@ -94,7 +99,7 @@ fn event_schema(name: &str, metrics: &[crate::events::MetricColumn]) -> SchemaRe
 }
 
 /// Plain-JSON description of the schema stored in the export manifest:
-/// `{"name": "lillm.events.v3", "fields": [{"name", "type", "nullable"}…]}`.
+/// `{"name": "lillm.events.v4", "fields": [{"name", "type", "nullable"}…]}`.
 pub fn arrow_schema_json() -> serde_json::Value {
     let schema = arrow_schema();
     let fields: Vec<serde_json::Value> = schema
@@ -280,6 +285,9 @@ fn metric_at(array: &ArrayRef, i: usize) -> Result<Option<MetricValue>, ParquetE
         reason: format!("metric column has unexpected type {}", array.data_type()),
     };
     Ok(Some(match array.data_type() {
+        DataType::Boolean => {
+            MetricValue::Boolean(array.as_boolean_opt().ok_or_else(wrong)?.value(i))
+        }
         DataType::UInt16 => MetricValue::UInt16(
             array
                 .as_primitive_opt::<UInt16Type>()
@@ -378,6 +386,15 @@ impl RowBuffer {
             let values: Vec<Option<MetricValue>> =
                 rows.iter().map(|r| r.metrics[j].clone()).collect();
             let array: ArrayRef = match column.ty {
+                MetricType::Boolean => Arc::new(BooleanArray::from(
+                    values
+                        .iter()
+                        .map(|value| match value {
+                            Some(MetricValue::Boolean(value)) => Some(*value),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                )),
                 MetricType::UInt16 => Arc::new(UInt16Array::from(
                     values
                         .iter()

@@ -3,6 +3,7 @@
 mod bootstrap;
 mod intervals;
 mod receipts;
+mod scoped;
 mod storage;
 mod types;
 
@@ -273,10 +274,11 @@ impl Ledger {
         if !approval.terms.allow_reserve && committed > PLANNED_MICRO_EUR {
             return Err(LedgerError::ExceedsPlanned);
         }
+        let run_id = scoped::admit(&mut tx, &request).await?.or(request.run_id);
         let reservation = Reservation {
             id: Uuid::now_v7(),
             job_id: request.job_id,
-            run_id: request.run_id,
+            run_id,
             reserved_at,
             max_micro_eur: request.max_micro_eur,
             remaining_micro_eur: request.max_micro_eur,
@@ -295,7 +297,7 @@ impl Ledger {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, 'held', ?8)",
             reservation.id.to_string(),
             request.job_id.to_string(),
-            request.run_id.map(|id| id.to_string()),
+            reservation.run_id.map(|id| id.to_string()),
             request.approval_id.to_string(),
             reserved_at.to_string(),
             request.max_micro_eur,

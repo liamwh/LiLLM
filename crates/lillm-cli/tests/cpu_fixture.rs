@@ -43,12 +43,20 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "cpu_fixture/benchmark.rs"]
+mod benchmark;
+#[path = "cpu_fixture/fixed_tpp.rs"]
+mod fixed_tpp;
+#[path = "cpu_fixture/goodput.rs"]
+mod goodput;
 #[path = "cpu_fixture/metrics_snapshot.rs"]
 mod metrics_snapshot;
 #[path = "cpu_fixture/post_training.rs"]
 mod post_training;
 #[path = "cpu_fixture/resume.rs"]
 mod resume;
+#[path = "cpu_fixture/statistical.rs"]
+mod statistical;
 #[path = "cpu_fixture/weight_averages.rs"]
 mod weight_averages;
 
@@ -162,6 +170,7 @@ fn recipe(prepared: &Value) -> TrainConfig {
         optimizer,
         schedule: Schedule::Constant,
         ema: None,
+        stress: None,
         limits: Limits {
             max_steps: OptimizerStep::new(12),
             max_valid_tokens: None,
@@ -338,6 +347,11 @@ async fn curriculum_worker_counts_two_complete_epochs() {
 }
 
 #[tokio::test]
+async fn statistical_baseline_fits_compares_generates_and_refuses_corrupt_counts() {
+    exercise_training(Fixture::Statistical).await;
+}
+
+#[tokio::test]
 async fn metrics_snapshot_preserves_single_and_multi_run_jsonl() {
     exercise_training(Fixture::Metrics).await;
 }
@@ -364,6 +378,7 @@ enum Fixture {
     WeightAverages,
     Curriculum,
     Metrics,
+    Statistical,
     Resume,
     PostTraining,
     NativeExports,
@@ -575,6 +590,15 @@ async fn exercise_training(fixture: Fixture) {
         model["gate_rank"] = json!(2);
         recipe.model = ModelConfig::from_json_value(model).unwrap();
         recipe.diagnostics_every = Some(NonZeroU64::MIN);
+        if !widened {
+            recipe.stress = Some(lillm_train::stress::StressConfig {
+                lr_multiplier: 1.0,
+                loss_spike_ratio: 1.5,
+                window: std::num::NonZeroU16::new(8).unwrap(),
+                min_loss_samples: std::num::NonZeroU16::new(3).unwrap(),
+                activation_every: Some(NonZeroU64::MIN),
+            });
+        }
     }
     let ngram = matches!(fixture, Fixture::Ngram | Fixture::NgramResume);
     if ngram {
@@ -745,6 +769,30 @@ async fn exercise_training(fixture: Fixture) {
             recipe.model.branches(),
         );
     }
+    if matches!(fixture, Fixture::GatedNorm) {
+        let stress: Vec<lillm_telemetry::events::StressPayload> = events
+            .iter()
+            .filter(|event| event.kind == EventKind::Stress)
+            .map(|event| serde_json::from_value(event.payload.clone()).unwrap())
+            .collect();
+        assert_eq!(
+            stress.last().unwrap().attempted_step,
+            checkpoint.optimizer_step
+        );
+        assert_eq!(stress[0].loss_spike, None);
+        assert!(
+            stress[0]
+                .max_abs_activation
+                .is_some_and(|value| value > 0.0)
+        );
+        assert!(stress[0].max_abs_logit.is_some_and(|value| value > 0.0));
+        assert!(stress[0].gate_samples > 0);
+        assert!(stress[0].gate_saturation_fraction.is_some());
+        assert!(stress.iter().all(|probe| {
+            probe.status == lillm_telemetry::events::StressStatus::Committed
+                && probe.gradient_p95.is_none()
+        }));
+    }
     if ngram {
         check_ngram(&events);
         check_ngram_updates(home, &initial, &checkpoint);
@@ -831,6 +879,10 @@ async fn exercise_training(fixture: Fixture) {
         );
     }
     match fixture {
+        Fixture::Statistical => {
+            benchmark::verify(home, &run);
+            statistical::verify(home, &run, &checkpoint).await;
+        }
         Fixture::NativeExports => check_native_exports(home, &checkpoint).await,
         Fixture::ExternalExports => check_external_exports(home, &checkpoint),
         Fixture::GatedNorm | Fixture::WidenedResidual | Fixture::Ngram => {
@@ -845,19 +897,34 @@ async fn exercise_training(fixture: Fixture) {
             );
         }
         Fixture::Metrics => {
-            let second: RunRecord = cli(
-                home,
-                &[
-                    "run",
-                    "create",
-                    "--config",
-                    path,
-                    "--dataset",
-                    &dataset,
-                    "--tokenizer",
-                    &tokenizer,
-                ],
+            let app = router(ServerConfig::local(
+                "127.0.0.1:8080".parse().unwrap(),
+                home.to_owned(),
+            ))
+            .await
+            .unwrap();
+            let plan = fixed_tpp::plan(&app, &db, &run, &recipe).await.to_string();
+            let register = [
+                "run",
+                "create",
+                "--config",
+                path,
+                "--dataset",
+                &dataset,
+                "--tokenizer",
+                &tokenizer,
+                "--experiment",
+                &plan,
+            ];
+            command(home).args(register).assert().failure();
+            recipe.limits.max_valid_tokens = Some(
+                serde_json::from_value(
+                    run.summary_json.as_ref().unwrap()["progress"]["valid_tokens"].clone(),
+                )
+                .unwrap(),
             );
+            fs::write(&config_file, toml::to_string_pretty(&recipe).unwrap()).unwrap();
+            let second: RunRecord = cli(home, &register);
             let other = job(
                 home,
                 &[
@@ -869,7 +936,12 @@ async fn exercise_training(fixture: Fixture) {
                     &second.id.to_string(),
                 ],
             );
+            fixed_tpp::verify(&app, home, &db, second.id, &run).await;
             metrics_snapshot::verify(home, &db, [training, other]).await;
+            recipe.seeds.weights += 1;
+            fs::write(&config_file, toml::to_string_pretty(&recipe).unwrap()).unwrap();
+            let unlaunched: RunRecord = cli(home, &register);
+            fixed_tpp::screen(&app, home, &plan, second.id, unlaunched.id).await;
         }
         Fixture::Dense
         | Fixture::Recurrent

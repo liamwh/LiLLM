@@ -73,7 +73,7 @@ impl EpochOrder {
         plan: CurriculumPlan,
         seed: u64,
     ) -> Result<Self, BatchingError> {
-        if !plan.scores.matches(shards) {
+        if !plan.scores.matches(shards.manifest()) {
             return Err(BatchingError::CurriculumSource);
         }
         let manifest = shards.manifest();

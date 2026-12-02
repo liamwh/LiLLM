@@ -124,7 +124,10 @@ names!(
     ExportModel,
     ExportMetrics,
     Quantise,
-    Inspect
+    Inspect,
+    StatisticalFit,
+    StatisticalEvaluate,
+    StatisticalGenerate,
 );
 names!(Availability, Queued, Running, Ready, Failed);
 names!(
@@ -151,6 +154,32 @@ pub(crate) enum Quantisation {
     #[serde(rename = "q8_0")]
     Q8_0,
     Q4KM,
+}
+
+names!(StatisticalOrderBody, Unigram, Bigram, Trigram);
+names!(StatisticalSplitBody, Validation, Test);
+names!(StatisticalGenerationModeBody, Greedy, Sample);
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub(crate) struct StatisticalSourceBody {
+    #[schema(minimum = 1, maximum = 64)]
+    rows: u64,
+    seed: u64,
+    #[schema(minimum = 1, maximum = 16)]
+    epochs: usize,
+    comparator_run_id: Option<Uuid>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+struct StatisticalFitLimitsBody {
+    #[schema(minimum = 1, maximum = 10_000_000)]
+    max_valid_tokens: u64,
+    #[schema(minimum = 1, maximum = 16_384)]
+    max_batches: u64,
+    #[schema(minimum = 1, maximum = 900_000)]
+    max_elapsed_ms: u64,
+    #[schema(minimum = 1, maximum = 2_000_000)]
+    max_entries: u64,
 }
 
 /// OpenAPI representation of the shared, flattened, strict JobEnvelope.
@@ -211,14 +240,20 @@ enum JobInputSpec {
     Dpo {
         run_id: Uuid,
         config_toml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     Grpo {
         run_id: Uuid,
         config_toml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     Distill {
         run_id: Uuid,
         config_toml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_checkpoint_id: Option<Uuid>,
     },
     Evaluate {
         run_id: Option<Uuid>,
@@ -266,6 +301,32 @@ enum JobInputSpec {
         checkpoint_id: Uuid,
         request_json: Value,
     },
+    StatisticalFit {
+        model_id: Uuid,
+        dataset_id: Uuid,
+        tokenizer_id: Uuid,
+        source: StatisticalSourceBody,
+        order: StatisticalOrderBody,
+        #[schema(exclusive_minimum = 0)]
+        alpha: f64,
+        limits: StatisticalFitLimitsBody,
+    },
+    StatisticalEvaluate {
+        model_id: Uuid,
+        split: StatisticalSplitBody,
+        #[schema(minimum = 1, maximum = 4096)]
+        max_batches: u64,
+        compare_checkpoint_id: Option<Uuid>,
+    },
+    StatisticalGenerate {
+        model_id: Uuid,
+        #[schema(min_length = 1, max_length = 16_384)]
+        prompt: String,
+        mode: StatisticalGenerationModeBody,
+        seed: u64,
+        #[schema(minimum = 1, maximum = 512)]
+        max_new_tokens: usize,
+    },
 }
 
 #[derive(ToSchema)]
@@ -290,9 +351,12 @@ pub(crate) fn digest(text: &str) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use std::num::{NonZeroU64, NonZeroUsize};
+
     use lillm_registry::specs::{
         DatasetSource, DeviceSelection, ExportDtype, JobEnvelope, JobSpec, ModelFormat,
-        PretokenizerProfileName,
+        PretokenizerProfileName, StatisticalFitLimits, StatisticalGenerationMode, StatisticalOrder,
+        StatisticalSource, StatisticalSplit,
     };
     use serde_json::json;
     use uuid::Uuid;
@@ -342,14 +406,17 @@ mod tests {
             JobSpec::Dpo {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: Some(id),
             },
             JobSpec::Grpo {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: None,
             },
             JobSpec::Distill {
                 run_id: id,
                 config_toml: "x".into(),
+                resume_checkpoint_id: Some(id),
             },
             JobSpec::Evaluate {
                 run_id: Some(id),
@@ -394,6 +461,38 @@ mod tests {
             JobSpec::Inspect {
                 checkpoint_id: id,
                 request_json: json!({}),
+            },
+            JobSpec::StatisticalFit {
+                model_id: id,
+                dataset_id: id,
+                tokenizer_id: id,
+                source: StatisticalSource {
+                    rows: NonZeroU64::MIN,
+                    seed: 1,
+                    epochs: NonZeroUsize::MIN,
+                    comparator_run_id: Some(id),
+                },
+                order: StatisticalOrder::Trigram,
+                alpha: 0.5,
+                limits: StatisticalFitLimits {
+                    max_valid_tokens: NonZeroU64::MIN,
+                    max_batches: NonZeroU64::MIN,
+                    max_elapsed_ms: NonZeroU64::MIN,
+                    max_entries: NonZeroU64::MIN,
+                },
+            },
+            JobSpec::StatisticalEvaluate {
+                model_id: id,
+                split: StatisticalSplit::Test,
+                max_batches: NonZeroU64::MIN,
+                compare_checkpoint_id: Some(id),
+            },
+            JobSpec::StatisticalGenerate {
+                model_id: id,
+                prompt: "Once".into(),
+                mode: StatisticalGenerationMode::Sample,
+                seed: 1,
+                max_new_tokens: NonZeroUsize::MIN,
             },
         ];
         let document = serde_json::to_value(crate::openapi()).unwrap();

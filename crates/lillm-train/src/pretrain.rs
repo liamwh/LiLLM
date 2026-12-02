@@ -10,7 +10,7 @@ use burn::module::Module;
 use burn::optim::GradientsParams;
 use burn::prelude::{Bool, Device, Int, Tensor};
 use burn::tensor::TensorData;
-use lillm_core::config::ModelConfig;
+use lillm_core::config::{ModelConfig, PreNorm, Residual};
 use lillm_core::loss::{LossError, masked_cross_entropy};
 use lillm_core::model::{
     ForwardInput, ForwardOutput, LayerGateSummary, LayerResidualGateSummary, Model, ModelError,
@@ -32,10 +32,12 @@ use crate::checkpoint::{
     self, CheckpointError, CheckpointKind, Lineage, Manifest, Metadata, Parent, Published, Stage,
 };
 use crate::config::{ConfigError, DataIdentity, Sha256Digest, TrainConfig, ValidationConfig};
+use crate::efficiency::TrainingWallTime;
 use crate::evaluation::{self, EvaluationOptions, EvaluationOutcome, EvaluationReport};
 use crate::optim::{Group, GroupedOptimizer, OptimError, UpdateStats};
 use crate::scheduler::{Phase, Schedule, ScheduleError, ScheduledRate};
 use crate::stability;
+use crate::stress::{ActivationSample, StressReport, StressState, StressStatus};
 
 /// Adapter error with source context preserved, e.g. a corrupt shard and document ID.
 pub type SourceError = Box<dyn Error + Send + Sync>;
@@ -81,7 +83,7 @@ pub trait BatchSource {
         None
     }
     /// Exact committed source exposure, if the adapter supplies it.
-    fn exposure<'a>(&self, _cursor: &'a Self::Cursor) -> Option<&'a Exposure> {
+    fn exposure<'a>(&'a self, _cursor: &'a Self::Cursor) -> Option<&'a Exposure> {
         None
     }
     /// Reject mismatched provenance, sampler recipe or out-of-range positions.
@@ -162,7 +164,7 @@ impl BatchSource for ShardSource<'_> {
         Some((self.raw_split, self.tokenizer))
     }
 
-    fn exposure<'a>(&self, cursor: &'a BatchCursor) -> Option<&'a Exposure> {
+    fn exposure<'a>(&'a self, cursor: &'a BatchCursor) -> Option<&'a Exposure> {
         cursor.exposure()
     }
 
@@ -363,7 +365,7 @@ pub trait Hooks {
         operation: Operation,
         progress: &Progress,
     ) -> Result<Control, CallbackError>;
-    /// Persist/report a successful event. Failure stops further computation.
+    /// Persist/report an event. Failure stops further computation.
     fn report(&mut self, event: Event<'_>) -> Result<(), CallbackError>;
 }
 
@@ -387,6 +389,22 @@ pub struct Progress {
     pub loop_histogram: BTreeMap<u32, OptimizerStep>,
     /// Nominal forward/backward FLOPs (not measured kernel work).
     pub estimated_flops: f64,
+    /// Classified host intervals. Absent in checkpoints written before timing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TrainingWallTime>,
+}
+
+impl Progress {
+    fn timing_mut(&mut self) -> &mut TrainingWallTime {
+        self.timing.get_or_insert_with(|| TrainingWallTime {
+            measured_from_step: self.step.get(),
+            ..TrainingWallTime::default()
+        })
+    }
+
+    fn discard(&mut self, forward_backward: Duration) -> Result<(), TrainError> {
+        add_wall(&mut self.timing_mut().discarded_ns, forward_backward)
+    }
 }
 
 /// Sampled activation and Loop convergence diagnostics on one micro-batch.
@@ -419,11 +437,11 @@ pub struct StepReport {
     pub cross_entropy: f64,
     /// Number of micro-batches included in this update.
     pub micro_batches: u64,
-    /// Fewer batches than configured; flushed only at data/token exhaustion.
+    /// The accumulation or a source micro-batch was smaller than the fixed recipe.
     pub partial: bool,
     /// Runtime sampled recurrence depth for the entire accumulated update.
     pub loop_count: Option<u32>,
-    /// Exact schedule phase and multiplier used by this update.
+    /// Schedule phase and multiplier before any declared stress factor.
     pub rate: ScheduledRate,
     /// Checked parameter, gradient and update norms and per-group rates.
     pub optimizer: UpdateStats,
@@ -467,6 +485,13 @@ pub enum Event<'a> {
         report: &'a EvaluationReport,
         /// Training exposure at this validation boundary.
         exposure: Option<&'a Exposure>,
+    },
+    /// One measured stress attempt, including a rejected nonfinite update.
+    Stress {
+        /// Committed state, unchanged by a failed stress attempt.
+        progress: &'a Progress,
+        /// Measurements taken at this attempted optimiser boundary.
+        report: &'a StressReport,
     },
     /// A native checkpoint is durable and eligible for registry publication.
     Checkpoint(&'a Published),
@@ -582,7 +607,7 @@ pub enum TrainError {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Snapshot<C> {
+struct Snapshot<C, R = StressState> {
     config: TrainConfig,
     progress: Progress,
     cursor: C,
@@ -590,6 +615,8 @@ struct Snapshot<C> {
     next_rate: ScheduledRate,
     last_validation: Option<ValidationAtStep>,
     best_validation: Option<ValidationAtStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stress: Option<R>,
 }
 
 /// Model, optimiser and cursor that advance together at a committed update.
@@ -603,6 +630,7 @@ pub struct Trainer<C> {
     model: Model,
     optimizer: GroupedOptimizer,
     ema: Option<EmaState>,
+    stress: Option<StressState>,
     progress: Progress,
     cursor: C,
     schedule_origin: OptimizerStep,
@@ -635,6 +663,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             .ema
             .map(|config| EmaState::new(config, &model, progress.step, progress.valid_tokens))
             .transpose()?;
+        let stress = config.stress.map(StressState::new);
         Ok(Self {
             config,
             lineage,
@@ -642,6 +671,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             model,
             optimizer,
             ema,
+            stress,
             progress,
             cursor,
             schedule_origin: OptimizerStep::ZERO,
@@ -719,6 +749,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
         trainer.lineage = lineage;
         trainer.schedule_origin = trainer.progress.step;
         trainer.needs_initial = true;
+        trainer.progress.timing = None;
         trainer.last_validation = None;
         trainer.best_validation = None;
         Ok(trainer)
@@ -773,6 +804,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             model,
             optimizer,
             ema,
+            stress: snapshot.stress,
             progress: snapshot.progress,
             cursor: snapshot.cursor,
             schedule_origin: snapshot.schedule_origin,
@@ -846,6 +878,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             started: Instant::now(),
             previous_ms: self.progress.elapsed_ms,
         };
+        self.progress.timing_mut();
         if self.needs_initial {
             let kind = CheckpointKind::Initial;
             self.progress.elapsed_ms = clock.elapsed()?;
@@ -891,15 +924,20 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             }
             let (pending, tail_stop) = match self.collect(source, hooks, clock)? {
                 Collection::Ready(pending, tail_stop) => (pending, tail_stop),
-                Collection::Stopped(reason) => return Ok(reason),
+                Collection::Stopped(reason, forward_backward) => {
+                    self.progress.discard(forward_backward)?;
+                    return Ok(reason);
+                }
             };
             self.progress.elapsed_ms = clock.elapsed()?;
             if let Control::Stop(reason) =
                 hooks.authorize(Operation::OptimizerUpdate, &self.progress)?
             {
+                self.progress.discard(pending.forward_backward_elapsed)?;
                 return Ok(reason);
             }
             if clock.reached(self.config.limits.max_elapsed_ms)? {
+                self.progress.discard(pending.forward_backward_elapsed)?;
                 return Ok(StopReason::TimeLimit);
             }
             let step = self
@@ -931,22 +969,64 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                 })
                 .transpose()?;
             let rate = self.next_rate()?;
+            let rate_multiplier = rate.multiplier
+                * self
+                    .config
+                    .stress
+                    .map_or(1.0, |config| config.lr_multiplier);
+            let loss = pending.sum_nll / pending.valid.get() as f64;
             let optimizer_started = Instant::now();
-            let (model, stats) = self.optimizer.step(
-                &self.model,
-                pending.gradients,
-                pending.valid.get(),
-                self.config.max_grad_norm,
-                rate.multiplier,
-            )?;
+            let (model, stats) = self
+                .optimizer
+                .step(
+                    &self.model,
+                    pending.gradients,
+                    pending.valid.get(),
+                    self.config.max_grad_norm,
+                    rate_multiplier,
+                )
+                .inspect_err(|error| {
+                    if matches!(error, OptimError::Nonfinite(_)) {
+                        self.report_stress_failure(
+                            hooks,
+                            step,
+                            StressStatus::NonfiniteGradientOrUpdate,
+                            Some(loss),
+                            pending.activation,
+                            None,
+                        );
+                    }
+                })?;
             let optimizer_elapsed = optimizer_started.elapsed();
             let averaging_elapsed = if let Some(ema) = self.ema.as_mut() {
                 let start = Instant::now();
-                ema.commit(&model, step, next_valid)?;
+                ema.commit(&model, step, next_valid).inspect_err(|_| {
+                    self.report_stress_failure(
+                        hooks,
+                        step,
+                        StressStatus::AveragingFailed,
+                        Some(loss),
+                        pending.activation,
+                        Some(stats.gradients.norm_before_clip),
+                    );
+                })?;
                 Some(start.elapsed())
             } else {
                 None
             };
+            let timing = self.progress.timing_mut();
+            add_wall(
+                &mut timing.forward_backward_ns,
+                pending.forward_backward_elapsed,
+            )?;
+            add_wall(&mut timing.optimizer_ns, optimizer_elapsed)?;
+            add_wall(
+                &mut timing.muon_orthogonalization_ns,
+                stats.muon_orthogonalization,
+            )?;
+            if let Some(elapsed) = averaging_elapsed {
+                add_wall(&mut timing.averaging_ns, elapsed)?;
+            }
             self.model = model;
             self.cursor = pending.cursor;
             self.progress.step = step;
@@ -963,6 +1043,13 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             }
             let update_elapsed = pending.started.elapsed();
             self.progress.elapsed_ms = clock.elapsed()?;
+            let stress = self
+                .config
+                .stress
+                .zip(self.stress.as_mut())
+                .map(|(cfg, state)| {
+                    state.commit(cfg, step, loss, stats.gradients, pending.activation)
+                });
             if step.get() == 1
                 || step.get().is_multiple_of(self.config.log_every.get())
                 || tail_stop.is_some()
@@ -972,9 +1059,10 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                     valid_tokens: pending.valid,
                     processed_tokens: pending.processed,
                     raw_bytes: pending.bytes,
-                    cross_entropy: pending.sum_nll / pending.valid.get() as f64,
+                    cross_entropy: loss,
                     micro_batches: pending.batches,
-                    partial: pending.batches < self.config.accumulate_batches.get(),
+                    partial: pending.partial_micro_batch
+                        || pending.batches < self.config.accumulate_batches.get(),
                     loop_count: pending.loop_count,
                     rate,
                     optimizer: stats,
@@ -992,6 +1080,12 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                     progress: &self.progress,
                     report: &report,
                     exposure: source.exposure(&self.cursor),
+                })?;
+            }
+            if let Some(report) = &stress {
+                hooks.report(Event::Stress {
+                    progress: &self.progress,
+                    report,
                 })?;
             }
             if let Some(interval) = self.config.checkpoint_every
@@ -1037,19 +1131,33 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             .config
             .diagnostics_every
             .is_some_and(|interval| step.get().is_multiple_of(interval.get()));
+        let stress_activation = self.config.stress.is_some_and(|cfg| {
+            want_diagnostics
+                || cfg
+                    .activation_every
+                    .is_some_and(|interval| step.get().is_multiple_of(interval.get()))
+        });
         let mut pending = Pending::new(self.cursor.clone(), loop_count);
         let mut stop = None;
         for i in 0..self.config.accumulate_batches.get() {
             self.progress.elapsed_ms = clock.elapsed()?;
             if clock.reached(self.config.limits.max_elapsed_ms)? {
-                return Ok(Collection::Stopped(StopReason::TimeLimit));
+                return Ok(Collection::Stopped(
+                    StopReason::TimeLimit,
+                    pending.forward_backward_elapsed,
+                ));
             }
             if let Control::Stop(reason) = hooks.authorize(Operation::TrainBatch, &self.progress)? {
-                return Ok(Collection::Stopped(reason));
+                return Ok(Collection::Stopped(
+                    reason,
+                    pending.forward_backward_elapsed,
+                ));
             }
             let data_started = Instant::now();
             let batch = source.next(&pending.cursor).map_err(TrainError::Source)?;
-            pending.data_elapsed += data_started.elapsed();
+            let elapsed = data_started.elapsed();
+            pending.data_elapsed += elapsed;
+            add_wall(&mut self.progress.timing_mut().data_ns, elapsed)?;
             let Some((batch, next)) = batch else {
                 stop = Some(StopReason::DataExhausted);
                 break;
@@ -1070,6 +1178,8 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                 stop = Some(StopReason::TokenLimit);
                 break;
             }
+            pending.partial_micro_batch |= (batch.rows as u64) < self.config.micro_batch_rows.get()
+                || batch.sequence_len < self.config.model.shape().context_length;
             pending.flops += nominal_flops(
                 &self.config.model,
                 batch.sequence_len,
@@ -1094,14 +1204,44 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             };
             let forward_started = Instant::now();
             let tensors = batch.into_tensors(&self.device, loop_count);
-            let mut output = if capture {
-                self.model.forward_with_diagnostics(tensors.input)?
+            let capture_stress = stress_activation && i == 0;
+            let capture_gates = capture_stress
+                && (self.config.model.pre_norm() == PreNorm::Gated
+                    || self.config.model.residual() == Residual::GatedBranches);
+            let mut output = if capture || capture_gates {
+                self.model.forward_with_diagnostics(tensors.input)
             } else {
-                self.model.forward(tensors.input)?
-            };
+                self.model.forward(tensors.input)
+            }
+            .inspect_err(|error| {
+                if matches!(error, ModelError::GateDiagnostics) {
+                    self.report_stress_failure(
+                        hooks,
+                        step,
+                        StressStatus::InvalidActivationDiagnostics,
+                        None,
+                        pending.activation,
+                        None,
+                    );
+                }
+            })?;
             let finite = output.logits.clone().inner().is_finite().all().float();
+            let max_logit = capture_stress.then(|| sampled_max_logit(&output));
+            if capture_gates {
+                pending.activation = ActivationSample::from_gates(&output);
+            }
             if capture {
-                pending.diagnostics = Some(Box::new(diagnostics(&mut output, ngram)?));
+                let report = diagnostics(&mut output, ngram).inspect_err(|_| {
+                    self.report_stress_failure(
+                        hooks,
+                        step,
+                        StressStatus::InvalidActivationDiagnostics,
+                        None,
+                        pending.activation,
+                        None,
+                    );
+                })?;
+                pending.diagnostics = Some(Box::new(report));
             }
             let loss = masked_cross_entropy(output.logits, tensors.targets, tensors.mask)?;
             if loss.n_valid != counts.valid.get() {
@@ -1109,14 +1249,34 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                     "host and device valid token counts differ",
                 ));
             }
-            let values = Tensor::cat(vec![loss.sum_nll.clone().inner(), finite], 0).into_data();
-            let [sum, finite] = values
+            let sum = loss.sum_nll.clone().inner();
+            let values = if let Some(max) = max_logit {
+                Tensor::cat(vec![sum, finite, max], 0).into_data()
+            } else {
+                Tensor::cat(vec![sum, finite], 0).into_data()
+            };
+            let [sum, finite, activation @ ..] = values
                 .as_slice::<f32>()
                 .map_err(|_| TrainError::Nonfinite("training loss dtype"))?
             else {
                 return Err(TrainError::Batch("invalid training loss shape"));
             };
+            if activation.len() != usize::from(capture_stress) {
+                return Err(TrainError::Batch("invalid activation diagnostics shape"));
+            }
+            if let [max] = activation {
+                pending.activation.max_abs_logit =
+                    (*finite == 1.0 && max.is_finite()).then_some(f64::from(*max));
+            }
             if !sum.is_finite() || *finite != 1.0 {
+                self.report_stress_failure(
+                    hooks,
+                    step,
+                    StressStatus::NonfiniteLossOrLogits,
+                    None,
+                    pending.activation,
+                    None,
+                );
                 return Err(TrainError::Nonfinite("training logits or loss"));
             }
             let grads = GradientsParams::from_grads(loss.sum_nll.backward(), &self.model);
@@ -1134,9 +1294,36 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             }
         }
         Ok(match (pending.batches, stop) {
-            (0, Some(reason)) => Collection::Stopped(reason),
+            (0, Some(reason)) => Collection::Stopped(reason, Duration::ZERO),
             _ => Collection::Ready(pending, stop),
         })
+    }
+
+    fn report_stress_failure(
+        &self,
+        hooks: &mut impl Hooks,
+        step: OptimizerStep,
+        status: StressStatus,
+        loss: Option<f64>,
+        activation: ActivationSample,
+        gradient_norm: Option<f64>,
+    ) {
+        if let Some((config, stress)) = self.config.stress.zip(self.stress.as_ref()) {
+            let mut report = stress.fail(config, step, status, loss, activation);
+            report.gradient_norm = gradient_norm;
+            if let Err(error) = hooks.report(Event::Stress {
+                progress: &self.progress,
+                report: &report,
+            }) {
+                tracing::error!(
+                    run_id = %self.lineage.run_id,
+                    job_id = %self.lineage.job_id,
+                    step = step.get(),
+                    %error,
+                    "could not report stress failure"
+                );
+            }
+        }
     }
 
     fn validate<V: BatchSource>(
@@ -1153,6 +1340,8 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             max_rows: self.config.micro_batch_rows,
             loop_count: cfg.loop_count,
         };
+        let started = Instant::now();
+        let mut outside_evaluation = Duration::ZERO;
         let result = evaluation::evaluate(
             &self.model,
             &self.device,
@@ -1164,8 +1353,15 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                 if clock.reached(self.config.limits.max_elapsed_ms)? {
                     return Ok(Control::Stop(StopReason::TimeLimit));
                 }
-                Ok(hooks.authorize(Operation::Evaluate, &self.progress)?)
+                let permit_started = Instant::now();
+                let permit = hooks.authorize(Operation::Evaluate, &self.progress)?;
+                outside_evaluation += permit_started.elapsed();
+                Ok(permit)
             },
+        )?;
+        add_wall(
+            &mut self.progress.timing_mut().validation_ns,
+            started.elapsed() - outside_evaluation,
         )?;
         let report = match result {
             EvaluationOutcome::Complete(report) => report,
@@ -1262,6 +1458,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             next_rate: self.next_rate()?,
             last_validation: self.last_validation,
             best_validation: self.best_validation,
+            stress: self.stress.as_ref(),
         };
         let published = checkpoint::publish_pretrain(
             root,
@@ -1295,9 +1492,13 @@ impl Clock {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Do not allocate the common successful accumulation"
+)]
 enum Collection<C> {
     Ready(Pending<C>, Option<StopReason>),
-    Stopped(StopReason),
+    Stopped(StopReason, Duration),
 }
 
 struct Pending<C> {
@@ -1311,6 +1512,8 @@ struct Pending<C> {
     batches: u64,
     loop_count: Option<u32>,
     diagnostics: Option<Box<Diagnostics>>,
+    activation: ActivationSample,
+    partial_micro_batch: bool,
     forward_backward_elapsed: Duration,
     data_elapsed: Duration,
     started: Instant,
@@ -1329,11 +1532,21 @@ impl<C> Pending<C> {
             batches: 0,
             loop_count,
             diagnostics: None,
+            activation: ActivationSample::default(),
+            partial_micro_batch: false,
             forward_backward_elapsed: Duration::ZERO,
             data_elapsed: Duration::ZERO,
             started: Instant::now(),
         }
     }
+}
+
+fn add_wall(total_ns: &mut u64, elapsed: Duration) -> Result<(), TrainError> {
+    let ns = u64::try_from(elapsed.as_nanos()).map_err(|_| TrainError::CounterOverflow)?;
+    *total_ns = total_ns
+        .checked_add(ns)
+        .ok_or(TrainError::CounterOverflow)?;
+    Ok(())
 }
 
 fn load_snapshot<C: DeserializeOwned>(
@@ -1383,6 +1596,11 @@ fn load_snapshot<C: DeserializeOwned>(
         || manifest.optimizer != snapshot.config.optimizer
         || expected_rate != snapshot.next_rate
         || !depth_valid
+        || match (snapshot.config.stress, &snapshot.stress) {
+            (None, None) => false,
+            (Some(config), Some(state)) => !state.is_valid(config, progress.step),
+            _ => true,
+        }
         || progress.processed_tokens < progress.valid_tokens
         || progress.valid_tokens.get() < progress.step.get()
         || progress.step > snapshot.config.limits.max_steps
@@ -1393,6 +1611,9 @@ fn load_snapshot<C: DeserializeOwned>(
             .is_some_and(|cap| progress.valid_tokens > cap)
         || !progress.estimated_flops.is_finite()
         || progress.estimated_flops < 0.0
+        || progress
+            .timing
+            .is_some_and(|timing| timing.measured_from_step > progress.step.get())
         || progress
             .integrated_log_decay
             .values()
@@ -1463,6 +1684,17 @@ fn nominal_flops(
     matmul + attention
 }
 
+fn sampled_max_logit(output: &ForwardOutput) -> Tensor<1> {
+    let [rows, tokens, vocab] = output.logits.dims();
+    output
+        .logits
+        .clone()
+        .inner()
+        .slice([0..rows.min(2), 0..tokens.min(8), 0..vocab.min(16)])
+        .abs()
+        .max()
+}
+
 fn diagnostics(
     output: &mut ForwardOutput,
     ngram: Option<NgramReport>,
@@ -1494,3 +1726,7 @@ fn diagnostics(
         ngram,
     })
 }
+
+#[cfg(test)]
+#[path = "pretrain/timing_tests.rs"]
+mod timing_tests;
