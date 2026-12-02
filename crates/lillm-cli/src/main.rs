@@ -33,7 +33,7 @@ use lillm_registry::specs::{
 use lillm_registry::{Db, JobFilter, JobKind, JobRecord, JobStatus, Page};
 use lillm_server::{ServerConfig, admit_job};
 use lillm_telemetry::events::{StreamId, StreamKind};
-use lillm_telemetry::ledger::Ledger;
+use lillm_telemetry::ledger::{Ledger, Owner};
 use lillm_train::{
     config::TrainConfig,
     worker::{ChildContext, WorkerConfig, run_child, supervise},
@@ -683,6 +683,20 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Generate(request) => generate(&db, &ledger, *request, compact).await,
+        Command::Experiment(Experiment::Create { plan, dry_run }) => {
+            let plan = serde_json::from_str(&read_text(&plan)?)?;
+            if dry_run {
+                print(
+                    &lillm_server::preview_experiment(&db, &ledger, plan).await?,
+                    compact,
+                )
+            } else {
+                print(
+                    &lillm_server::register_experiment(&db, &ledger, plan).await?,
+                    compact,
+                )
+            }
+        }
         Command::Experiment(Experiment::Plan { id }) => print(
             &registry
                 .get_experiment(id)
@@ -701,6 +715,22 @@ async fn run(cli: Cli) -> Result<()> {
                 compact,
             )
         }
+        Command::Experiment(Experiment::Select {
+            id,
+            decision,
+            owner,
+        }) => {
+            let input = serde_json::from_str(&read_text(&decision)?)?;
+            let owner = Owner::new(owner)?;
+            print(
+                &lillm_server::record_manual_selection(&db, &home, id, &owner, input).await?,
+                compact,
+            )
+        }
+        Command::Experiment(Experiment::Selections { id }) => print(
+            &lillm_server::list_manual_selections(&db, id, Page::default()).await?,
+            compact,
+        ),
         Command::Experiment(Experiment::Compare {
             id: None,
             baseline: Some(baseline),

@@ -1,15 +1,18 @@
 pub(crate) mod planning;
+mod protocol;
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use jiff::Timestamp;
 use lillm_registry::{
-    CheckpointRecord, DatasetRecord, ExperimentRecord, ExperimentStatus, ExportKind, ExportRecord,
-    ExportStatus, JobKind, JobStatus, ModelConfigRecord, ResourceStatus, RunRecord,
+    CheckpointRecord, DatasetRecord, Db, ExperimentRecord, ExperimentStatus, ExportKind,
+    ExportRecord, ExportStatus, JobKind, JobStatus, ModelConfigRecord, ResourceStatus, RunRecord,
     TokenizerRecord,
 };
+use lillm_telemetry::ledger::Ledger;
 use lillm_telemetry::units::MicroEuros;
+use lillm_train::config::TrainConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -246,15 +249,18 @@ pub(crate) async fn get_config(
     Ok(Json(record.into()))
 }
 
+/// Versioned draft experiment request. Registering it does not schedule work.
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ExperimentInput {
+pub struct ExperimentInput {
     parent_id: Option<Uuid>,
     name: String,
     objective: String,
     pub(crate) allocated_cost_micro_eur: i64,
     selection_rule: SelectionRule,
     pub(crate) candidates: Vec<ExperimentCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<protocol::TrainingProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixed_tpp: Option<planning::FixedTpp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,19 +283,66 @@ pub(crate) struct ExperimentCandidate {
     /// Decimal representation preserves the full seed in browser clients.
     seed: String,
     pub(crate) cost_cap_micro_eur: i64,
+    /// Pin the exact trainer recipe, including independent variables beyond architecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 16384)]
+    recipe_toml: Option<String>,
 }
 
 impl ExperimentCandidate {
     pub(crate) fn matches_run(&self, run: &RunRecord) -> bool {
-        self.model_config_digest == run.config_digest
-            && self.dataset_id == run.dataset_id
-            && self.tokenizer_id == run.tokenizer_id
-            && self.seed.parse::<u64>() == Ok(run.seed)
+        self.matches_recipe(
+            &run.config_digest,
+            run.dataset_id,
+            run.tokenizer_id,
+            run.seed,
+            &run.config_toml,
+        )
+    }
+
+    fn matches_recipe(
+        &self,
+        digest: &str,
+        dataset: Uuid,
+        tokenizer: Uuid,
+        seed: u64,
+        recipe: &str,
+    ) -> bool {
+        self.model_config_digest == digest
+            && self.dataset_id == dataset
+            && self.tokenizer_id == tokenizer
+            && self.seed.parse::<u64>() == Ok(seed)
+            && self
+                .recipe_toml
+                .as_deref()
+                .is_none_or(|locked| locked == recipe)
+    }
+
+    fn checked_recipe(&self, seed: u64) -> ApiResult<Option<TrainConfig>> {
+        let Some(text) = &self.recipe_toml else {
+            return Ok(None);
+        };
+        if text.len() > 16_384 {
+            return Err(ApiError::invalid("Candidate recipe exceeds 16 KiB"));
+        }
+        let recipe: TrainConfig = toml::from_str(text)
+            .map_err(|_| ApiError::invalid("Candidate recipe is not valid pretraining TOML"))?;
+        recipe.validate().map_err(|error| {
+            ApiError::invalid("Invalid pretraining recipe")
+                .details(serde_json::json!({"reason": error.to_string()}))
+        })?;
+        if recipe.model.digest() != self.model_config_digest || recipe.seeds.weights != seed {
+            return Err(ApiError::invalid(
+                "Locked recipe model digest and seed must match the candidate",
+            ));
+        }
+        Ok(Some(recipe))
     }
 }
 
 async fn validate_experiment(
-    state: &crate::State,
+    db: &Db,
+    ledger: &Ledger,
     input: ExperimentInput,
 ) -> ApiResult<(ExperimentRecord, Vec<planning::CandidateTarget>)> {
     if input.name.trim().is_empty()
@@ -303,11 +356,27 @@ async fn validate_experiment(
             "Invalid experiment description, budget or candidate count",
         ));
     }
-    let registry = state.db.registry();
+    let registry = db.registry();
     let mut total = 0i64;
     let mut identities = std::collections::BTreeSet::new();
     let mut targets = Vec::new();
     let mut fixed_controls = None;
+    let pinned = input.candidates[0].recipe_toml.is_some();
+    let mut recipes = input
+        .protocol
+        .map(|_| Vec::with_capacity(input.candidates.len()));
+    let mut protocol_controls = None;
+    if input.protocol.is_some()
+        && (!pinned
+            || !matches!(
+                input.selection_rule,
+                SelectionRule::LowestValidationBitsPerByte
+            ))
+    {
+        return Err(ApiError::invalid(
+            "Named protocols require exact candidate recipes and validation BPB",
+        ));
+    }
     for candidate in &input.candidates {
         let seed = candidate
             .seed
@@ -318,6 +387,11 @@ async fn validate_experiment(
                 "Invalid candidate model digest or cost cap",
             ));
         }
+        if candidate.recipe_toml.is_some() != pinned {
+            return Err(ApiError::invalid(
+                "Pin recipes for either every candidate or none",
+            ));
+        }
         total = total
             .checked_add(candidate.cost_cap_micro_eur)
             .ok_or_else(|| ApiError::invalid("Candidate cost overflow"))?;
@@ -326,13 +400,11 @@ async fn validate_experiment(
             candidate.dataset_id,
             candidate.tokenizer_id,
             seed,
+            candidate.recipe_toml.as_deref(),
         )) {
             return Err(ApiError::invalid("Duplicate experiment candidate"));
         }
-        let registered = registry
-            .get_model_config(&candidate.model_config_digest)
-            .await?
-            .ok_or_else(|| ApiError::missing("Candidate model configuration not found"))?;
+        let recipe = candidate.checked_recipe(seed)?;
         let dataset = registry
             .get_dataset(candidate.dataset_id)
             .await?
@@ -350,10 +422,30 @@ async fn validate_experiment(
                 "Candidate tokenizer and dataset must be ready and agree on training provenance",
             ));
         }
+        let registered = if recipe.is_none() {
+            Some(
+                registry
+                    .get_model_config(&candidate.model_config_digest)
+                    .await?
+                    .ok_or_else(|| ApiError::missing("Candidate model configuration not found"))?,
+            )
+        } else {
+            None
+        };
         if let Some(plan) = input.fixed_tpp {
-            let model = lillm_core::config::ModelConfig::from_toml_str(&registered.toml)
-                .map_err(ApiError::internal)?;
-            let controls = (dataset.id, tokenizer.id, model.shape().context_length);
+            let (target, context) = if let Some(recipe) = &recipe {
+                (
+                    plan.verify_recipe(recipe)?,
+                    recipe.model.shape().context_length,
+                )
+            } else {
+                let registered = registered
+                    .ok_or_else(|| ApiError::missing("Candidate model configuration not found"))?;
+                let model = lillm_core::config::ModelConfig::from_toml_str(&registered.toml)
+                    .map_err(ApiError::internal)?;
+                (plan.project(&model)?, model.shape().context_length)
+            };
+            let controls = (dataset.id, tokenizer.id, context);
             if fixed_controls
                 .replace(controls)
                 .is_some_and(|earlier| earlier != controls)
@@ -365,12 +457,29 @@ async fn validate_experiment(
             targets.push(planning::CandidateTarget::new(
                 candidate.model_config_digest.clone(),
                 candidate.seed.clone(),
-                plan.project(&model)?,
+                target,
             ));
         }
+        if let Some(recipes) = recipes.as_mut() {
+            let controls = (dataset.id, tokenizer.id, candidate.cost_cap_micro_eur);
+            if protocol_controls
+                .replace(controls)
+                .is_some_and(|earlier| earlier != controls)
+            {
+                return Err(ApiError::invalid(
+                    "Named protocols require one corpus/tokenizer pair and equal arm caps",
+                ));
+            }
+            recipes.push(recipe.ok_or_else(|| {
+                ApiError::invalid("Named protocols require exact candidate recipes")
+            })?);
+        }
+    }
+    if let Some((protocol, recipes)) = input.protocol.zip(recipes) {
+        protocol.validate(recipes, input.fixed_tpp.is_some())?;
     }
     if total > input.allocated_cost_micro_eur
-        || input.allocated_cost_micro_eur > state.ledger.status().await?.budget_remaining_micro_eur
+        || input.allocated_cost_micro_eur > ledger.status().await?.budget_remaining_micro_eur
     {
         return Err(ApiError::conflict(
             "budget_unavailable",
@@ -427,16 +536,28 @@ pub(crate) async fn create_experiment(
     State(state): State<crate::State>,
     Input(input): Input<ExperimentInput>,
 ) -> ApiResult<(StatusCode, Json<ExperimentView>)> {
-    let (plan, _) = validate_experiment(&state, input).await?;
-    state.db.registry().insert_experiment(&plan).await?;
+    let plan = register_experiment(&state.db, &state.ledger, input).await?;
     Ok((StatusCode::CREATED, Json(plan.into())))
 }
 
+/// Register one validated immutable plan; never enqueue or fund its arms.
+pub async fn register_experiment(
+    db: &Db,
+    ledger: &Ledger,
+    input: ExperimentInput,
+) -> ApiResult<ExperimentRecord> {
+    let (plan, _) = validate_experiment(db, ledger, input).await?;
+    db.registry().insert_experiment(&plan).await?;
+    Ok(plan)
+}
+
+/// Validation-only projection of an experiment draft.
 #[derive(Serialize, ToSchema)]
-pub(crate) struct PlanCheck {
+pub struct PlanCheck {
     version: u32,
     candidates: usize,
     allocated_cost_micro_eur: i64,
+    protocol: Option<protocol::TrainingProtocol>,
     fixed_tpp_targets: Vec<planning::CandidateTarget>,
 }
 
@@ -446,12 +567,25 @@ pub(crate) async fn dry_run_experiment(
     State(state): State<crate::State>,
     Input(input): Input<ExperimentInput>,
 ) -> ApiResult<Json<PlanCheck>> {
+    Ok(Json(
+        preview_experiment(&state.db, &state.ledger, input).await?,
+    ))
+}
+
+/// Validate a draft against registered provenance and current budget; write no state.
+pub async fn preview_experiment(
+    db: &Db,
+    ledger: &Ledger,
+    input: ExperimentInput,
+) -> ApiResult<PlanCheck> {
     let candidates = input.candidates.len();
-    let (plan, fixed_tpp_targets) = validate_experiment(&state, input).await?;
-    Ok(Json(PlanCheck {
+    let protocol = input.protocol;
+    let (plan, fixed_tpp_targets) = validate_experiment(db, ledger, input).await?;
+    Ok(PlanCheck {
         version: plan.version,
         candidates,
         allocated_cost_micro_eur: plan.allocated_cost_micro_eur.get(),
+        protocol,
         fixed_tpp_targets,
-    }))
+    })
 }

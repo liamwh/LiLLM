@@ -8,6 +8,7 @@ mod reporting;
 mod runtime;
 mod stages;
 mod statistical;
+mod synthetic;
 
 use std::io;
 

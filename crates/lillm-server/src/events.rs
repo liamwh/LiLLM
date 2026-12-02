@@ -1,3 +1,5 @@
+mod contract;
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -98,7 +100,7 @@ fn log_error(error: lillm_telemetry::jsonl::JsonlError) -> ApiError {
 #[derive(ToSchema)]
 #[allow(dead_code)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(crate) enum Kind {
     Lifecycle,
     TrainStep,
     TrainAggregate,
@@ -123,15 +125,14 @@ enum Kind {
 #[derive(ToSchema)]
 #[allow(dead_code)]
 #[serde(rename_all = "snake_case")]
-enum Stream {
+pub(crate) enum Stream {
     Metrics,
     Hardware,
     Samples,
 }
 
-/// Canonical versioned telemetry envelope; payload is selected by `kind`.
 #[derive(Serialize, ToSchema)]
-pub(crate) struct TelemetryEvent {
+struct EventHeaders {
     schema_version: u16,
     run_id: Uuid,
     attempt_id: Uuid,
@@ -139,7 +140,13 @@ pub(crate) struct TelemetryEvent {
     #[schema(value_type = String)]
     timestamp: Timestamp,
     elapsed_ms: u64,
-    #[schema(value_type = Kind)]
+}
+
+/// Canonical versioned telemetry envelope; payload is selected by `kind`.
+#[derive(Serialize)]
+struct TelemetryEvent {
+    #[serde(flatten)]
+    headers: EventHeaders,
     kind: EventKind,
     payload: Value,
 }
@@ -147,12 +154,14 @@ pub(crate) struct TelemetryEvent {
 impl From<RawEvent> for TelemetryEvent {
     fn from(raw: RawEvent) -> Self {
         Self {
-            schema_version: raw.schema_version,
-            run_id: raw.run_id,
-            attempt_id: raw.attempt_id,
-            sequence: raw.sequence,
-            timestamp: raw.timestamp,
-            elapsed_ms: raw.elapsed_ms,
+            headers: EventHeaders {
+                schema_version: raw.schema_version,
+                run_id: raw.run_id,
+                attempt_id: raw.attempt_id,
+                sequence: raw.sequence,
+                timestamp: raw.timestamp,
+                elapsed_ms: raw.elapsed_ms,
+            },
             kind: raw.kind,
             payload: if raw.kind == EventKind::Failure {
                 json!({"message":"Worker reported a failure; see local worker logs"})
@@ -292,6 +301,7 @@ pub(crate) struct Snapshot {
     schema_version: u16,
     stream_watermark: u64,
     next_after: u64,
+    #[schema(value_type = Vec<contract::TelemetryEvent>)]
     items: Vec<TelemetryEvent>,
 }
 
@@ -395,7 +405,7 @@ pub(crate) struct Resync {
 #[allow(dead_code)]
 #[serde(untagged)]
 pub(crate) enum StreamMessage {
-    Telemetry(TelemetryEvent),
+    Telemetry(Box<contract::TelemetryEvent>),
     Resync(Resync),
 }
 

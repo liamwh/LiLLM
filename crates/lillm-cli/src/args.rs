@@ -594,6 +594,12 @@ pub struct Generate {
 
 #[derive(Subcommand)]
 pub enum Experiment {
+    /// Validate or register an immutable JSON experiment plan without launching work.
+    Create {
+        plan: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
     Plan {
         id: Uuid,
     },
@@ -609,6 +615,17 @@ pub enum Experiment {
         /// JSON array of {run_id, checkpoint_id?} objects, one per candidate.
         #[arg(long)]
         runs: PathBuf,
+    },
+    /// Record a deliberate choice from pinned screening evidence. Does not launch work.
+    Select {
+        id: Uuid,
+        decision: PathBuf,
+        #[arg(long)]
+        owner: String,
+    },
+    /// Read prior owner choices without rereading mutable run heads.
+    Selections {
+        id: Uuid,
     },
     /// List an experiment's runs, or compare the committed validation of two runs.
     Compare {

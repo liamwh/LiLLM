@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::block::TransformerBlock;
-use super::mlp::linear;
+use super::mlp::{linear, linear_with_precision};
+use super::precision::MatmulPrecision;
 use super::{Model, normal_param};
 
 /// One bias-free projection in each physical transformer block.
@@ -173,13 +174,14 @@ impl BlockAdapters {
         projection: Projection,
         x: Tensor<3>,
         w: &Param<Tensor<2>>,
+        precision: MatmulPrecision,
     ) -> Tensor<3> {
         if let Some(adapters) = adapters
             && let Some(factors) = adapters.target(projection)
         {
             return factors.forward(x, w, adapters.scale);
         }
-        linear(x, w)
+        linear_with_precision(x, w, precision)
     }
 
     pub(super) fn merge(&self, projection: Projection, w: Param<Tensor<2>>) -> Param<Tensor<2>> {

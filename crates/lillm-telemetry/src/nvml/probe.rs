@@ -194,4 +194,39 @@ mod tests {
             Err(TelemetryError::Unavailable(_))
         ));
     }
+
+    #[test]
+    #[ignore = "read-only NVIDIA NVML target check; set LILLM_NVML_TEST_GPU_UUID"]
+    fn nvml_target_identifies_and_samples_configured_board() {
+        let uuid = std::env::var("LILLM_NVML_TEST_GPU_UUID")
+            .expect("set the UUID of the board to inspect");
+        let probe = NvmlProbe::new(&uuid).expect("resolve the configured GPU through NVML");
+        let info = probe.describe().expect("query board capabilities");
+        let sample = probe
+            .sample()
+            .expect("query a board sample")
+            .expect("expected one sample");
+        assert_eq!(info.uuid, uuid, "NVML resolved the configured board");
+        assert_eq!(
+            sample.gpu_uuid, uuid,
+            "sample provenance identifies that board"
+        );
+        assert_eq!(
+            sample.quality,
+            Quality::Measured,
+            "at least one NVML field was available"
+        );
+        assert_eq!(
+            sample.vram_total_bytes, info.vram_total_bytes,
+            "both queries describe the same memory capacity"
+        );
+        assert_eq!(
+            sample.energy_delta_j, None,
+            "one board sample cannot quantify an interval"
+        );
+        eprintln!(
+            "{}",
+            serde_json::to_string(&info).expect("encode observed NVML capabilities")
+        );
+    }
 }

@@ -53,6 +53,8 @@ mod goodput;
 mod metrics_snapshot;
 #[path = "cpu_fixture/post_training.rs"]
 mod post_training;
+#[path = "cpu_fixture/research.rs"]
+mod research;
 #[path = "cpu_fixture/resume.rs"]
 mod resume;
 #[path = "cpu_fixture/statistical.rs"]
@@ -307,6 +309,11 @@ async fn variable_depth_muon_and_cache_through_cli_worker() {
 }
 
 #[tokio::test]
+async fn synthetic_recurrence_sweep_scores_identical_held_out_targets_through_cpu_worker() {
+    exercise_training(Fixture::RecurrentSynthetic).await;
+}
+
+#[tokio::test]
 async fn cpu_fixture_through_cli_worker() {
     exercise_training(Fixture::Dense).await;
 }
@@ -370,6 +377,7 @@ async fn independent_runtime_exports_through_cpu_worker() {
 enum Fixture {
     Dense,
     Recurrent,
+    RecurrentSynthetic,
     GatedNorm,
     WidenedResidual,
     WidenedResidualResume,
@@ -389,6 +397,7 @@ async fn exercise_training(fixture: Fixture) {
     let recurrent = matches!(
         fixture,
         Fixture::Recurrent
+            | Fixture::RecurrentSynthetic
             | Fixture::Resume
             | Fixture::GatedNorm
             | Fixture::WidenedResidual
@@ -398,6 +407,7 @@ async fn exercise_training(fixture: Fixture) {
     );
     let qwen = matches!(fixture, Fixture::ExternalExports);
     let post_training = matches!(fixture, Fixture::PostTraining);
+    let synthetic_loop = matches!(fixture, Fixture::RecurrentSynthetic);
     let curriculum = matches!(fixture, Fixture::Curriculum);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -486,7 +496,11 @@ async fn exercise_training(fixture: Fixture) {
             "--tokenizer",
             &tokenizer,
             "--seq-len",
-            if post_training { "192" } else { "16" },
+            if post_training || synthetic_loop {
+                "192"
+            } else {
+                "16"
+            },
             "--max-doc-tokens",
             "1024",
             "--max-documents",
@@ -568,6 +582,13 @@ async fn exercise_training(fixture: Fixture) {
     } else {
         None
     };
+    if synthetic_loop {
+        let mut model = serde_json::to_value(&recipe.model).unwrap();
+        model["shape"]["context_length"] = json!(192);
+        model["loop"]["max_inference_loops"] = json!(4);
+        recipe.model = ModelConfig::from_json_value(model).unwrap();
+        recipe.limits.max_steps = OptimizerStep::new(2);
+    }
     let resume = matches!(
         fixture,
         Fixture::Resume | Fixture::WidenedResidualResume | Fixture::NgramResume
@@ -616,28 +637,32 @@ async fn exercise_training(fixture: Fixture) {
     let config_file = home.join("train.toml");
     fs::write(&config_file, toml::to_string_pretty(&recipe).unwrap()).unwrap();
     let path = config_file.to_str().unwrap();
-    let draft: RunRecord = cli(
-        home,
-        &[
-            "run",
-            "create",
-            "--config",
-            path,
-            "--dataset",
-            &dataset,
-            "--tokenizer",
-            &tokenizer,
-        ],
-    );
+    let experiment =
+        curriculum.then(|| research::curriculum_plan(home, &recipe, path, &dataset, &tokenizer));
+    let mut register = vec![
+        "run",
+        "create",
+        "--config",
+        path,
+        "--dataset",
+        &dataset,
+        "--tokenizer",
+        &tokenizer,
+    ];
+    if let Some(experiment) = &experiment {
+        register.extend(["--experiment", experiment]);
+    }
+    let draft: RunRecord = cli(home, &register);
     if resume {
         resume::verify(home, &db, &ledger, worker, draft, path).await;
         return;
     }
     let run_id = draft.id.to_string();
-    let training = job(
-        home,
-        &["train", "pretrain", "--config", path, "--run", &run_id],
-    );
+    let mut train = vec!["train", "pretrain", "--config", path, "--run", &run_id];
+    if experiment.is_some() {
+        train.extend(["--max-cost-eur", "0.1"]);
+    }
+    let training = job(home, &train);
     let run: RunRecord = cli(home, &["run", "status", &run_id]);
     assert_eq!(run.status, JobStatus::Completed);
     assert_eq!(run.attempt_count, 1);
@@ -709,7 +734,12 @@ async fn exercise_training(fixture: Fixture) {
         "checkpoint records all requested updates"
     );
     if post_training {
+        research::synthetic_evaluation(home, &recipe, &checkpoint);
         post_training::verify(home, &db, &ledger, &run, &checkpoint).await;
+        return;
+    }
+    if synthetic_loop {
+        research::synthetic_evaluation(home, &recipe, &checkpoint);
         return;
     }
     if matches!(fixture, Fixture::WeightAverages) {
@@ -945,6 +975,7 @@ async fn exercise_training(fixture: Fixture) {
         }
         Fixture::Dense
         | Fixture::Recurrent
+        | Fixture::RecurrentSynthetic
         | Fixture::Resume
         | Fixture::WidenedResidualResume
         | Fixture::NgramResume

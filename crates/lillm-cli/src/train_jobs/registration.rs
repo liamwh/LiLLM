@@ -70,8 +70,15 @@ pub(crate) async fn create_pretrain_run(
 ) -> Result<RunRecord> {
     let config = inputs::training_recipe(&config_toml, DeviceSelection::Cpu)?;
     if let Some(id) = experiment {
-        lillm_server::verify_experiment_candidate(registry, id, dataset_id, tokenizer_id, &config)
-            .await?;
+        lillm_server::verify_experiment_candidate(
+            registry,
+            id,
+            dataset_id,
+            tokenizer_id,
+            &config,
+            &config_toml,
+        )
+        .await?;
     }
     let prepared = Prepared::open(home, registry, dataset_id, tokenizer_id).await?;
     prepared.training_source(&config, NonZeroUsize::MIN)?;

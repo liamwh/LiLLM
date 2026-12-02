@@ -32,7 +32,7 @@ struct Candidate {
     cost_cap_micro_eur: i64,
 }
 
-/// Restrict an already authorised reservation to its frozen screening allocation.
+/// Restrict an already authorised reservation to its frozen experiment allocation.
 /// The identity, history and subsequent hold insertion share the writer lock.
 pub(super) async fn admit(
     tx: &mut Transaction<'_, Sqlite>,
@@ -54,7 +54,8 @@ pub(super) async fn admit(
                 r.dataset_id, r.tokenizer_id, r.seed, e.config_json, e.allocated_cost_micro_eur
          FROM jobs j JOIN runs r ON r.id = j.run_id JOIN experiments e ON e.id = r.experiment_id
          WHERE j.id = ?1 AND j.kind = 'pretrain' AND r.kind = 'pretrain'
-            AND json_type(e.config_json, '$.screening') <> 'null'",
+            AND (json_type(e.config_json, '$.screening') <> 'null'
+                 OR json_type(e.config_json, '$.protocol') <> 'null')",
     )
     .bind(request.job_id.to_string())
     .fetch_optional(&mut **tx)

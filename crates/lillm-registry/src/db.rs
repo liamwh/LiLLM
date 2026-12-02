@@ -163,6 +163,12 @@ const MIGRATIONS: &[SqlMigration] = &[
         "statistical_jobs_and_models",
         include_str!("statistical_models.sql"),
     ),
+    SqlMigration::new(
+        1004,
+        "registry",
+        "manual_screening_selections",
+        include_str!("manual_selections.sql"),
+    ),
 ];
 
 /// Migrations owned by the registry, beginning at version 1001.

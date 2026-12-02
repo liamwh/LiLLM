@@ -9,6 +9,7 @@ use super::attention::attention;
 use super::gated_norm::{BottleneckGate, GateSample, pre_norm};
 use super::gated_residual::{PendingWrite, ResidualGate, ResidualGateSample};
 use super::lora::{BlockAdapters, Projection};
+use super::precision::MatmulPrecision;
 use super::rms_norm::rms_norm;
 use super::rope::{RopeAngles, rope};
 use super::{InitConfig, MatrixStd, normal_param};
@@ -44,6 +45,7 @@ pub(super) struct BlockInput<'a> {
     pub angles: &'a RopeAngles,
     pub mask: Tensor<4, Bool>,
     pub adapter: Option<&'a BlockAdapters>,
+    pub precision: MatmulPrecision,
     pub capture_attention: bool,
     pub capture_gates: bool,
 }
@@ -183,12 +185,13 @@ impl TransformerBlock {
         cfg: &ModelConfig,
         angles: &RopeAngles,
         adapter: Option<&BlockAdapters>,
+        precision: MatmulPrecision,
     ) -> Qkv {
         let s = cfg.shape();
         let [b, t, _] = x.dims();
         let eps = cfg.norm().epsilon;
         let project = |target, x, w, heads| {
-            BlockAdapters::project(adapter, target, x, w)
+            BlockAdapters::project(adapter, target, x, w, precision)
                 .reshape([b, t, heads, s.d_head])
                 .swap_dims(1, 2)
         };
@@ -226,6 +229,7 @@ impl TransformerBlock {
             angles,
             mask,
             adapter,
+            precision,
             capture_attention,
             capture_gates,
         } = input;
@@ -236,10 +240,16 @@ impl TransformerBlock {
             residual_gate: self.attn_residual_gate.as_ref(),
         };
         let (x, attn_write) = attn.read(&state, eps, capture_gates);
-        let Qkv { q, k, v } = self.project(x, cfg, angles, adapter);
+        let Qkv { q, k, v } = self.project(x, cfg, angles, adapter, precision);
         let (k, v) = cache_kv(k, v);
-        let (attended, attention) = attention(q, k, v, mask, capture_attention);
-        let y = BlockAdapters::project(adapter, Projection::O, attended, &self.attn_output);
+        let (attended, attention) = attention(q, k, v, mask, capture_attention, precision);
+        let y = BlockAdapters::project(
+            adapter,
+            Projection::O,
+            attended,
+            &self.attn_output,
+            precision,
+        );
         let (state, attention_gate) = attn_write.apply(state, y);
 
         let ffn = Sublayer {
@@ -248,7 +258,7 @@ impl TransformerBlock {
             residual_gate: self.ffn_residual_gate.as_ref(),
         };
         let (x, ffn_write) = ffn.read(&state, eps, capture_gates);
-        let (state, mlp_gate) = ffn_write.apply(state, self.mlp(x, adapter));
+        let (state, mlp_gate) = ffn_write.apply(state, self.mlp(x, adapter, precision));
         BlockOutput {
             state,
             attention,
@@ -257,12 +267,29 @@ impl TransformerBlock {
         }
     }
 
-    fn mlp(&self, normed: Tensor<3>, adapter: Option<&BlockAdapters>) -> Tensor<3> {
+    fn mlp(
+        &self,
+        normed: Tensor<3>,
+        adapter: Option<&BlockAdapters>,
+        precision: MatmulPrecision,
+    ) -> Tensor<3> {
         // [R03/R04]: ReLU² or SiLU(gate) times the FFN up projection.
         let active = match &self.ffn_gate {
             Some(gate) => {
-                let gated = BlockAdapters::project(adapter, Projection::Gate, normed.clone(), gate);
-                let up = BlockAdapters::project(adapter, Projection::Up, normed, &self.ffn_up);
+                let gated = BlockAdapters::project(
+                    adapter,
+                    Projection::Gate,
+                    normed.clone(),
+                    gate,
+                    precision,
+                );
+                let up = BlockAdapters::project(
+                    adapter,
+                    Projection::Up,
+                    normed,
+                    &self.ffn_up,
+                    precision,
+                );
                 silu(gated) * up
             }
             None => relu(BlockAdapters::project(
@@ -270,9 +297,10 @@ impl TransformerBlock {
                 Projection::Up,
                 normed,
                 &self.ffn_up,
+                precision,
             ))
             .square(),
         };
-        BlockAdapters::project(adapter, Projection::Down, active, &self.ffn_down)
+        BlockAdapters::project(adapter, Projection::Down, active, &self.ffn_down, precision)
     }
 }

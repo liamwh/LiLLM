@@ -2,6 +2,7 @@
 
 mod adaptation;
 pub(crate) mod screening;
+pub(crate) mod selection;
 mod wire;
 
 use std::collections::HashSet;

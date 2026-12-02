@@ -18,5 +18,6 @@ pub mod screening;
 pub mod stability;
 pub mod statistical;
 pub mod stress;
+pub mod synthetic;
 #[cfg(target_os = "linux")]
 pub mod worker;

@@ -32,10 +32,10 @@ Defects found and fixed by these tests, each with a regression test:
 |---|---|---|
 | A01 | Open | No Studio build exists yet. OpenAPI is generated and pinned to the codec by `lillm-server` `wire::tests::openapi_job_kinds_match_the_codec`. |
 | A02 | Partial CPU | `lillm-train worker::tests` pass with real processes: a child settles only after exit, cancellation allows a checkpoint then reaps, and a dead supervisor's child is watchdog-terminated without replay. `no_approval_never_spawns_or_claims` and `direct_child_invocation_cannot_execute` prove the fail-closed guards. Still open: browser/server restart during a real training job. |
-| A03 | Partial | Read-only `nvidia-smi` identified the card and driver. Isolated NVML tests cover gaps and resets. The live probe has not been run on the target. |
+| A03 | Target probe verified | `NvmlProbe` resolved and sampled the target RTX 3090 without launching CUDA. It reported 24 GiB VRAM, driver `595.99.02`, NVML `13.595.99.02` and a supported board energy counter. All seven probe and integration tests passed. Board telemetry is not wall electricity. |
 | A04 | Partial CPU | JSONL passes 74 earlier telemetry checks, including torn tails, duplicates and concurrent readers. Real CLI training logs preserve run, attempt and stream IDs through Parquet export. |
 | A05 | Partial CPU | Full-state checkpoint save, load and corruption rejection pass. The real CLI worker cancelled after a verified nonterminal checkpoint. A restarted supervisor resumed that checkpoint and exactly reproduced all five recurrent training updates, final model and optimiser tensor values, counters, cursor and schedule. CUDA parity remains unverified. |
-| A06 | Partial CPU | CPU forward/backward compare with f64 oracles. The opt-in CUDA FP32 test compiled but did not run: no configured state directory for shared electricity accounting. BF16 and throughput remain unverified. See the [qualification report](research/framework-qualification.md). |
+| A06 | Partial CPU | FP32 forward/backward compare with f64. The bounded BF16 operand-rounding reference preserves FP32 sensitive reductions, accumulation and AdamW state through Burnpack replay. Burn's public native matmul returns BF16 for BF16 operands, so worker BF16 is still rejected. No CUDA execution, throughput or peak VRAM measurement. |
 | A07 | Partial CPU | All five presets and their committed `configs/*.toml` files match exactly (`materialised_profiles_and_exact_counts`). Loop, Qwen and recurrence profiles match only their declared axes (`committed_recurrence_profiles_match_only_the_declared_axes`). |
 | A08 | Partial CPU | The CPU worker accepts pinned TinyStories V1. Local Hub tests verify range resume, pinned hashes, disjoint frozen splits, and cancellation before a complete corpus is published. The real upstream download has not run. |
 | A09 | Partial CPU | `saved_vocab_matches_hugging_face_literal_and_special_encoding` proves literal and control-token parity with Hugging Face `tokenizers` for both profiles; `merge_ties_are_resolved_by_symbol_ids_not_document_order` pins the hand-counted merge order. |
@@ -56,22 +56,22 @@ Defects found and fixed by these tests, each with a regression test:
 | A24 | Partial CPU | Pinned llama.cpp build 12359 matched tokenizer and unquantised logits for a trained Qwen fixture. The worker published FP32, Q8_0 and Q4_K_M from a locally trained Qwen-compatible checkpoint. Dense GGUF recorded `Unsupported` and was not downloadable. Studio evidence remains open. |
 | A25 | Partial CPU | Core unroll, summed shared gradients, finite differences and variable-depth resume pass. The metered CLI fixture trained at multiple depths and lowered same-batch CE from 5.648224 to 4.234980. |
 | A26 | Partial CPU | Separate logical KV slots, depth-switch re-prefill and cached/uncached parity pass. From a trained recurrent checkpoint, both CLI modes selected the same token IDs and matched logits within tolerance; only the cached path allocated KV storage. Studio evidence remains open. |
-| A27 | Open | Three matched comparison configs exist (`configs/small-loop-*.toml`, `small-dense-depth8.toml`). No executed plans or UI. |
+| A27 | Partial CPU | Frozen plans check parameter-matched, depth-matched and planned energy-matched recurrence separately, including independent variable-depth and reinjection ablations. The worker scores a frozen 12-case synthetic suite and common held-out text on Dense and Loop. A real Loop job swept R=1–4 with identical coverage. No measured equal-energy endpoint or Studio proof. |
 | A28 | Partial CPU | Ledger migrations preserve spend, holds and releases and block new jobs on inconsistent history. `lillm-activate-energy-ledger` performs the one-way cutover. Reconciled physical spend is open. |
 | A29 | Partial CPU | Dense and Loop GatedNorm pass an independent f64 oracle, central differences and saturation tests. Both gate projections update with AdamW and survive exact native resume and bundle reload. The worker records bounded statistics per logical block and produces matching cached/full-prefix generation. Mixed precision is unqualified. |
 | A30 | CPU fixture verified | K=2/4 read/write against an independent f64 oracle, central differences, exact counts, shared unroll, cache, branch state size and canonical reload pass. The K=2 Loop worker fixture lowers same-batch CE and reproduces all five updates, final weights and optimiser state across cancellation and restart. |
 | A31 | CPU fixture verified | Dense/Loop hash vectors, segment and future isolation, duplicate gradients, reserved rows, cache reset and native reload pass. The Loop worker learns both tables and the projection, records collisions on training slots, keeps row zero fixed, and resumes weights and optimiser state exactly. |
 | A32 | Partial CPU | Q/K/V-head splitting with unequal GQA and gated MLP projections matches an independently sliced fused-matrix reference. Tests pin Polar Express coefficients and check FP32 results, decay ownership and momentum restore, including legacy projection checkpoints. The worker logs host orthogonalisation time inside optimiser time. CUDA overhead and energy comparisons have not run. |
-| A33 | Partial CPU | Fixed-batch stress uses an immutable LR multiplier independent of schedule and batch dimensions. The worker records genuine bounded logits, post-gate activation and saturation samples. Tests cover nonfinite stops, nullable short-window quantiles, exact restart and typed Parquet. Named plans and Studio remain open. |
-| A34 | Partial CPU | Dense and Loop GatedNorm, widened residual and hashed memory reload from canonical SafeTensors. External graph exports reject these native variants; strict Qwen rejects their configurations. Full variant workflows in Studio remain open. |
+| A33 | Partial CPU | Fixed-batch stress uses an immutable LR multiplier independent of schedule and batch dimensions. The worker records genuine bounded logits, post-gate activations and saturation. Tests cover nonfinite stops, nullable short-window quantiles, exact restart, typed Parquet and named pretraining plan controls. Studio remains open. |
+| A34 | Partial CPU | Dense and Loop GatedNorm, widened residual and hashed memory reload from canonical SafeTensors. External graph exports reject these native variants; strict Qwen rejects their configurations. Prior pinned ONNX and GGUF checks passed. Full variant workflows in Studio remain open. |
 | A35 | CPU fixture verified | The sampler accounts for unique and repeated raw positions, original bytes and distinct documents without counting EOS as raw text. Two passes and legacy cursor replay pass. The worker stops at an explicit epoch cap and records exact exposure in step, validation and summary records. |
 | A36 | CPU fixture verified | Metered preparation fits only eligible training documents. CLI and HTTP preview the same published score digest without refitting. Tests cover tampering, tied scores, empty buckets, deterministic resume, and equal fixed-window multisets. The worker completes both epochs and reports the observed histogram. |
 | A37 | CPU fixture verified | EMA restores its detached FP32 state exactly across a discarded micro-batch. Ordered uniform and weighted tail averages preserve provenance, tied weights and recurrent logits against independent arithmetic. The worker exports and scores both variants on the same held-out bytes without modifying raw weights or optimiser state. |
 | A38 | CPU fixture verified | CLI and HTTP compare five pretrain axes from exact checkpoint-pinned validation receipts. DPO and GRPO report original-text validation and censoring from the same verified SFT checkpoint, with separate branch-incremental receipts. Asynchronous wall feeds cannot attest the same cut. |
 | A39 | CPU fixture verified | CPU timings use actual packed dimensions and logical depth. Goodput excludes queue and pause time, counts attested failed and replayed attempts and leaves unknown denominators unavailable. Reference peak calculations pass; CPU and unqualified hardware MFU stay unavailable. |
-| A40 | Partial CPU | Rational fixed-TPP projection and checkpoint-pinned actual exposure pass. Screening excludes early, missing and incomparable evidence and preserves ties. Canonical reservations enforce cumulative screened candidate and experiment caps across retried jobs and duplicate runs. Manual selection and confirmation workflows remain open. |
+| A40 | CPU fixture verified | Fixed TPP reports exact projected and actual exposure, including unmatched checkpoints. Screening cannot eliminate before the minimum horizon or from missing or incomparable evidence. Canonical reservations count retries and duplicate runs. The owner can record a rationale and exact validation cuts without changing ledger state or queuing work. No confirmation run has been authorised. |
 | A41 | CPU fixture verified | Statistical unigram, bigram and trigram probabilities match independent calculations. Worker fit, identical held-out comparison, uniform baseline, seeded generation and corruption refusal pass. Fitting is bound to the attested train prefix. |
-| A42 | Partial CPU | CLI/API expose the fixture-tested worker and reports. Parquet v4 adds nullable stress and retention columns while retaining v1–v3 readback. Studio and full research workflows remain open. |
+| A42 | Partial CPU | CLI/API expose fixture-tested workers and reports. OpenAPI types stress and validation with disjoint event kinds and nullable fields; the API tests replay committed SSE events on reconnect. Parquet v4 adds nullable stress and retention columns while retaining v1–v3 readback. Studio and full research workflows remain open. |
 
 ## CPU CLI and worker fixture
 
@@ -228,6 +228,77 @@ The reservation transaction checks screened candidates against the frozen
 plan. Five scoped ledger tests cover concurrent admissions, retry and replay,
 unsettled debt, invalid candidate identity and the independent global cap.
 Plan allocations do not approve electricity use.
+
+## Named pretraining plans and synthetic evaluation
+
+The CLI and HTTP dry run check the exact frozen recipes and reject changes
+outside the declared intervention. The curriculum worker fixture registers a
+named plan before training. Equal submitted caps do not establish measured
+energy equality. No run stopped at a verified common measured energy cut.
+
+The CPU worker evaluated trained Dense and Loop checkpoints on the 12
+held-out synthetic cases. The Loop sweep scored the same text targets at
+R=1–4 and labelled R=4 as beyond the observed training range. Runner tests
+checked empirical depths, exact integer answers, the trivial baseline and
+cancellation or denied permits. The suite does not establish reasoning
+ability or measure electricity by inference depth.
+
+```sh
+SQLX_OFFLINE=true cargo nextest run --locked --offline \
+  -p lillm-train -p lillm-cli -p lillm-server -p lillm-registry \
+  -E 'binary(api) | test(openapi_) | test(records::protocol::) | test(synthetic)' --no-fail-fast
+```
+
+19 tests passed. Strict all-target Clippy and `cargo fmt --all -- --check`
+passed for this increment.
+
+The metered CPU metrics fixture recorded an owner selection through HTTP and
+replayed it through the CLI. The exact evaluation ID, checkpoint and
+pre-horizon status survived replay unchanged. A changed rationale conflicted;
+the ledger status did not change. The registry tests also verified duplicate
+writers and refusal to rewrite or delete the decision, and upgraded a populated
+pre-statistical database. The live HTTP OpenAPI document matched the CLI
+document. A regression checks that every local schema reference resolves.
+
+## BF16 reference qualification
+
+The bounded Dense reference explicitly rounds both operands to BF16, widens
+them and multiplies in FP32. That is a numerical reference, not a native
+BF16 kernel or a speed claim. Burn 0.22.1's public matmul does not expose a
+BF16-input, FP32-output operation. Widening its already-rounded BF16 result
+does not recover the lost precision.
+
+The four `test(cpu_bf16_reference)` checks passed across `lillm-core` and
+`lillm-train`. They compare rounded-operand forward and backward arithmetic,
+FP32 softmax and cross-entropy, unequal-token accumulation and sub-BF16 AdamW
+updates against independent oracles. An interrupted update sequence reloaded
+the FP32 model and optimiser Burnpack payloads and reproduced the next
+update exactly. This is not a BF16 worker checkpoint or CUDA qualification.
+
+Both opt-in CUDA cases compiled; neither ran:
+
+```sh
+SQLX_OFFLINE=true cargo nextest run --locked --offline --no-run \
+  -p lillm-core --features cuda \
+  -E 'test(cuda_fp32_dense_forward_and_backward_parity) | test(cuda_bf16_reference_and_native_output_gap)'
+```
+
+## Read-only NVML target probe
+
+Set `LILLM_NVML_TEST_GPU_UUID` to the target UUID from `nvidia-smi
+--query-gpu=uuid,name --format=csv,noheader`, then run:
+
+```sh
+SQLX_OFFLINE=true cargo nextest run --locked --offline \
+  -p lillm-telemetry --features nvml --run-ignored all -E 'test(nvml::)' \
+  --success-output immediate --no-fail-fast
+```
+
+Seven tests passed on the target. `NvmlProbe::describe` reported board
+power, the cumulative energy counter, utilisation, temperature, clocks and
+process enumeration as available. A single sample records no interval
+energy. The isolated cases covered missing readings, resets, stale data and
+gaps. No CUDA context or electricity ledger was needed for the probe.
 
 ## TinyStories acquisition
 

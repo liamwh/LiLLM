@@ -8,6 +8,7 @@ pub mod kv;
 pub mod lora;
 mod mlp;
 mod ngram;
+mod precision;
 mod rms_norm;
 mod rope;
 
@@ -30,8 +31,9 @@ use crate::units::ParamCount;
 use self::attention::causal_mask;
 use self::block::{BlockInput, BlockOutput, SublayerGateSample, TransformerBlock};
 use self::lora::{LoraAdapters, LoraError};
-use self::mlp::linear;
+use self::mlp::linear_with_precision;
 use self::ngram::{NgramInput, NgramLayer};
+use self::precision::MatmulPrecision;
 use self::rms_norm::rms_norm;
 use self::rope::RopeAngles;
 
@@ -145,6 +147,17 @@ pub enum ModelError {
     /// A sampled gate or its activation is nonfinite, or could not be read as F32.
     #[error("invalid gate diagnostics; expected finite FP32 samples")]
     GateDiagnostics,
+    /// BF16 reference is limited to small, ordinary dense full-prefix forwards.
+    #[error(
+        "BF16 reference requires a dense RMSNorm model without gated residual or n-gram memory (width ≤64, FFN ≤256, blocks ≤4, vocabulary ≤1024, batch ≤2, prefix ≤8)"
+    )]
+    Bf16ReferenceBounds,
+    /// The reference requires actual Burn BF16 conversion on this device.
+    #[error("device does not support Burn BF16")]
+    Bf16ReferenceDevice,
+    /// No implicit cast of stored model weights is allowed.
+    #[error("BF16 reference requires FP32 master parameters")]
+    Bf16ReferenceMaster,
     /// Invalid cache construction or reuse.
     #[error(transparent)]
     Cache(#[from] KvCacheError),
@@ -362,7 +375,16 @@ impl Model {
 
     /// Compute full-prefix logits with no capture or recurrence diagnostics.
     pub fn forward(&self, input: ForwardInput) -> Result<ForwardOutput, ModelError> {
-        self.forward_full(input, None, false, None)
+        self.forward_full(input, None, false, None, MatmulPrecision::Standard)
+    }
+
+    /// Qualification reference for small, ordinary dense full-prefix models.
+    /// Every dot product sees BF16-rounded operands widened to FP32 before
+    /// multiplying. Activations, logits, reductions and master weights stay
+    /// FP32. This tests the rounding policy, not native BF16 execution.
+    pub fn forward_bf16_reference(&self, input: ForwardInput) -> Result<ForwardOutput, ModelError> {
+        MatmulPrecision::check_bf16_reference(self, input.token_ids.dims())?;
+        self.forward_full(input, None, false, None, MatmulPrecision::Bf16Reference)
     }
 
     /// Compute full-prefix logits with low-rank adapter projections. Callers
@@ -373,7 +395,13 @@ impl Model {
         adapters: &LoraAdapters,
     ) -> Result<ForwardOutput, LoraError> {
         adapters.check(self)?;
-        Ok(self.forward_full(input, None, false, Some(adapters))?)
+        Ok(self.forward_full(
+            input,
+            None,
+            false,
+            Some(adapters),
+            MatmulPrecision::Standard,
+        )?)
     }
 
     /// Fold the low-rank updates into ordinary decoder weights. The returned
@@ -394,7 +422,7 @@ impl Model {
         &self,
         input: ForwardInput,
     ) -> Result<ForwardOutput, ModelError> {
-        self.forward_full(input, None, true, None)
+        self.forward_full(input, None, true, None, MatmulPrecision::Standard)
     }
 
     /// Capture selected logical layer activations and gate summaries on a
@@ -407,7 +435,7 @@ impl Model {
         if self.token_embd.val().device().is_autodiff() {
             return Err(ModelError::CaptureAutodiff);
         }
-        self.forward_full(input, Some(request), false, None)
+        self.forward_full(input, Some(request), false, None, MatmulPrecision::Standard)
     }
 
     /// Prefill or continue a cache whose earlier token and pad history is fixed.
@@ -498,6 +526,7 @@ impl Model {
                         angles: &angles,
                         mask: causal.clone(),
                         adapter: None,
+                        precision: MatmulPrecision::Standard,
                         capture_attention: false,
                         capture_gates: false,
                     },
@@ -505,7 +534,7 @@ impl Model {
                 )
                 .state
         });
-        let logits = self.head(h);
+        let logits = self.head(h, MatmulPrecision::Standard);
         cache.commit(total, self.token_embd.id);
         Ok(logits)
     }
@@ -516,6 +545,7 @@ impl Model {
         request: Option<&CaptureRequest>,
         diagnostics: bool,
         adapters: Option<&LoraAdapters>,
+        precision: MatmulPrecision,
     ) -> Result<ForwardOutput, ModelError> {
         let ForwardInput {
             token_ids,
@@ -568,6 +598,7 @@ impl Model {
                         angles: &angles,
                         mask: mask.clone(),
                         adapter,
+                        precision,
                         capture_attention: selected.is_some_and(|r| r.want_attention),
                         capture_gates: diagnostics || selected.is_some(),
                     },
@@ -598,7 +629,7 @@ impl Model {
             },
         );
         Ok(ForwardOutput {
-            logits: self.head(y),
+            logits: self.head(y, precision),
             loop_deltas: deltas,
             captures,
             gate_summaries: gated_norm::summarize(gate_samples)?,
@@ -709,13 +740,17 @@ impl Model {
         }
     }
 
-    fn head(&self, state: Tensor<3>) -> Tensor<3> {
+    fn head(&self, state: Tensor<3>, precision: MatmulPrecision) -> Tensor<3> {
         let normed = rms_norm(
             self.collapse_residual(state),
             self.final_norm.val(),
             self.cfg.norm().epsilon,
         );
-        linear(normed, self.output.as_ref().unwrap_or(&self.token_embd))
+        linear_with_precision(
+            normed,
+            self.output.as_ref().unwrap_or(&self.token_embd),
+            precision,
+        )
     }
 
     /// Execute physical blocks in logical order, using the same parameters on

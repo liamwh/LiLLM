@@ -208,12 +208,79 @@ async fn registry_fixture(db: &Db) -> RegistryFixture {
 }
 
 #[tokio::test]
+async fn manual_selection_concurrent_replay_cannot_replace_evidence() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("registry.sqlite3");
+    let db = Db::open(&path).await.unwrap();
+    let experiment = registry_fixture(&db).await.experiment.id;
+    let owner = lillm_telemetry::ledger::Owner::new("fixture owner").unwrap();
+    let id = Uuid::now_v7();
+    let input = json!({"rationale": "Prefer comparable held-out evidence"});
+    let changed = json!({"rationale": "A different decision"});
+    let first = json!({"watermark": 11});
+    let second = json!({"watermark": 13});
+    let (a, b) = tokio::join!(
+        db.append_manual_selection(id, experiment, &owner, &input, &first),
+        db.append_manual_selection(id, experiment, &owner, &input, &second),
+    );
+    let a = a.unwrap().unwrap();
+    let b = b.unwrap().unwrap();
+    assert_eq!(
+        a.evidence_json, b.evidence_json,
+        "concurrent replay returns the first committed evidence"
+    );
+    assert_eq!(
+        a.created_at, b.created_at,
+        "the duplicate does not create another decision"
+    );
+    assert!(
+        db.append_manual_selection(id, experiment, &owner, &changed, &second)
+            .await
+            .unwrap()
+            .is_none(),
+        "same request ID with changed reasons is a conflict"
+    );
+    assert!(
+        sqlx::query("UPDATE manual_selections SET evidence_json = '{}' WHERE id = ?1")
+            .bind(id.encode())
+            .execute(db.pool())
+            .await
+            .is_err(),
+        "SQLite refuses to rewrite an audited decision"
+    );
+    assert!(
+        sqlx::query("DELETE FROM manual_selections WHERE id = ?1")
+            .bind(id.encode())
+            .execute(db.pool())
+            .await
+            .is_err(),
+        "SQLite refuses to delete an audited decision"
+    );
+    let history = Db::open(&path)
+        .await
+        .unwrap()
+        .manual_selections(experiment, Page::default())
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1, "there is only one entry after restart");
+    assert_eq!(
+        history[0].evidence_json, a.evidence_json,
+        "the audited proof survives restart unchanged"
+    );
+}
+
+#[tokio::test]
 async fn statistical_migration_preserves_populated_queue_foreign_keys_and_receipts() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("registry.sqlite3");
     let pool = migration::open(&path).await.unwrap();
-    let previous = &combined_migrations()[..combined_migrations().len() - 1];
-    assert_eq!(previous.last().unwrap().version, 1002);
+    let all = combined_migrations();
+    let previous = &all[..all.partition_point(|migration| migration.version < 1003)];
+    assert_eq!(
+        previous.last().unwrap().version,
+        1002,
+        "seed the actual pre-statistical schema"
+    );
     migration::apply(&pool, previous).await.unwrap();
     let run = Uuid::now_v7();
     let primary = Uuid::now_v7();
@@ -336,9 +403,14 @@ async fn statistical_migration_preserves_populated_queue_foreign_keys_and_receip
     let registry = db.registry();
     let queue = db.jobs();
     let migrations = migration::applied(db.pool()).await.unwrap();
+    assert!(
+        migrations.starts_with(&old_migrations),
+        "upgrades cannot rewrite prior migration history"
+    );
     assert_eq!(
-        migrations.split_last().unwrap().1,
-        old_migrations.as_slice()
+        migrations[old_migrations.len()].version,
+        1003,
+        "the queue upgrade immediately follows the seeded migration"
     );
     assert_eq!(
         sqlx::query_as::<_, JobRecord>("SELECT * FROM jobs ORDER BY created_at, id")

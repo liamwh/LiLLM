@@ -124,6 +124,55 @@ pub struct ScreeningReport {
     candidates: Vec<ScreenedCandidate>,
 }
 
+impl ScreeningReport {
+    pub(super) fn check_selection(
+        &self,
+        selected: Uuid,
+        pins: impl Iterator<Item = (Uuid, Option<Uuid>)>,
+    ) -> ApiResult<()> {
+        let validation_sha256 = self.policy.validation_sha256.to_string();
+        let valid_provenance = |evidence: &RunEvidence| {
+            evidence.raw_coverage_sha256 == validation_sha256
+                && match self.policy.resource {
+                    ResourcePolicy::ValidTokens { tokenizer_sha256 } => {
+                        evidence.tokenizer_sha256 == tokenizer_sha256.to_string()
+                    }
+                    ResourcePolicy::WallJoules { bound_watts_milli } => {
+                        evidence.conservative_bound.is_some_and(|bound| {
+                            bound.energy_policy()
+                                == super::wire::bound_energy_policy(bound_watts_milli)
+                        })
+                    }
+                }
+        };
+        for (candidate, (run, checkpoint)) in self.candidates.iter().zip(pins) {
+            if candidate.run_id != run || candidate.checkpoint_id != checkpoint {
+                return Err(ApiError::conflict(
+                    "selection_checkpoint",
+                    "Pin every started arm to its exact checkpoint; null is for a run without a checkpoint",
+                ));
+            }
+            if run == selected
+                && (candidate.evaluation.is_none()
+                    || candidate.validation_bpb.is_none()
+                    || !candidate.evidence.as_ref().is_some_and(valid_provenance)
+                    || matches!(
+                        candidate.disposition,
+                        ScreeningDisposition::Inconclusive {
+                            reason: ScreeningReason::Incomparable
+                        }
+                    ))
+            {
+                return Err(ApiError::conflict(
+                    "selection_evidence",
+                    "The selected arm needs a comparable checkpoint-committed validation score",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 struct ScreenedCandidate {
     run_id: Uuid,
@@ -217,7 +266,7 @@ pub async fn screening_report(
     .await
 }
 
-async fn report(
+pub(super) async fn report(
     db: &Db,
     root: Root,
     id: Uuid,

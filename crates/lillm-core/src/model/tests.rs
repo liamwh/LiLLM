@@ -18,6 +18,7 @@ use super::attention::attention;
 use super::rope::rope;
 use super::*;
 
+mod bf16;
 mod widened_residual;
 
 const TOKENS: [i32; 8] = [21, 33, 497, 4, 44, 63, 93, 5];
@@ -426,6 +427,7 @@ fn primitive_math_and_empty_attention_rows() {
         floats(&dev, &v, [1, 2, 2, 2]),
         mask_tensor(&dev, &allowed, [1, 1, 2, 2]),
         true,
+        MatmulPrecision::Standard,
     );
     let got = read_floats(got);
     assert_eq!(&got[8..], &[0.0; 8]);
@@ -441,7 +443,15 @@ fn all_masked_attention_has_zero_output_and_gradients() {
     let k = tensor([1.0, 0.0, 0.0, 3.0]);
     let v = tensor([5.0, 4.0, 12.0, 11.0]);
     let mask = mask_tensor(&dev, &[false; 4], [1, 1, 2, 2]);
-    let out = attention(q.clone(), k.clone(), v.clone(), mask, false).0;
+    let out = attention(
+        q.clone(),
+        k.clone(),
+        v.clone(),
+        mask,
+        false,
+        MatmulPrecision::Standard,
+    )
+    .0;
     assert_eq!(read_floats(out.clone()), [0.0; 4]);
     let grads = out.sum().backward();
     for tensor in [q, k, v] {

@@ -4,6 +4,7 @@
 
 mod db;
 pub mod jobs;
+pub mod manual_selections;
 pub mod records;
 pub mod specs;
 pub mod workers;

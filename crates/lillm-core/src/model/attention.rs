@@ -1,6 +1,8 @@
 use burn::prelude::{Bool, Int, Tensor};
 use burn::tensor::DType;
 
+use super::precision::MatmulPrecision;
+
 /// Full or cached causal mask `[1,1,T_new,T_total]`. Physical token order
 /// enforces causality even when rotary positions reset in packed data.
 pub(super) fn causal_mask(mask: Tensor<4, Bool>, start: usize, new: usize) -> Tensor<4, Bool> {
@@ -25,14 +27,14 @@ pub(super) fn attention(
     v: Tensor<4>,
     mask: Tensor<4, Bool>,
     capture: bool,
+    precision: MatmulPrecision,
 ) -> (Tensor<3>, Option<Tensor<4>>) {
     let [b, hq, tq, d] = q.dims();
     let [_, hk, tk, _] = k.dims();
     let g = hq / hk;
     let dtype = v.dtype();
-    let scores = q
-        .reshape([b, hk, g * tq, d])
-        .matmul(k.transpose())
+    let scores = precision
+        .matmul(q.reshape([b, hk, g * tq, d]), k.transpose())
         .cast(DType::F32)
         .div_scalar((d as f64).sqrt())
         .reshape([b, hk, g, tq, tk]);
@@ -44,10 +46,8 @@ pub(super) fn attention(
     let denom = exps.clone().sum_dim(4).mask_fill(empty.clone(), 1.0);
     let probs = exps / denom;
     let captured = capture.then(|| probs.clone().reshape([b, hq, tq, tk]));
-    let output = probs
-        .cast(dtype)
-        .reshape([b, hk, g * tq, tk])
-        .matmul(v)
+    let output = precision
+        .matmul(probs.cast(dtype).reshape([b, hk, g * tq, tk]), v)
         .reshape([b, hq, tq, d])
         .swap_dims(1, 2)
         .reshape([b, tq, hq * d])

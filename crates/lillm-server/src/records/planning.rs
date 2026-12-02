@@ -57,7 +57,7 @@ impl FixedTpp {
         })
     }
 
-    fn verify_recipe(self, recipe: &TrainConfig) -> ApiResult<TppTarget> {
+    pub(super) fn verify_recipe(self, recipe: &TrainConfig) -> ApiResult<TppTarget> {
         let target = self.project(&recipe.model)?;
         if recipe.limits.max_valid_tokens != Some(target.target_valid_tokens)
             || recipe.data.dataset != self.train_shards_sha256
@@ -116,14 +116,18 @@ pub async fn verify_experiment_candidate(
     dataset: Uuid,
     tokenizer: Uuid,
     recipe: &TrainConfig,
+    recipe_toml: &str,
 ) -> ApiResult<()> {
     let input = stored_plan(registry, experiment).await?;
     let digest = recipe.model.digest();
     if !input.candidates.iter().any(|c| {
-        c.model_config_digest == digest
-            && c.dataset_id == dataset
-            && c.tokenizer_id == tokenizer
-            && c.seed.parse::<u64>() == Ok(recipe.seeds.weights)
+        c.matches_recipe(
+            &digest,
+            dataset,
+            tokenizer,
+            recipe.seeds.weights,
+            recipe_toml,
+        )
     }) {
         return Err(ApiError::conflict(
             "candidate_provenance",

@@ -179,6 +179,7 @@ struct EvaluationRecipe {
     micro_batch_rows: NonZeroU64,
     loop_count: Option<u32>,
     weights: Option<WeightSelection>,
+    synthetic: Option<super::synthetic::Recipe>,
     #[serde(default)]
     samples: Vec<SampleRequest>,
 }
@@ -212,13 +213,30 @@ impl EvaluationRecipe {
             }
             Sampler::new(sample.sampling)?;
         }
+        if let Some(synthetic) = &config.synthetic {
+            synthetic.validate()?;
+            if config.weights.is_some() {
+                return Err(invalid(
+                    "synthetic sweeps require one native checkpoint, not averaged weights",
+                ));
+            }
+            if config
+                .loop_count
+                .is_some_and(|depth| !synthetic.loop_counts().contains(&depth))
+            {
+                return Err(invalid(
+                    "the evaluation loop_count must occur in the synthetic sweep",
+                ));
+            }
+        }
         Ok(config)
     }
 
     fn summary(&self) -> Value {
         json!({"device": self.device, "data": self.data, "split": self.split,
             "max_batches": self.max_batches, "micro_batch_rows": self.micro_batch_rows,
-            "loop_count": self.loop_count, "sample_count": self.samples.len(), "weights": self.weights})
+            "loop_count": self.loop_count, "sample_count": self.samples.len(), "weights": self.weights,
+            "synthetic": self.synthetic})
     }
 
     fn check_model(&self, model: &ModelConfig) -> Result<()> {
@@ -288,18 +306,19 @@ pub(super) fn evaluate(
     })?;
     let averaging_started = derived_sources.as_ref().map(|_| std::time::Instant::now());
     let device = recipe.device.resolve()?;
-    let (model, data, weight_average) = if let Some(sources) = derived_sources {
+    let (model, data, weight_average, manifest) = if let Some(sources) = derived_sources {
         let averaged = sources.load(&device, |_| attempt.permit())?;
         (
             averaged.model,
             averaged.provenance.data,
             Some(averaged.provenance),
+            None,
         )
     } else {
         attempt.permit()?;
         let (model, manifest) = checkpoint::load_model(&checkpoint.path, &device)?;
         checkpoint.check(&manifest)?;
-        (model, manifest.metadata.data, None)
+        (model, manifest.metadata.data, None, Some(manifest))
     };
     if training_run.config_digest != model.config().digest()
         || recipe.data.tokenizer != data.tokenizer
@@ -310,6 +329,9 @@ pub(super) fn evaluate(
         ));
     }
     recipe.check_model(model.config())?;
+    if let Some(synthetic) = &recipe.synthetic {
+        synthetic.check_model(model.config())?;
+    }
     let mut source = prepared.source(
         model.config(),
         recipe.data,
@@ -332,12 +354,14 @@ pub(super) fn evaluate(
         max_rows: recipe.micro_batch_rows,
         loop_count: recipe.loop_count,
     };
+    let started = std::time::Instant::now();
     let report = evaluation::evaluate(&model, &device, &mut source, &start, options, || {
         attempt.authorize_work().map_err(TrainError::Callback)
     })?;
     let EvaluationOutcome::Complete(report) = report else {
         return Err(WorkerError::Stopped.into());
     };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis())?;
     let step = checkpoint.record.optimizer_step;
     let split = match recipe.split {
         Split::Validation => "validation",
@@ -361,10 +385,59 @@ pub(super) fn evaluate(
         model_digest: &model_digest,
         tokenizer_digest: &tokenizer_digest,
     };
+    if let Some(synthetic) = &recipe.synthetic {
+        let manifest = manifest
+            .as_ref()
+            .ok_or_else(|| invalid("synthetic sweep needs a native manifest"))?;
+        let mut corpus = vec![TimedDepthEvaluation { report, elapsed_ms }];
+        for &depth in synthetic.loop_counts() {
+            if Some(depth) == recipe.loop_count {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let result = evaluation::evaluate(
+                &model,
+                &device,
+                &mut source,
+                &start,
+                EvaluationOptions {
+                    loop_count: Some(depth),
+                    ..options
+                },
+                || attempt.authorize_work().map_err(TrainError::Callback),
+            )?;
+            let EvaluationOutcome::Complete(result) = result else {
+                return Err(WorkerError::Stopped.into());
+            };
+            if (result.raw_coverage, result.raw_bytes, result.valid_tokens)
+                != (report.raw_coverage, report.raw_bytes, report.valid_tokens)
+            {
+                return Err(invalid(
+                    "corpus depth sweep did not score identical held-out targets",
+                ));
+            }
+            corpus.push(TimedDepthEvaluation {
+                report: result,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis())?,
+            });
+        }
+        super::synthetic::run(attempt, &generator, &checkpoint.path, manifest, synthetic)?;
+        corpus.sort_unstable_by_key(|row| row.report.loop_count);
+        let mut event = LifecyclePayload::new("corpus_depth_sweep_completed");
+        event.provenance =
+            Some(json!({"checkpoint_id": checkpoint_id, "split": recipe.split, "depths": corpus}));
+        attempt.event(EventKind::Lifecycle, &event)?;
+    }
     for sample in recipe.samples {
         generate_sample(attempt, &generator, step, recipe.loop_count, sample)?;
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct TimedDepthEvaluation {
+    report: evaluation::EvaluationReport,
+    elapsed_ms: u64,
 }
 
 fn generate_sample(
@@ -513,6 +586,19 @@ mod tests {
         assert_eq!(
             summary["split"], "validation",
             "the validated recipe exposes the frozen split"
+        );
+    }
+
+    #[test]
+    fn synthetic_sweep_rejects_non_native_and_off_grid_eval() {
+        let weights = format!("{EVAL}\n[synthetic]\n[weights]\nvariant = 'ema'\n");
+        assert!(validate_evaluation(&weights, DeviceSelection::Cpu).is_err());
+        let off_grid = format!("loop_count = 2\n{EVAL}\n[synthetic]\nloop_counts = [1,3]\n");
+        assert!(validate_evaluation(&off_grid, DeviceSelection::Cpu).is_err());
+        let on_grid = off_grid.replace("[1,3]", "[1,2,3]");
+        assert_eq!(
+            validate_evaluation(&on_grid, DeviceSelection::Cpu).unwrap()["synthetic"]["loop_counts"],
+            json!([1, 2, 3])
         );
     }
 }

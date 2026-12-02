@@ -200,6 +200,95 @@ pub(super) async fn screen(
         from_cli, report,
         "CLI and API calculate the same auditable dispositions"
     );
+    verify_decision(app, home, experiment, scored, missing, &report).await;
+}
+
+async fn verify_decision(
+    app: &axum::Router,
+    home: &Path,
+    experiment: &str,
+    scored: Uuid,
+    missing: Uuid,
+    report: &Value,
+) {
+    let bind = "127.0.0.1:8080".parse().unwrap();
+    let mut config = lillm_server::ServerConfig::local(bind, home.to_owned());
+    config.owner = Some("fixture reviewer".into());
+    let owned = lillm_server::router(config).await.unwrap();
+    let route = format!("/api/v1/experiments/{experiment}/screening/selections");
+    let request = |decision: &Value| {
+        Request::post(&route)
+            .header("origin", "http://127.0.0.1:8080")
+            .header("content-type", "application/json")
+            .body(Body::from(decision.to_string()))
+            .unwrap()
+    };
+    let mut decision = json!({
+        "id": Uuid::now_v7(), "selected_run_id": scored,
+        "runs": [{"run_id": scored, "checkpoint_id": report["candidates"][0]["checkpoint_id"]},
+                 {"run_id": missing, "checkpoint_id": null}],
+        "rationale": "Retain the observed validation checkpoint while acknowledging the incomplete horizon",
+    });
+    assert_eq!(
+        send(app, request(&decision), StatusCode::FORBIDDEN).await["code"],
+        "owner_required"
+    );
+    let mut unpinned = decision.clone();
+    unpinned["runs"][0]["checkpoint_id"] = Value::Null;
+    send(&owned, request(&unpinned), StatusCode::UNPROCESSABLE_ENTITY).await;
+    let original_ledger: Value = cli(home, &["energy", "status"]);
+    let saved = send(&owned, request(&decision), StatusCode::OK).await;
+    assert_eq!(saved["owner"], "fixture reviewer");
+    let observed = saved["evidence"]["screening"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["run_id"] == scored.to_string())
+        .unwrap();
+    assert_eq!(
+        observed["evaluation"],
+        report["candidates"][0]["evaluation"]
+    );
+    assert_eq!(observed["disposition"]["reason"], "before_horizon");
+    assert!(
+        saved["evidence"]["report_sha256"]
+            .as_str()
+            .is_some_and(|digest| digest.len() == 64)
+    );
+    let path = home.join("owner-decision.json");
+    std::fs::write(&path, decision.to_string()).unwrap();
+    let replay: Value = cli(
+        home,
+        &[
+            "experiment",
+            "select",
+            experiment,
+            path.to_str().unwrap(),
+            "--owner",
+            "fixture reviewer",
+        ],
+    );
+    assert_eq!(
+        replay, saved,
+        "CLI and HTTP replay the same immutable owner decision"
+    );
+    decision["rationale"] = json!("Another reason");
+    assert_eq!(
+        send(&owned, request(&decision), StatusCode::CONFLICT).await["code"],
+        "selection_conflict"
+    );
+    let history = send(
+        app,
+        Request::get(route).body(Body::empty()).unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(history["items"], json!([saved]));
+    let final_ledger: Value = cli(home, &["energy", "status"]);
+    assert_eq!(
+        original_ledger, final_ledger,
+        "a selection cannot change electricity state"
+    );
 }
 
 async fn send(app: &axum::Router, mut request: Request<Body>, status: StatusCode) -> Value {

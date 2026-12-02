@@ -16,11 +16,15 @@ mod statistical;
 mod wire;
 
 pub use comparison::screening::{ScreeningReport, ScreeningSelection, screening_report};
+pub use comparison::selection::{
+    ManualDecision, ManualSelectionInput, list_manual_selections, record_manual_selection,
+};
 pub use comparison::{ComparisonQuery, ComparisonReport, MatchRule, compare_runs};
 pub use errors::AdmissionError;
 pub use goodput::{GoodputReport, pretrain_goodput};
 pub use jobs::admit_job;
 pub use records::planning::{FixedTppReport, fixed_tpp_report, verify_experiment_candidate};
+pub use records::{ExperimentInput, PlanCheck, preview_experiment, register_experiment};
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -186,6 +190,10 @@ fn api_routes() -> OpenApiRouter<State> {
         .routes(routes!(comparison::matched_quality))
         .routes(routes!(records::planning::get_fixed_tpp))
         .routes(routes!(comparison::screening::screen))
+        .routes(routes!(
+            comparison::selection::select,
+            comparison::selection::selections
+        ))
         .routes(routes!(records::list_checkpoints))
         .routes(routes!(records::get_checkpoint))
         .routes(routes!(records::list_exports))
@@ -214,6 +222,16 @@ fn api_routes() -> OpenApiRouter<State> {
 /// Generate the Studio client contract with `openapi-typescript` from this document.
 pub fn openapi() -> utoipa::openapi::OpenApi {
     let (_, mut api) = api_routes().split_for_parts();
+    use utoipa::PartialSchema as _;
+
+    // Override types on IntoParams reference components without collecting them.
+    api.components
+        .get_or_insert_with(Default::default)
+        .schemas
+        .extend([
+            ("Kind".into(), events::Kind::schema()),
+            ("Stream".into(), events::Stream::schema()),
+        ]);
     api.info.title = "LiLLM local control plane".into();
     api.info.version = "1.0.0".into();
     api.servers = Some(vec![utoipa::openapi::Server::new("/api/v1")]);
@@ -222,4 +240,37 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 
 async fn openapi_json() -> axum::Json<utoipa::openapi::OpenApi> {
     axum::Json(openapi())
+}
+
+#[cfg(test)]
+#[test]
+fn openapi_has_no_dangling_local_references() {
+    fn check(value: &serde_json::Value, document: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if let Some(pointer) = fields
+                    .get("$ref")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|reference| reference.strip_prefix('#'))
+                {
+                    assert!(
+                        document.pointer(pointer).is_some(),
+                        "unresolved OpenAPI reference: #{pointer}"
+                    );
+                }
+                for child in fields.values() {
+                    check(child, document);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    check(child, document);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let document = serde_json::json!(openapi());
+    check(&document, &document);
 }
