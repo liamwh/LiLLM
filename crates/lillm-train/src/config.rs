@@ -12,6 +12,7 @@ use lillm_data::units::TokenCount;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::averaging::{AveragingError, EmaConfig};
 use crate::optim::{OptimError, OptimizerConfig};
 use crate::scheduler::{Schedule, ScheduleError};
 
@@ -224,6 +225,9 @@ pub struct TrainConfig {
     pub optimizer: OptimizerConfig,
     /// Rate multiplier as a function of committed updates.
     pub schedule: Schedule,
+    /// Optional detached FP32 exponential moving average of committed updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ema: Option<EmaConfig>,
     /// Work bounds independent from the supervisor's energy limits.
     pub limits: Limits,
     /// Emit detailed training metrics every this many updates, and at update one.
@@ -254,6 +258,9 @@ pub enum ConfigError {
     /// Schedule failed its validation.
     #[error(transparent)]
     Schedule(#[from] ScheduleError),
+    /// Invalid EMA activation or decay policy.
+    #[error(transparent)]
+    Averaging(#[from] AveragingError),
     /// Serialisation required for a recipe digest failed.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
@@ -306,6 +313,9 @@ impl TrainConfig {
         }
         self.optimizer.validate()?;
         self.schedule.validate()?;
+        if let Some(ema) = self.ema {
+            ema.validate()?;
+        }
         Ok(())
     }
 

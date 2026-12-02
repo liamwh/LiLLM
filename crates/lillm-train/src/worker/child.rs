@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::WorkerError;
-use super::process::{self, DONE, GPU_BUSY, GRANT, HEARTBEAT, Launch, NEXT, READY, STOP};
+use super::process::{
+    self, DONE, GPU_BUSY, GRANT, HEARTBEAT, Launch, NEXT, READY, RECEIPT, STOP, ValidationFrame,
+};
 
 /// The verified job, attempt fence and step gate for a single child process.
 ///
@@ -32,7 +34,8 @@ pub struct ChildContext {
     envelope: JobEnvelope,
     socket: UnixStream,
     control: Arc<Control>,
-    permits: mpsc::Receiver<()>,
+    permits: mpsc::Receiver<u8>,
+    boundary_sealed: bool,
 }
 
 impl ChildContext {
@@ -97,19 +100,62 @@ impl ChildContext {
         if self.control.cancel.is_cancelled() {
             return Err(WorkerError::Stopped);
         }
-        if !self.control.active.swap(false, Ordering::AcqRel) {
+        if !std::mem::take(&mut self.boundary_sealed)
+            && !self.control.active.swap(false, Ordering::AcqRel)
+        {
             return Err(WorkerError::Protocol("no active compute permit"));
         }
         self.socket.write_all(&[NEXT])?;
         self.wait_for_grant()
     }
 
+    /// Seal a completed validation's canonical metrics line with the supervisor.
+    ///
+    /// Call immediately after flushing the line, including its trailing newline
+    /// in `event_sha256`. This ends the current permit and waits for durable
+    /// acknowledgement, not permission to start new work. Call
+    /// [`Self::authorize_step`] before the next unit. If stopped before the
+    /// acknowledgement, keep the line: the supervisor may already have sealed it.
+    pub fn record_validation_boundary(
+        &mut self,
+        step: u64,
+        sequence: u64,
+        event_sha256: [u8; 32],
+    ) -> Result<(), WorkerError> {
+        if self.control.cancel.is_cancelled() {
+            return Err(WorkerError::Stopped);
+        }
+        if !self.control.active.swap(false, Ordering::AcqRel) {
+            return Err(WorkerError::Protocol("no active validation permit"));
+        }
+        ValidationFrame {
+            step,
+            sequence,
+            event_sha256,
+        }
+        .send(&mut self.socket)?;
+        self.wait_for(RECEIPT)?;
+        self.boundary_sealed = true;
+        Ok(())
+    }
+
     fn wait_for_grant(&self) -> Result<(), WorkerError> {
-        self.permits.recv().map_err(|_| WorkerError::Stopped)?;
+        self.wait_for(GRANT)?;
         if self.control.cancel.is_cancelled() {
             return Err(WorkerError::Stopped);
         }
         Ok(())
+    }
+
+    fn wait_for(&self, expected: u8) -> Result<(), WorkerError> {
+        let response = self.permits.recv().map_err(|_| WorkerError::Stopped)?;
+        if response == expected {
+            Ok(())
+        } else {
+            Err(WorkerError::Protocol(
+                "unexpected supervisor acknowledgement",
+            ))
+        }
     }
 }
 
@@ -185,6 +231,7 @@ where
         launch,
         claim,
         envelope,
+        boundary_sealed: false,
         socket: requests,
         control: Arc::clone(&control),
         permits,
@@ -269,7 +316,7 @@ fn guard(
     mut socket: UnixStream,
     timing: super::WorkerTiming,
     control: &Control,
-    grants: mpsc::SyncSender<()>,
+    grants: mpsc::SyncSender<u8>,
 ) {
     let lifetime = Instant::now() + timing.max_runtime + timing.shutdown;
     let mut contact = Instant::now() + timing.silence();
@@ -301,7 +348,14 @@ fn guard(
                     step = Some(Instant::now() + timing.max_step);
                     contact = Instant::now() + timing.silence();
                     control.active.store(true, Ordering::Release);
-                    if sender.try_send(()).is_err() {
+                    if sender.try_send(GRANT).is_err() {
+                        break;
+                    }
+                }
+                RECEIPT if !control.active.load(Ordering::Acquire) => {
+                    let Some(sender) = &grant else { break };
+                    contact = Instant::now() + timing.silence();
+                    if sender.try_send(RECEIPT).is_err() {
                         break;
                     }
                 }

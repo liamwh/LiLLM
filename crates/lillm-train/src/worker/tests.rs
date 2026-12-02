@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 use super::{WorkerConfig, WorkerError, WorkerTiming, run_child, supervise};
 
+mod receipts;
+
 const MODE: &str = "LILLM_WORKER_CPU_FIXTURE";
 const TEST: &str = "worker::tests::fixture_entry";
 /// Fixture databases never use the reserved production file name.

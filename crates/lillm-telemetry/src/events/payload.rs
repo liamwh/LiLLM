@@ -257,7 +257,9 @@ pub struct TrainStepPayload {
     pub data_ms: Option<u64>,
     /// Host critical-path forward/backward interval, not GPU kernel time.
     pub forward_backward_host_ms: Option<u64>,
-    /// Remainder of step wall after data, forward/backward and optimiser host intervals.
+    /// Host time for optional detached weight averaging.
+    pub averaging_ms: Option<u64>,
+    /// Remainder of step wall after data, forward/backward, optimiser and averaging host intervals.
     pub unclassified_step_ms: Option<u64>,
     /// Wall (whole-machine) electrical energy of the step.
     pub wall_joules: Option<u64>,
@@ -659,6 +661,7 @@ pub(crate) fn train_step_fixture(optimizer_step: u64) -> TrainStepPayload {
         muon_orthogonalization_ms: None,
         data_ms: None,
         forward_backward_host_ms: None,
+        averaging_ms: None,
         unclassified_step_ms: None,
         wall_joules: None,
         gpu_joules: None,

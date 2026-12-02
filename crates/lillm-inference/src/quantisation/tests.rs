@@ -133,6 +133,7 @@ fn cpu_packed_files_restore_and_score_identical_held_out_targets() -> Result<(),
             checkpoint_sha256: "1".repeat(64),
             step: OptimizerStep::new(0),
             metrics_sha256: None,
+            weight_average: None,
             licence: "Apache-2.0 fixture".into(),
         },
         &bundle::GenerationConfig {

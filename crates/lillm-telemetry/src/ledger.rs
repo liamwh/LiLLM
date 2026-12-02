@@ -2,6 +2,7 @@
 
 mod bootstrap;
 mod intervals;
+mod receipts;
 mod storage;
 mod types;
 
@@ -18,6 +19,7 @@ use crate::{
 };
 
 pub use bootstrap::BootstrapAutonomyStatus;
+pub use receipts::{ValidationBoundary, ValidationReceipt, VerifiedBound, validation_receipts};
 use storage::{append, check_fixture, point_entry, sqlite_u64};
 pub use types::*;
 
@@ -39,6 +41,12 @@ const MIGRATIONS: &[SqlMigration] = &[
         "ledger",
         "bootstrap_electricity_import",
         include_str!("ledger/rev3.sql"),
+    ),
+    SqlMigration::new(
+        4,
+        "ledger",
+        "immutable_validation_receipts",
+        include_str!("ledger/rev4.sql"),
     ),
 ];
 

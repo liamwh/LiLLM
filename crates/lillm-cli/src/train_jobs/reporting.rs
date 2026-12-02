@@ -287,7 +287,19 @@ impl Hooks for Attempt {
                     valid_tokens: progress.valid_tokens.get(),
                     estimated_model_flops: progress.estimated_flops,
                 });
-                self.event(EventKind::Validation, &payload)
+                let (event, digest) = self.metrics.append_durable_with_digest(
+                    EventKind::Validation,
+                    &payload,
+                    &self.clock,
+                )?;
+                match self.ctx.record_validation_boundary(
+                    payload.optimizer_step,
+                    event.sequence,
+                    digest,
+                ) {
+                    Ok(()) | Err(WorkerError::Stopped) => Ok(()),
+                    Err(error) => Err(error.into()),
+                }
             }
             Event::Checkpoint(published) => self.record_checkpoint(published),
         }
@@ -310,8 +322,10 @@ fn train_step(progress: &Progress, report: &StepReport) -> Result<TrainStepPaylo
     let valid = report.valid_tokens.get();
     let processed = report.processed_tokens.get();
     let ms = |duration: std::time::Duration| u64::try_from(duration.as_millis());
-    let classified =
-        report.forward_backward_elapsed + report.optimizer_elapsed + report.data_elapsed;
+    let classified = report.forward_backward_elapsed
+        + report.optimizer_elapsed
+        + report.data_elapsed
+        + report.averaging_elapsed.unwrap_or_default();
     let unclassified = report
         .update_elapsed
         .checked_sub(classified)
@@ -386,6 +400,7 @@ fn train_step(progress: &Progress, report: &StepReport) -> Result<TrainStepPaylo
         muon_orthogonalization_ms: (!report.optimizer.muon_orthogonalization.is_zero())
             .then(|| ms(report.optimizer.muon_orthogonalization))
             .transpose()?,
+        averaging_ms: report.averaging_elapsed.map(ms).transpose()?,
         data_ms: Some(ms(report.data_elapsed)?),
         forward_backward_host_ms: Some(ms(report.forward_backward_elapsed)?),
         unclassified_step_ms: Some(ms(unclassified)?),

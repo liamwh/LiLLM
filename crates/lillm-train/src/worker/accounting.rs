@@ -3,11 +3,12 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use lillm_telemetry::energy::{
-    AccountingSession, ConservativeBoundSource, EnergySource, EnergySourceKind, FileFeedSource,
-    SourceHealth,
+    AccountingSession, ConservativeBoundSource, EnergyError, EnergySource, EnergySourceKind,
+    FileFeedSource, SourceHealth,
 };
 use lillm_telemetry::ledger::{
-    Actor, Approval, Ledger, ReleaseReason, ReserveRequest, bound_joules, cost_micro_eur,
+    Actor, Approval, Ledger, ReleaseReason, ReserveRequest, ValidationBoundary, bound_joules,
+    cost_micro_eur,
 };
 use serde::Deserialize;
 use tokio::time::{Instant, sleep, timeout_at};
@@ -159,6 +160,9 @@ impl Plan {
         let id = reservation.id;
         let approval = reservation.approval.id;
         let valid_until = reservation.approval.terms.valid_until;
+        let is_bound = reservation.approval.terms.source_kind
+            == EnergySourceKind::ConservativeBound
+            && !reservation.approval.terms.is_fixture;
         let session = match AccountingSession::new(ledger, reservation, self.source) {
             Ok(session) => session,
             Err(cause) => {
@@ -180,6 +184,7 @@ impl Plan {
             slot: self.slot,
             observer: self.observer,
             admission_window: self.admission_window,
+            is_bound,
         })
     }
 }
@@ -193,6 +198,7 @@ pub(super) struct Trial<'a> {
     pub slot: i64,
     observer: Option<FileFeedSource>,
     admission_window: Duration,
+    is_bound: bool,
 }
 
 impl Trial<'_> {
@@ -209,13 +215,53 @@ impl Trial<'_> {
             && self.ledger.check_budget(self.id, 1).await?)
     }
 
+    pub async fn record_validation(
+        &mut self,
+        attempt: Uuid,
+        boundary: ValidationBoundary,
+        started: Instant,
+    ) -> Result<(), WorkerError> {
+        // The wall feed confirms a later meter interval, never this event's
+        // cut. Only the local bound samples synchronously without waiting.
+        let mut cut = Instant::now().into_std();
+        let charge = if self.is_bound {
+            match self.session.tick_with_entry().await {
+                Ok((_, charge, sampled)) => {
+                    cut = sampled;
+                    Some(charge)
+                }
+                Err(EnergyError::NoNewReading | EnergyError::Overshoot) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        let active = cut
+            .checked_duration_since(started.into_std())
+            .ok_or(WorkerError::Protocol("validation cut precedes attempt"))?;
+        self.ledger
+            .record_validation_receipt(self.id, attempt, boundary, active, charge)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn record_attempt_time(
+        &self,
+        attempt: Uuid,
+        active: Duration,
+    ) -> Result<(), WorkerError> {
+        self.ledger
+            .record_attempt_time(self.id, attempt, active)
+            .await?;
+        Ok(())
+    }
+
     pub async fn finish(
         &mut self,
         reason: ReleaseReason,
         worker: &str,
         timing: WorkerTiming,
     ) -> Result<(), WorkerError> {
-        use lillm_telemetry::energy::EnergyError;
         let deadline = Instant::now() + timing.shutdown + timing.silence();
         loop {
             match timeout_at(

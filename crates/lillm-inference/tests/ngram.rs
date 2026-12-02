@@ -200,6 +200,7 @@ fn ngram_native_bundle_reloads_tables_logits_and_refuses_graph_formats() {
         Provenance {
             checkpoint_sha256: "a".repeat(64),
             metrics_sha256: None,
+            weight_average: None,
             step: OptimizerStep::new(1),
             licence: "Apache-2.0".into(),
         },

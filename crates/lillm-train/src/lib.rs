@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod averaging;
 pub mod checkpoint;
 pub mod config;
 pub mod efficiency;

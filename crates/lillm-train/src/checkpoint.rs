@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::averaging::{EmaMetadata, EmaState};
 use crate::config::{DataIdentity, Precision, Sha256Digest};
 use crate::optim::{
     Assignment, Group, GroupedOptimizer, Membership, MuonParent, OptimError, OptimizerConfig,
@@ -26,6 +27,7 @@ use crate::pretrain::StopReason;
 const FORMAT_VERSION: u32 = 1;
 const BURN_VERSION: &str = "0.22.1";
 const WEIGHTS: &str = "model.bpk";
+const EMA_WEIGHTS: &str = "ema.bpk";
 const ADAPTERS: &str = "adapters.bpk";
 const OPTIMIZER: &str = "optimizer.bpk";
 const STATE: &str = "state.json";
@@ -125,6 +127,9 @@ pub struct PayloadFiles {
     pub optimizer: FileFingerprint,
     /// Supplemental trainer JSON.
     pub state: FileFingerprint,
+    /// Detached EMA weights once the committed activation threshold is reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ema: Option<FileFingerprint>,
 }
 
 /// A file's exact length and SHA-256 digest.
@@ -162,6 +167,9 @@ pub struct Manifest {
     /// Logical Muon slices keyed by their parent momentum/decay owner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub muon_layout: Vec<MuonParent>,
+    /// EMA update cursor. Present even before a configured EMA activates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ema: Option<EmaMetadata>,
     /// Integrity checks for all payloads.
     pub files: PayloadFiles,
 }
@@ -288,7 +296,31 @@ pub fn stage_model<M: Module, S: Serialize>(
         None,
         optimizer,
         state,
+        None,
     )
+}
+
+/// Prepare the raw native state and optional EMA as one atomic commit.
+/// The EMA is a separate record; it never replaces the raw resumable model.
+pub(crate) fn publish_pretrain<S: Serialize>(
+    root: &Path,
+    metadata: Metadata,
+    model: &Model,
+    optimizer: &GroupedOptimizer,
+    state: &S,
+    ema: Option<&EmaState>,
+) -> Result<Published, CheckpointError> {
+    let pending = stage_records(
+        root,
+        metadata,
+        model.clone().into_record(),
+        None,
+        optimizer,
+        state,
+        ema,
+    )?;
+    let path = pending.publication().path.clone();
+    at(&path, pending.publish())
 }
 
 /// Prepare separate decoder and adapter records without exposing them.
@@ -313,6 +345,7 @@ pub(crate) fn stage_lora<M: Module, S: Serialize>(
         Some((adapters.clone().into_record(), merged_parameters)),
         optimizer,
         state,
+        None,
     )
 }
 
@@ -323,6 +356,7 @@ fn stage_records<S: Serialize>(
     adapters: Option<(ModuleRecord, Vec<Membership>)>,
     optimizer: &GroupedOptimizer,
     state: &S,
+    ema: Option<&EmaState>,
 ) -> Result<PendingCheckpoint, CheckpointError> {
     if metadata.precision != Precision::F32 {
         return Err(CheckpointError::Invalid("unsupported checkpoint precision"));
@@ -346,11 +380,20 @@ fn stage_records<S: Serialize>(
     };
     optimizer.save_state(&dir.join(OPTIMIZER))?;
     write_json(&dir.join(STATE), state)?;
+    let ema_file = ema
+        .and_then(EmaState::weights)
+        .map(|weights| {
+            weights.clone().into_record().save(dir.join(EMA_WEIGHTS))?;
+            validate_pack(&dir.join(EMA_WEIGHTS), optimizer.membership())?;
+            sync_and_hash(dir, EMA_WEIGHTS)
+        })
+        .transpose()?;
     let files = PayloadFiles {
         model: sync_and_hash(dir, WEIGHTS)?,
         adapters: adapter_fingerprint,
         optimizer: sync_and_hash(dir, OPTIMIZER)?,
         state: fingerprint(&dir.join(STATE))?,
+        ema: ema_file,
     };
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
@@ -363,6 +406,7 @@ fn stage_records<S: Serialize>(
         merged_parameters,
         optimizer: optimizer.config(),
         muon_layout: optimizer.muon_layout().to_vec(),
+        ema: ema.map(EmaState::metadata),
         files,
     };
     validate_pack(&dir.join(WEIGHTS), decoder_parameters(&manifest))?;
@@ -373,6 +417,7 @@ fn stage_records<S: Serialize>(
         files.optimizer.bytes,
         files.state.bytes,
         files.adapters.map_or(0, |file| file.bytes),
+        files.ema.map_or(0, |file| file.bytes),
     ]
     .into_iter()
     .try_fold(fingerprint.bytes, u64::checked_add)
@@ -410,10 +455,23 @@ pub fn verify(path: &Path) -> Result<Manifest, CheckpointError> {
         || manifest.metadata.precision != Precision::F32
         || (manifest.metadata.stage == Stage::Lora) != manifest.files.adapters.is_some()
         || manifest.files.adapters.is_some() != manifest.merged_parameters.is_some()
+        || (manifest.ema.is_some() && manifest.metadata.stage != Stage::Pretrain)
+        || (manifest.ema.as_ref().is_some_and(EmaMetadata::is_active)
+            != manifest.files.ema.is_some())
     {
         return Err(CheckpointError::Invalid(
             "manifest version, architecture digest or precision",
         ));
+    }
+    if let Some(ema) = manifest.ema {
+        ema.validate(
+            ema.config(),
+            manifest.metadata.step,
+            ema.last().valid_tokens,
+        )
+        .map_err(|_| {
+            CheckpointError::Invalid("inconsistent EMA parameters or committed boundary")
+        })?;
     }
     GroupedOptimizer::validate_checkpoint_layout(
         manifest.optimizer,
@@ -438,6 +496,13 @@ pub fn verify(path: &Path) -> Result<Manifest, CheckpointError> {
             "adapter payload checksum or length mismatch",
         ));
     }
+    if let Some(expected) = manifest.files.ema
+        && fingerprint(&path.join(EMA_WEIGHTS))? != expected
+    {
+        return Err(CheckpointError::Invalid(
+            "EMA payload checksum or length mismatch",
+        ));
+    }
     Ok(manifest)
 }
 
@@ -450,6 +515,45 @@ pub fn load_model(path: &Path, device: &Device) -> Result<(Model, Manifest), Che
     let model = Model::new(&manifest.metadata.model, &InitConfig::default(), device)?;
     let model = restore_model(path, model, &manifest)?;
     Ok((model, manifest))
+}
+
+/// Verify and load the detached EMA variant. This is inference/evaluation
+/// state, not the live decoder used by optimiser resume.
+pub fn load_ema(
+    path: &Path,
+    device: &Device,
+) -> Result<(Manifest, EmaMetadata, Model), CheckpointError> {
+    let manifest = verify(path)?;
+    let metadata = manifest
+        .ema
+        .ok_or(CheckpointError::Invalid("checkpoint has no EMA state"))?;
+    if manifest.files.ema.is_none() {
+        return Err(CheckpointError::Invalid(
+            "EMA has not activated at this checkpoint",
+        ));
+    }
+    validate_decoder_layout(&manifest)?;
+    let model = Model::new(&manifest.metadata.model, &InitConfig::default(), device)?;
+    let weights = restore_ema(path, model, &manifest)?.ok_or(CheckpointError::Invalid(
+        "EMA has not activated at this checkpoint",
+    ))?;
+    Ok((manifest, metadata, weights))
+}
+
+pub(crate) fn restore_ema(
+    path: &Path,
+    model: Model,
+    manifest: &Manifest,
+) -> Result<Option<Model>, CheckpointError> {
+    manifest
+        .files
+        .ema
+        .map(|_| {
+            let record = path.join(EMA_WEIGHTS);
+            validate_pack(&record, decoder_parameters(manifest))?;
+            Ok(model.try_load_record(ModuleRecord::load(record)?)?)
+        })
+        .transpose()
 }
 
 /// Verified native restore for an objective-specific module and supplemental

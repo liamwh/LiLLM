@@ -1662,6 +1662,7 @@ async fn model_export_publication_fences_cancel_and_recovers_renamed_bytes() {
             dtype: ExportDtype::F32,
             loops: None,
             gguf_quantisation: None,
+            weights: None,
         };
         let request_json = serde_json::to_value(&spec).unwrap();
         let payload =

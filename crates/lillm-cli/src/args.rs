@@ -339,6 +339,15 @@ pub enum Model {
         loops: Option<u32>,
         #[arg(long, value_enum)]
         quantisation: Option<Gguf>,
+        /// Select the detached EMA state at this checkpoint.
+        #[arg(long, conflicts_with = "average_with")]
+        ema: bool,
+        /// Earlier verified ancestors, oldest first; `--checkpoint` is the final source.
+        #[arg(long, value_delimiter = ',')]
+        average_with: Vec<Uuid>,
+        /// Optional nonnegative coefficients in oldest-first source order.
+        #[arg(long, value_delimiter = ',', requires = "average_with")]
+        average_weights: Option<Vec<f64>>,
         #[command(flatten)]
         submission: Submission,
     },

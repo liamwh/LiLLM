@@ -60,6 +60,7 @@ fn widened_residual_native_bundle_restores_logits_and_refuses_external_graphs() 
                 checkpoint_sha256: "5c".repeat(32),
                 step: OptimizerStep::new(0),
                 metrics_sha256: None,
+                weight_average: None,
                 licence: "Original local test fixture".into(),
             },
             &GenerationConfig {

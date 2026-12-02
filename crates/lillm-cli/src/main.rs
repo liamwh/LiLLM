@@ -7,6 +7,7 @@ mod args;
 mod data_jobs;
 mod inference_jobs;
 mod train_jobs;
+mod weight_selection;
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -357,6 +358,9 @@ async fn run(cli: Cli) -> Result<()> {
             dtype,
             loops,
             quantisation,
+            ema,
+            average_with,
+            average_weights,
             submission,
         }) => {
             let format = match format {
@@ -373,6 +377,16 @@ async fn run(cli: Cli) -> Result<()> {
                 Gguf::Q8 => GgufQuantisation::Q8_0,
                 Gguf::Q4 => GgufQuantisation::Q4KM,
             });
+            let weights = if ema {
+                Some(lillm_registry::specs::WeightSelection::Ema)
+            } else if average_with.is_empty() {
+                None
+            } else {
+                Some(lillm_registry::specs::WeightSelection::Tail {
+                    earlier_checkpoints: average_with,
+                    weights: average_weights,
+                })
+            };
             let export_id = request_id(&submission);
             submit(
                 &db,
@@ -384,6 +398,7 @@ async fn run(cli: Cli) -> Result<()> {
                     dtype,
                     loops,
                     gguf_quantisation,
+                    weights,
                 },
                 submission,
                 compact,

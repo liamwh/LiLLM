@@ -66,8 +66,8 @@ Defects found and fixed by these tests, each with a regression test:
 | A34 | Partial CPU | Dense and Loop GatedNorm, widened residual and hashed memory reload from canonical SafeTensors. External graph exports reject these native variants; strict Qwen rejects their configurations. Full variant workflows in Studio remain open. |
 | A35 | CPU fixture verified | The sampler accounts for unique and repeated raw positions, original bytes and distinct documents without counting EOS as raw text. Two passes and legacy cursor replay pass. The worker stops at an explicit epoch cap and records exact exposure in step, validation and summary records. |
 | A36 | Partial CPU | The metered prepare job fits difficulty on the eligible training prefix. CLI preview supplies the digest for an immutable recipe. Tests cover tied scores, empty buckets, transition, exact cursor replay and equal fixed-window multisets. The worker fixture completes both epochs and reports the observed histogram. HTTP preview and Studio remain open. |
-| A37 | Open | EMA and checkpoint averaging, independent arithmetic, provenance and export/eval parity. |
-| A38 | Partial CPU | CLI and HTTP compare validation on the same proven raw bytes. The two-run fixture independently checks valid tokens and estimated FLOPs at the crossing, verifies the checkpoint watermarks and digests, and replays the same result after a later event is appended. Wall time, energy and cost remain unavailable without aligned accounting evidence; shared-checkpoint adaptation comparisons are not exposed. |
+| A37 | CPU fixture verified | EMA restores its detached FP32 state exactly across a discarded micro-batch. Ordered uniform and weighted tail averages preserve provenance, tied weights and recurrent logits against independent arithmetic. The worker exports and scores both variants on the same held-out bytes without modifying raw weights or optimiser state. |
+| A38 | Partial CPU | CLI and HTTP compare five axes from checkpoint-pinned validation. The CPU fixture reconciles exact elapsed time and simulated bound charges through each evaluation, then replays the same evidence after a later event. Failed and replayed attempts enter the resource totals. Asynchronous wall feeds cannot attest the validation cut; shared-checkpoint adaptation comparisons remain open. |
 | A39 | Partial CPU | The worker counts FLOPs at actual packed dimensions and logical depth, records disjoint step-level host intervals, and reports MFU as unavailable on CPU. Reference tests cover dense RTX 3090 peak choices, overlap rejection, pause and discarded work accounting. Whole-job goodput and CUDA execution evidence remain open. |
 | A40 | Open | Fixed-TPP and minimum-horizon screening with comparable validation and explicit elimination evidence. |
 | A41 | Open | Persisted statistical unigram, bigram and trigram models with independent probability, held-out metric and generation checks. |
@@ -192,6 +192,21 @@ Snapshots marked v1 and v2 still read without the new columns. Hardware
 reference peaks come from [NVIDIA's GA102 whitepaper, table 9, pp. 44–45](https://www.nvidia.com/content/PDF/nvidia-ampere-ga-102-gpu-architecture-whitepaper-v2.1.pdf):
 35.6 TFLOP/s for non-tensor FP32 and 71 TFLOP/s for dense BF16 with FP32
 accumulation. These are not measured performance.
+
+## Averaged weights and matched-quality receipts
+
+The worker fixture trains four steps with EMA activation at step one. It
+exports and evaluates both the terminal EMA and a weighted tail of steps two
+and four. An independent f64 scorer reads the published SafeTensors and
+matches worker CE on the same held-out bytes. None of the derived outputs
+contains optimiser state.
+
+The comparison fixture sums booked joules and cost through the exact
+validation receipt, excluding later charges. The test tariff and power bound
+are simulated. The supervisor acknowledges a receipt without granting more
+work. Its active-time totals include verified failed and replayed attempts;
+missing duration or incompatible energy sources leave the affected axis
+unavailable.
 
 ## TinyStories acquisition
 

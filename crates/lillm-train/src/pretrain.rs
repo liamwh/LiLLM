@@ -27,6 +27,7 @@ use rand_chacha::ChaCha20Rng;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::averaging::{AveragingError, EmaState};
 use crate::checkpoint::{
     self, CheckpointError, CheckpointKind, Lineage, Manifest, Metadata, Parent, Published, Stage,
 };
@@ -433,6 +434,8 @@ pub struct StepReport {
     pub data_elapsed: Duration,
     /// Wall time spent in the optimiser, including required finite checks.
     pub optimizer_elapsed: Duration,
+    /// Host critical-path duration for the optional EMA update.
+    pub averaging_elapsed: Option<Duration>,
     /// Wall time for this accumulation and update.
     pub update_elapsed: Duration,
     /// Real valid targets per second over this accumulation and update.
@@ -566,6 +569,9 @@ pub enum TrainError {
     /// Optimiser error.
     #[error(transparent)]
     Optim(#[from] OptimError),
+    /// EMA update or state restore failed.
+    #[error(transparent)]
+    Averaging(#[from] AveragingError),
     /// Scheduler error.
     #[error(transparent)]
     Schedule(#[from] ScheduleError),
@@ -596,6 +602,7 @@ pub struct Trainer<C> {
     device: Device,
     model: Model,
     optimizer: GroupedOptimizer,
+    ema: Option<EmaState>,
     progress: Progress,
     cursor: C,
     schedule_origin: OptimizerStep,
@@ -624,12 +631,17 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
         let device = config.device.resolve()?.autodiff();
         let model = Model::new(&config.model, &config.seeds.init(), &device)?.train();
         let optimizer = GroupedOptimizer::for_model(&model, config.optimizer)?;
+        let ema = config
+            .ema
+            .map(|config| EmaState::new(config, &model, progress.step, progress.valid_tokens))
+            .transpose()?;
         Ok(Self {
             config,
             lineage,
             device,
             model,
             optimizer,
+            ema,
             progress,
             cursor,
             schedule_origin: OptimizerStep::ZERO,
@@ -731,12 +743,36 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
         let model = checkpoint::restore_model(path, model, &manifest)?;
         let mut optimizer = GroupedOptimizer::for_model(&model, snapshot.config.optimizer)?;
         checkpoint::restore_optimizer(path, &device, &mut optimizer, &manifest)?;
+        let ema = match (snapshot.config.ema, manifest.ema) {
+            (None, None) => None,
+            (Some(config), Some(metadata)) => {
+                let weights = if metadata.is_active() {
+                    checkpoint::restore_ema(path, model.valid(), &manifest)?
+                } else {
+                    None
+                };
+                Some(EmaState::restore(
+                    config,
+                    metadata,
+                    weights,
+                    &model,
+                    snapshot.progress.step,
+                    snapshot.progress.valid_tokens,
+                )?)
+            }
+            _ => {
+                return Err(TrainError::Provenance(
+                    "checkpoint EMA state disagrees with the immutable recipe",
+                ));
+            }
+        };
         Ok(Self {
             config: snapshot.config,
             lineage: manifest.metadata.lineage,
             device,
             model,
             optimizer,
+            ema,
             progress: snapshot.progress,
             cursor: snapshot.cursor,
             schedule_origin: snapshot.schedule_origin,
@@ -904,6 +940,13 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                 rate.multiplier,
             )?;
             let optimizer_elapsed = optimizer_started.elapsed();
+            let averaging_elapsed = if let Some(ema) = self.ema.as_mut() {
+                let start = Instant::now();
+                ema.commit(&model, step, next_valid)?;
+                Some(start.elapsed())
+            } else {
+                None
+            };
             self.model = model;
             self.cursor = pending.cursor;
             self.progress.step = step;
@@ -938,6 +981,7 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
                     forward_backward_elapsed: pending.forward_backward_elapsed,
                     data_elapsed: pending.data_elapsed,
                     optimizer_elapsed,
+                    averaging_elapsed,
                     update_elapsed,
                     tokens_per_second: pending.valid.get() as f64
                         / update_elapsed.as_secs_f64().max(1e-9),
@@ -1219,8 +1263,14 @@ impl<C: Clone + Eq + Serialize + DeserializeOwned> Trainer<C> {
             last_validation: self.last_validation,
             best_validation: self.best_validation,
         };
-        let published =
-            checkpoint::publish(root, metadata, &self.model, &self.optimizer, &snapshot)?;
+        let published = checkpoint::publish_pretrain(
+            root,
+            metadata,
+            &self.model,
+            &self.optimizer,
+            &snapshot,
+            self.ema.as_ref(),
+        )?;
         hooks.report(Event::Checkpoint(&published))?;
         Ok(published)
     }

@@ -49,6 +49,8 @@ mod metrics_snapshot;
 mod post_training;
 #[path = "cpu_fixture/resume.rs"]
 mod resume;
+#[path = "cpu_fixture/weight_averages.rs"]
+mod weight_averages;
 
 struct Worker(Child);
 
@@ -159,6 +161,7 @@ fn recipe(prepared: &Value) -> TrainConfig {
         max_grad_norm: 1.0,
         optimizer,
         schedule: Schedule::Constant,
+        ema: None,
         limits: Limits {
             max_steps: OptimizerStep::new(12),
             max_valid_tokens: None,
@@ -194,6 +197,19 @@ fn oracle(
     split: Split,
     loop_count: Option<u32>,
 ) -> OracleReport {
+    let device = Device::flex();
+    let (model, _) =
+        checkpoint::load_model(&home.join("checkpoints").join(&cp.path_digest), &device).unwrap();
+    oracle_model(home, run, &model, split, loop_count)
+}
+
+fn oracle_model(
+    home: &Path,
+    run: &RunRecord,
+    model: &lillm_core::model::Model,
+    split: Split,
+    loop_count: Option<u32>,
+) -> OracleReport {
     let data_root = home
         .join("datasets")
         .join(run.dataset_id.to_string())
@@ -206,7 +222,7 @@ fn oracle(
     let split_digest = hex::decode(&set.manifest().source_documents_sha256).unwrap();
     let plan = BatchConfig {
         rows: NonZeroUsize::MIN,
-        sequence_len: NonZeroUsize::new(16).unwrap(),
+        sequence_len: NonZeroUsize::new(model.config().shape().context_length).unwrap(),
         seed: run.seed,
         epochs: NonZeroUsize::MIN,
     };
@@ -219,9 +235,7 @@ fn oracle(
         .iter()
         .flat_map(|&q| b.segment_ids.iter().map(move |&k| q >= 0 && q == k))
         .collect();
-    let device = Device::flex();
-    let (model, _) =
-        checkpoint::load_model(&home.join("checkpoints").join(&cp.path_digest), &device).unwrap();
+    let device = model.device();
     let vocab = model.config().shape().vocab_size;
     let output = model
         .forward(ForwardInput {
@@ -347,6 +361,7 @@ enum Fixture {
     WidenedResidualResume,
     Ngram,
     NgramResume,
+    WeightAverages,
     Curriculum,
     Metrics,
     Resume,
@@ -570,6 +585,9 @@ async fn exercise_training(fixture: Fixture) {
         recipe.optimizer.embedding.rate.peak_decay = 0.001;
         recipe.diagnostics_every = Some(NonZeroU64::MIN);
     }
+    if matches!(fixture, Fixture::WeightAverages) {
+        weight_averages::configure(&mut recipe);
+    }
     assert_ne!(recipe.data.dataset, recipe.validation.unwrap().data.dataset);
     let config_file = home.join("train.toml");
     fs::write(&config_file, toml::to_string_pretty(&recipe).unwrap()).unwrap();
@@ -668,6 +686,10 @@ async fn exercise_training(fixture: Fixture) {
     );
     if post_training {
         post_training::verify(home, &db, &ledger, &run, &checkpoint).await;
+        return;
+    }
+    if matches!(fixture, Fixture::WeightAverages) {
+        weight_averages::verify(home, &db, &run, &checkpoint, &recipe).await;
         return;
     }
     let initial = db
@@ -854,6 +876,7 @@ async fn exercise_training(fixture: Fixture) {
         | Fixture::Resume
         | Fixture::WidenedResidualResume
         | Fixture::NgramResume
+        | Fixture::WeightAverages
         | Fixture::Curriculum
         | Fixture::PostTraining => {}
     }

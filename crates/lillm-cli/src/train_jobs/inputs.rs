@@ -306,6 +306,7 @@ pub(super) fn checkpoint_bytes(path: &Path, manifest: &Manifest) -> Result<u64> 
         files.optimizer.bytes,
         files.state.bytes,
         files.adapters.map_or(0, |f| f.bytes),
+        files.ema.map_or(0, |f| f.bytes),
     ]
     .into_iter()
     .try_fold(bytes, u64::checked_add)

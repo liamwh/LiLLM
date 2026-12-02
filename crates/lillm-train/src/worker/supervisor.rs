@@ -1,15 +1,16 @@
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use lillm_registry::specs::JobEnvelope;
 use lillm_registry::{
-    ClaimedJob, Db, JobEvent, JobFilter, JobQueue, JobRecord, JobStatus, Page, RegistryError,
-    SystemLiveness, Watchdog, WorkerIdentity,
+    ClaimedJob, Db, JobEvent, JobFilter, JobKind, JobQueue, JobRecord, JobStatus, Page,
+    RegistryError, SystemLiveness, Watchdog, WorkerIdentity,
 };
 use lillm_telemetry::energy::EnergyError;
-use lillm_telemetry::ledger::{Ledger, LedgerError, ReleaseReason};
+use lillm_telemetry::ledger::{Ledger, LedgerError, ReleaseReason, ValidationBoundary};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -20,7 +21,10 @@ use uuid::Uuid;
 
 use super::accounting::{Plan, Trial};
 use super::group::Group;
-use super::process::{self, DONE, GPU_BUSY, GRANT, HEARTBEAT, Launch, NEXT, READY};
+use super::process::{
+    self, DONE, GPU_BUSY, GRANT, HEARTBEAT, Launch, NEXT, READY, RECEIPT, VALIDATION,
+    ValidationFrame,
+};
 use super::{WorkerConfig, WorkerError, WorkerTiming};
 
 /// Own the project worker lifecycle until shutdown. Only a configured child
@@ -336,10 +340,17 @@ async fn run_attempt(
         };
         a.execute(config, &mut trial, &launch).await
     } else {
-        Ok((End::Budget("initial_permit_denied"), None))
+        Ok((End::Budget("initial_permit_denied"), None, Duration::ZERO))
     };
     match result {
-        Ok((end, status)) => a.settle(&mut trial, end, status).await,
+        Ok((end, status, active)) => {
+            if job.kind == JobKind::Pretrain
+                && let Err(error) = trial.record_attempt_time(a.id, active).await
+            {
+                tracing::error!(%error, "could not seal the attempt's active duration");
+            }
+            a.settle(&mut trial, end, status).await
+        }
         Err(error) => {
             if let Err(secondary) = trial
                 .session
@@ -423,16 +434,17 @@ impl Attempt<'_> {
         config: &mut WorkerConfig,
         trial: &mut Trial<'_>,
         launch: &Launch,
-    ) -> Result<(End, Option<ExitStatus>), WorkerError> {
+    ) -> Result<(End, Option<ExitStatus>, Duration), WorkerError> {
         if let Some(end) = self.fence().await? {
-            return Ok((end, None));
+            return Ok((end, None, Duration::ZERO));
         }
-        let work_deadline = Instant::now() + self.timing.max_runtime;
+        let started = Instant::now();
+        let work_deadline = started + self.timing.max_runtime;
         let (mut child, listener) = match process::spawn(&mut config.command) {
             Ok(process) => process,
             Err(error) => {
                 tracing::error!(%error, "could not launch worker child");
-                return Ok((End::Failed("spawn_failed"), None));
+                return Ok((End::Failed("spawn_failed"), None, Duration::ZERO));
             }
         };
         let locks = launch.home.join("locks");
@@ -451,14 +463,7 @@ impl Attempt<'_> {
         let group = Group::publish(&locks, pgid, boot_id)?;
         let mut socket = None;
         let driven = self
-            .drive(
-                &mut child,
-                listener,
-                &mut socket,
-                trial,
-                launch,
-                work_deadline,
-            )
+            .drive(&mut child, listener, &mut socket, trial, launch, started)
             .await
             .unwrap_or_else(|error| {
                 tracing::error!(%error, "stopping child after a supervision failure");
@@ -482,8 +487,9 @@ impl Attempt<'_> {
         let deadline = (Instant::now() + self.timing.silence())
             .min(work_deadline + self.timing.shutdown + self.timing.silence());
         group.wait_empty(boot_id, self.timing, deadline).await?;
+        let active = started.elapsed();
         Group::remove(&locks)?;
-        Ok((end, Some(exit)))
+        Ok((end, Some(exit), active))
     }
 
     async fn drive(
@@ -493,8 +499,9 @@ impl Attempt<'_> {
         socket: &mut Option<UnixStream>,
         trial: &mut Trial<'_>,
         launch: &Launch,
-        work_deadline: Instant,
+        started: Instant,
     ) -> Result<Control, WorkerError> {
+        let work_deadline = started + self.timing.max_runtime;
         let child_pid = child
             .id()
             .ok_or(WorkerError::Protocol("spawned child has no PID"))?;
@@ -523,6 +530,8 @@ impl Attempt<'_> {
         }
         self.send(channel, GRANT).await?;
         let mut step_deadline = Some(Instant::now() + self.timing.max_step);
+        let mut sealed = false;
+        let mut last_boundary = None;
         let mut poll = interval(self.timing.poll);
         poll.reset();
         loop {
@@ -533,8 +542,39 @@ impl Attempt<'_> {
                     return Ok(Control::Stop(End::Budget("work_deadline")));
                 }
                 message = channel.read_u8() => match message {
-                    Ok(NEXT) if step_deadline.is_some() => step_deadline = None,
-                    Ok(DONE) if step_deadline.is_some() => {
+                    Ok(NEXT) if step_deadline.is_some() || sealed => {
+                        step_deadline = None;
+                        sealed = false;
+                    }
+                    Ok(VALIDATION) if step_deadline.is_some() && self.claim.record.kind == JobKind::Pretrain => {
+                        let deadline = step_deadline.ok_or(WorkerError::Protocol("validation without permit"))?
+                            .min(work_deadline)
+                            .min(Instant::now() + self.timing.poll);
+                        let frame = timeout_at(deadline, ValidationFrame::receive(channel))
+                            .await
+                            .map_err(|_| WorkerError::Watchdog("validation request was incomplete"))??;
+                        if frame.sequence == 0 || last_boundary.is_some_and(|(sequence, step)| {
+                            frame.sequence <= sequence || frame.step < step
+                        }) {
+                            return Err(WorkerError::Protocol("validation boundaries are not ordered"));
+                        }
+                        last_boundary = Some((frame.sequence, frame.step));
+                        step_deadline = None;
+                        let deadline = work_deadline.min(Instant::now() + self.timing.poll);
+                        timeout_at(deadline, async {
+                            trial.record_validation(launch.attempt, ValidationBoundary {
+                                sequence: frame.sequence,
+                                optimizer_step: frame.step,
+                                event_sha256: frame.event_sha256,
+                            }, started).await?;
+                            self.send(channel, RECEIPT).await
+                        }).await.map_err(|_| WorkerError::Watchdog("could not seal validation boundary"))??;
+                        sealed = true;
+                        poll.reset();
+                        // The ACK never asks the ledger to authorise new work.
+                        continue;
+                    }
+                    Ok(DONE) if step_deadline.is_some() || sealed => {
                         let deadline = Instant::now() + self.timing.shutdown;
                         let status = timeout_at(deadline, child.wait()).await
                             .map_err(|_| WorkerError::Watchdog("child did not exit after completion"))??;
@@ -558,7 +598,7 @@ impl Attempt<'_> {
                 if let Some(end) = self.verify(trial).await? {
                     return Ok(Some(end));
                 }
-                if step_deadline.is_none() {
+                if step_deadline.is_none() && !sealed {
                     match timeout_at(Instant::now() + self.timing.poll, trial.session.tick()).await
                     {
                         Ok(Ok(_)) => {

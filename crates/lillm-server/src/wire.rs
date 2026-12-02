@@ -248,6 +248,9 @@ enum JobInputSpec {
         dtype: Dtype,
         loops: Option<u32>,
         gguf_quantisation: Option<Quantisation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schema(value_type = Option<WeightSelectionBody>)]
+        weights: Option<lillm_registry::specs::WeightSelection>,
     },
     ExportMetrics {
         export_id: Uuid,
@@ -262,6 +265,17 @@ enum JobInputSpec {
     Inspect {
         checkpoint_id: Uuid,
         request_json: Value,
+    },
+}
+
+#[derive(ToSchema)]
+#[allow(dead_code)]
+#[serde(tag = "variant", rename_all = "snake_case")]
+enum WeightSelectionBody {
+    Ema,
+    Tail {
+        earlier_checkpoints: Vec<Uuid>,
+        weights: Option<Vec<f64>>,
     },
 }
 
@@ -365,6 +379,7 @@ mod tests {
                 dtype: ExportDtype::F32,
                 loops: None,
                 gguf_quantisation: None,
+                weights: Some(lillm_registry::specs::WeightSelection::Ema),
             },
             JobSpec::ExportMetrics {
                 export_id: id,

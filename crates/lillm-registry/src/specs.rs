@@ -83,6 +83,49 @@ pub enum GgufQuantisation {
     Q4KM,
 }
 
+/// An inference-only weight variant at the selected source checkpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "variant", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WeightSelection {
+    /// Detached EMA weights from the source checkpoint.
+    Ema,
+    /// Strictly ordered raw ancestors, followed by the selected checkpoint.
+    Tail {
+        /// Earlier checkpoints in ascending optimiser-step order.
+        earlier_checkpoints: Vec<Uuid>,
+        /// Optional nonnegative coefficients in source order, including the final checkpoint.
+        weights: Option<Vec<f64>>,
+    },
+}
+
+impl WeightSelection {
+    /// Check bounds and uniqueness before admission or reading a source.
+    pub fn validate_for(&self, checkpoint: Uuid) -> Result<(), SpecError> {
+        if let Self::Tail {
+            earlier_checkpoints,
+            weights,
+        } = self
+            && (!(1..=15).contains(&earlier_checkpoints.len())
+                || earlier_checkpoints.contains(&checkpoint)
+                || earlier_checkpoints
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != earlier_checkpoints.len()
+                || weights.as_ref().is_some_and(|weights| {
+                    weights.len() != earlier_checkpoints.len() + 1
+                        || weights
+                            .iter()
+                            .any(|weight| !weight.is_finite() || *weight < 0.0)
+                        || weights.iter().all(|weight| *weight == 0.0)
+                }))
+        {
+            return Err(SpecError::Invalid("tail average needs 2..=16 distinct checkpoints in step order and matching positive total weight".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Job payloads. Every variant is `deny_unknown_fields`; unknown keys are a 422 at
 /// the API boundary and a validation error in the CLI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -226,6 +269,9 @@ pub enum JobSpec {
         loops: Option<u32>,
         /// GGUF quantisation (only with `Gguf`).
         gguf_quantisation: Option<GgufQuantisation>,
+        /// Derived weights when explicitly selected; otherwise use the raw checkpoint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weights: Option<WeightSelection>,
     },
     /// Derived typed Parquet export of run metrics.
     ExportMetrics {
@@ -356,6 +402,8 @@ impl JobEnvelope {
                 ));
             }
             JobSpec::ExportModel {
+                checkpoint_id,
+                weights,
                 format,
                 loops,
                 gguf_quantisation,
@@ -368,6 +416,9 @@ impl JobEnvelope {
                     return Err(SpecError::Invalid(
                         "gguf_quantisation is only valid for the gguf format".into(),
                     ));
+                }
+                if let Some(weights) = weights {
+                    weights.validate_for(*checkpoint_id)?;
                 }
             }
             JobSpec::Quantise { bits, .. } => {
@@ -519,6 +570,7 @@ mod tests {
                 dtype: ExportDtype::F32,
                 loops: None,
                 gguf_quantisation: None,
+                weights: Some(WeightSelection::Ema),
             },
             JobSpec::ExportMetrics {
                 export_id: id,
@@ -596,6 +648,7 @@ mod tests {
                 dtype: ExportDtype::F32,
                 loops: Some(0),
                 gguf_quantisation: None,
+                weights: None,
             },
             DeviceSelection::Cpu,
             None,
@@ -609,6 +662,7 @@ mod tests {
                 dtype: ExportDtype::F32,
                 loops: None,
                 gguf_quantisation: Some(GgufQuantisation::Q8_0),
+                weights: None,
             },
             DeviceSelection::Cpu,
             None,

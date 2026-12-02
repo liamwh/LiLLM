@@ -67,6 +67,7 @@ fn config(recurrent: bool, steps: u64) -> TrainConfig {
         max_grad_norm: 1.0,
         optimizer: OptimizerConfig::default(),
         schedule: Schedule::Constant,
+        ema: None,
         limits: Limits {
             max_steps: s(steps),
             max_valid_tokens: None,
@@ -316,6 +317,16 @@ fn dense_adamw_resume_replays_uncommitted_microbatch_exactly() {
 }
 
 #[test]
+fn delayed_ema_resume_replays_side_state_and_keeps_raw_weights_separate() {
+    let mut cfg = config(false, 5);
+    cfg.ema = Some(lillm_train::averaging::EmaConfig {
+        start: lillm_train::averaging::EmaStart::Steps { step: s(1) },
+        decay: lillm_train::averaging::EmaDecay::ValidTokens { half_life: 9.0 },
+    });
+    assert_resume_parity(cfg);
+}
+
+#[test]
 fn variable_depth_resume_replays_uncommitted_microbatch_exactly() {
     let mut cfg = config(true, 5);
     cfg.optimizer.matrix = MatrixOptimizer::Muon(Muon {
@@ -464,6 +475,39 @@ fn assert_resume_parity(mut cfg: TrainConfig) {
         complete.checkpoint.manifest.files.optimizer, completed.checkpoint.manifest.files.optimizer,
         "the final native optimiser state must match exactly for the same parameter IDs and values when checked through restart"
     );
+    if cfg.ema.is_some() {
+        let initial = &uninterrupted.checkpoints[0];
+        assert!(
+            initial.manifest.ema.is_some_and(|ema| !ema.is_active()),
+            "delayed policy persists before activation"
+        );
+        assert_eq!(
+            initial.manifest.files.ema, None,
+            "pending EMA must not invent weights"
+        );
+        assert!(
+            checkpoint::load_ema(&initial.path, &Device::flex()).is_err(),
+            "pending EMA is not a derived decoder"
+        );
+        let (_, expected_state, expected) =
+            checkpoint::load_ema(&complete.checkpoint.path, &Device::flex()).unwrap();
+        let (_, restored_state, restored) =
+            checkpoint::load_ema(&completed.checkpoint.path, &Device::flex()).unwrap();
+        assert_eq!(
+            expected_state, restored_state,
+            "resume preserves exact activation and update counts"
+        );
+        assert_eq!(
+            weights(&expected),
+            weights(&restored),
+            "EMA cannot include the discarded micro-batch"
+        );
+        assert_ne!(
+            weights(&expected),
+            weights(trainer.model()),
+            "derived EMA may not replace raw resumable weights"
+        );
+    }
 }
 
 fn join(mut a: Batch, b: Batch) -> Batch {

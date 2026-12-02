@@ -58,6 +58,7 @@ fn gated_norm_bundle_round_trips_dense_and_loop_but_graph_formats_refuse() {
                 checkpoint_sha256: "5c".repeat(32),
                 step: OptimizerStep::new(0),
                 metrics_sha256: None,
+                weight_average: None,
                 licence: "Original local test fixture".into(),
             },
             &GenerationConfig {

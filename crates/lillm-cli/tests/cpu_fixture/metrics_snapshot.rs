@@ -8,6 +8,7 @@ use lillm_registry::{Db, ExportStatus, JobRecord};
 use lillm_server::{ServerConfig, router};
 use lillm_telemetry::events::{EventKind, RawEvent, StreamId, StreamKind, TrainStepPayload};
 use lillm_telemetry::jsonl::{EventClock, JsonlLog};
+use lillm_telemetry::ledger::{EntryReason, Ledger, Page};
 use lillm_telemetry::parquet_export::{ExportManifest, PARQUET_FILE_NAME, read_back};
 use lillm_train::config::Sha256Digest;
 use serde_json::Value;
@@ -174,6 +175,14 @@ async fn comparison(app: &axum::Router, runs: [Uuid; 2], query: &str) -> Value {
 
 async fn check_matched_quality(app: &axum::Router, home: &Path, db: &Db, runs: [Uuid; 2]) {
     let report = comparison(app, runs, "threshold_bpb=10").await;
+    let ledger = Ledger::open(home.join("registry.sqlite3")).await.unwrap();
+    let booked = ledger
+        .history(Page {
+            after: 0,
+            limit: 1000,
+        })
+        .await
+        .unwrap();
     let mut checkpoints = [Uuid::nil(); 2];
     for (index, id) in runs.into_iter().enumerate() {
         let run = db.registry().get_run(id).await.unwrap().unwrap();
@@ -216,12 +225,12 @@ async fn check_matched_quality(app: &axum::Router, home: &Path, db: &Db, runs: [
                 EventKind::Validation
                     if event.payload["bpb"].as_f64().is_some_and(|q| q <= 10.0) =>
                 {
-                    reached = Some((event.sequence, event.payload));
+                    reached = Some((event.sequence, event.payload, Sha256Digest::of(line)));
                 }
                 _ => {}
             }
         }
-        let (sequence, mut validation) = reached.unwrap();
+        let (sequence, mut validation, event_digest) = reached.unwrap();
         let arm = if index == 0 { "baseline" } else { "candidate" };
         assert_eq!(
             report["axes"][0][arm]["value"].as_f64(),
@@ -236,6 +245,62 @@ async fn check_matched_quality(app: &axum::Router, home: &Path, db: &Db, runs: [
         assert_eq!(
             report["sources"][index]["streams"][0]["prefix_sha256"],
             Sha256Digest::of(&bytes[..prefix]).to_string()
+        );
+        let receipt = &report["sources"][index]["streams"][0]["validation_receipts"][0];
+        assert_eq!(
+            receipt["event_sha256"],
+            event_digest.to_string(),
+            "aligned resource receipt binds the exact persisted validation line"
+        );
+        assert_eq!(
+            receipt["sequence"], sequence,
+            "the receipt and crossing identify the same event"
+        );
+        let charge_id: Uuid = serde_json::from_value(receipt["charge_entry_id"].clone()).unwrap();
+        let reservation: Uuid = serde_json::from_value(receipt["reservation_id"].clone()).unwrap();
+        let through = booked
+            .iter()
+            .find(|row| row.id == charge_id)
+            .unwrap()
+            .sequence;
+        let (joules, cost) = booked
+            .iter()
+            .filter(|row| {
+                row.reservation_id == Some(reservation)
+                    && row.sequence <= through
+                    && row.reason == EntryReason::Charge
+            })
+            .fold((0, 0), |(j, e), row| {
+                (j + row.energy_joules.unwrap(), e + row.cost_micro_eur)
+            });
+        assert_eq!(
+            receipt["conservative_wall_joules"], joules,
+            "sum exact simulated bound charges through the receipt, never shutdown spend"
+        );
+        assert_eq!(
+            receipt["conservative_cost_micro_eur"], cost,
+            "booked cost reconciles without interpolation"
+        );
+        assert_eq!(
+            report["axes"][3][arm]["value"].as_f64(),
+            Some(joules as f64),
+            "charged joules at the exact validation boundary"
+        );
+        assert_eq!(
+            report["axes"][4][arm]["value"].as_f64(),
+            Some(cost as f64),
+            "cost at the exact validation boundary"
+        );
+        let elapsed = receipt["active_elapsed_ms"].as_u64().unwrap();
+        assert!(elapsed > 0, "supervisor recorded a positive active window");
+        assert_eq!(
+            report["axes"][1][arm]["value"].as_f64(),
+            Some(elapsed as f64),
+            "the ratio uses supervised active time, not the child timestamp"
+        );
+        assert_eq!(
+            report["sources"][index]["conservative_bound"]["watts_milli"], 1_000_000,
+            "test-only policy is labelled a conservative bound"
         );
         assert_eq!(
             fs::read(stream.path_in(&directory)).unwrap(),
@@ -259,10 +324,12 @@ async fn check_matched_quality(app: &axum::Router, home: &Path, db: &Db, runs: [
     }
     assert_eq!(report["axes"][0]["efficiency_gain"].as_f64(), Some(1.0));
     for axis in [1, 3, 4] {
-        assert_eq!(report["axes"][axis]["baseline"]["status"], "unavailable");
-        assert!(
-            report["axes"][axis]["efficiency_gain"].is_null(),
-            "no aligned wall receipt"
+        let baseline = report["axes"][axis]["baseline"]["value"].as_f64().unwrap();
+        let candidate = report["axes"][axis]["candidate"]["value"].as_f64().unwrap();
+        assert_eq!(
+            report["axes"][axis]["efficiency_gain"].as_f64(),
+            Some(baseline / candidate),
+            "ratio uses equal-source charged values"
         );
     }
     let pinned = format!(

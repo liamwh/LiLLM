@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener as StdListener, UnixStream as StdStream};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,38 @@ pub(super) const HEARTBEAT: u8 = 4;
 pub(super) const STOP: u8 = 5;
 pub(super) const GPU_BUSY: u8 = 6;
 pub(super) const DONE: u8 = 7;
+pub(super) const VALIDATION: u8 = 8;
+pub(super) const RECEIPT: u8 = 9;
+
+pub(super) struct ValidationFrame {
+    pub step: u64,
+    pub sequence: u64,
+    pub event_sha256: [u8; 32],
+}
+
+impl ValidationFrame {
+    pub fn send(&self, socket: &mut StdStream) -> io::Result<()> {
+        let mut frame = [0; 1 + 8 + 8 + 32];
+        let mut out = frame.as_mut_slice();
+        out.write_all(&[VALIDATION])?;
+        out.write_all(&self.step.to_be_bytes())?;
+        out.write_all(&self.sequence.to_be_bytes())?;
+        out.write_all(&self.event_sha256)?;
+        socket.write_all(&frame)
+    }
+
+    pub async fn receive(socket: &mut UnixStream) -> io::Result<Self> {
+        let step = socket.read_u64().await?;
+        let sequence = socket.read_u64().await?;
+        let mut event_sha256 = [0; 32];
+        socket.read_exact(&mut event_sha256).await?;
+        Ok(Self {
+            step,
+            sequence,
+            event_sha256,
+        })
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

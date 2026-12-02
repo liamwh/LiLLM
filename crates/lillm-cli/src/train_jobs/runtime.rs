@@ -7,12 +7,12 @@ use lillm_inference::generation::{
 };
 use lillm_inference::sampling::{Sampler, SamplingConfig, SamplingMode};
 use lillm_registry::JobKind;
-use lillm_registry::specs::DeviceSelection;
+use lillm_registry::specs::{DeviceSelection, WeightSelection};
 use lillm_telemetry::events::{
     EventKind, LifecyclePayload, Lineage as EventLineage, ResumePayload, SamplePayload,
 };
 use lillm_train::checkpoint::{self, Stage};
-use lillm_train::config::{DataIdentity, DeviceConfig, TrainConfig};
+use lillm_train::config::{DataIdentity, DeviceConfig, Sha256Digest, TrainConfig};
 use lillm_train::evaluation::{self, EvaluationOptions, EvaluationOutcome};
 use lillm_train::pretrain::{TrainError, Trainer, Validation};
 use lillm_train::worker::WorkerError;
@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::inputs::{self, Prepared, RegisteredCheckpoint};
 use super::reporting::{Attempt, validation_payload};
 use super::{Result, invalid};
+use crate::weight_selection::Sources;
 
 pub(super) fn pretrain(
     attempt: &mut Attempt,
@@ -172,6 +173,7 @@ struct EvaluationRecipe {
     max_batches: NonZeroU64,
     micro_batch_rows: NonZeroU64,
     loop_count: Option<u32>,
+    weights: Option<WeightSelection>,
     #[serde(default)]
     samples: Vec<SampleRequest>,
 }
@@ -211,7 +213,7 @@ impl EvaluationRecipe {
     fn summary(&self) -> Value {
         json!({"device": self.device, "data": self.data, "split": self.split,
             "max_batches": self.max_batches, "micro_batch_rows": self.micro_batch_rows,
-            "loop_count": self.loop_count, "sample_count": self.samples.len()})
+            "loop_count": self.loop_count, "sample_count": self.samples.len(), "weights": self.weights})
     }
 
     fn check_model(&self, model: &ModelConfig) -> Result<()> {
@@ -252,7 +254,10 @@ pub(super) fn evaluate(
 ) -> Result<()> {
     attempt.check_scope(run_id)?;
     let recipe = EvaluationRecipe::parse(text, device)?;
-    let (checkpoint, training_run, prepared) = attempt.reactor.block_on(async {
+    if let Some(weights) = &recipe.weights {
+        weights.validate_for(checkpoint_id)?;
+    }
+    let (checkpoint, training_run, prepared, derived_sources) = attempt.reactor.block_on(async {
         let registry = attempt.registry();
         let home = attempt.ctx.home();
         let checkpoint = RegisteredCheckpoint::lookup(home, &registry, checkpoint_id).await?;
@@ -269,15 +274,31 @@ pub(super) fn evaluate(
         if recipe.data.tokenizer != prepared.tokenizer.digest {
             return Err(invalid("evaluation tokenizer digest does not match the run"));
         }
-        Ok::<_, super::Error>((checkpoint, source, prepared))
+        let derived = if let Some(weights) = &recipe.weights {
+            Some(Sources::resolve(home, &registry, &checkpoint.record, weights).await?)
+        } else {
+            None
+        };
+        Ok::<_, super::Error>((checkpoint, source, prepared, derived))
     })?;
-    attempt.permit()?;
+    let averaging_started = derived_sources.as_ref().map(|_| std::time::Instant::now());
     let device = recipe.device.resolve()?;
-    let (model, loaded) = checkpoint::load_model(&checkpoint.path, &device)?;
-    checkpoint.check(&loaded)?;
-    if training_run.config_digest != loaded.architecture_digest
-        || recipe.data.tokenizer != loaded.metadata.data.tokenizer
-        || recipe.data.dataset == loaded.metadata.data.dataset
+    let (model, data, weight_average) = if let Some(sources) = derived_sources {
+        let averaged = sources.load(&device, |_| attempt.permit())?;
+        (
+            averaged.model,
+            averaged.provenance.data,
+            Some(averaged.provenance),
+        )
+    } else {
+        attempt.permit()?;
+        let (model, manifest) = checkpoint::load_model(&checkpoint.path, &device)?;
+        checkpoint.check(&manifest)?;
+        (model, manifest.metadata.data, None)
+    };
+    if training_run.config_digest != model.config().digest()
+        || recipe.data.tokenizer != data.tokenizer
+        || recipe.data.dataset == data.dataset
     {
         return Err(invalid(
             "evaluation requires the checkpoint architecture and tokenizer on a distinct held-out split",
@@ -294,8 +315,12 @@ pub(super) fn evaluate(
     )?;
     let start = source.start();
     let mut lifecycle = LifecyclePayload::new("evaluation_recipe_verified");
-    lifecycle.provenance =
-        Some(json!({"checkpoint_id": checkpoint_id, "recipe": recipe.summary()}));
+    lifecycle.provenance = Some(json!({
+        "checkpoint_id": checkpoint_id,
+        "recipe": recipe.summary(),
+        "weight_average": weight_average,
+        "averaging_ms": averaging_started.map(|start| u64::try_from(start.elapsed().as_millis())).transpose()?,
+    }));
     attempt.event(EventKind::Lifecycle, &lifecycle)?;
     let options = EvaluationOptions {
         max_batches: recipe.max_batches,
@@ -320,11 +345,15 @@ pub(super) fn evaluate(
     )?;
 
     let tokenizer_digest = prepared.tokenizer.digest.to_string();
+    let model_digest = match weight_average {
+        Some(derived) => Sha256Digest::of(&serde_json::to_vec(&derived)?).to_string(),
+        None => checkpoint.record.path_digest,
+    };
     let generator = Generator {
         model: &model,
         tokenizer: &prepared.tokenizer.model,
         device: &device,
-        model_digest: &checkpoint.record.path_digest,
+        model_digest: &model_digest,
         tokenizer_digest: &tokenizer_digest,
     };
     for sample in recipe.samples {

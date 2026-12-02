@@ -11,7 +11,7 @@ use lillm_core::config::{ModelConfig, TrainingLoops};
 use lillm_inference::bundle::{self, ExportError, VerifiedBundle};
 use lillm_inference::capability::{self, ExportTarget, GgufPrecision};
 use lillm_inference::{gguf, onnx, quantisation};
-use lillm_registry::specs::{ExportDtype, GgufQuantisation, JobSpec, ModelFormat};
+use lillm_registry::specs::{ExportDtype, GgufQuantisation, JobSpec, ModelFormat, WeightSelection};
 use lillm_registry::{Db, ExportKind, ExportRecord, ExportStatus};
 use lillm_train::config::Sha256Digest;
 use lillm_train::worker::ChildContext;
@@ -21,6 +21,7 @@ use uuid::Uuid;
 use self::artefact::{Build, Evidence, Scratch, exists, install};
 use super::source::Source;
 use super::{JobResult, check_depth, check_running, db, device, invalid};
+use crate::weight_selection::Sources;
 
 /// Recheck the manifest identity and every downloadable member of a verified
 /// export without touching its original training checkpoint.
@@ -50,6 +51,7 @@ pub(crate) async fn export_model(child: ChildContext) -> JobResult {
         dtype,
         loops,
         gguf_quantisation,
+        ref weights,
     } = child.envelope().spec
     else {
         return Err(invalid("not a model export job").into());
@@ -63,18 +65,15 @@ pub(crate) async fn export_model(child: ChildContext) -> JobResult {
             GgufQuantisation::Q4KM => GgufPrecision::Q4KM,
         }),
     };
-    execute(
-        child,
-        Request {
-            export_id,
-            checkpoint_id,
-            target,
-            loops,
-            rejected: (dtype != ExportDtype::F32)
-                .then_some("only FP32 portable exports are qualified"),
-        },
-    )
-    .await
+    let request = Request {
+        export_id,
+        checkpoint_id,
+        target,
+        loops,
+        weights: weights.clone(),
+        rejected: (dtype != ExportDtype::F32).then_some("only FP32 portable exports are qualified"),
+    };
+    execute(child, request).await
 }
 
 /// Publish a packed INT8/INT4 copy with matched raw held-out evaluation.
@@ -99,6 +98,7 @@ pub(crate) async fn quantise(child: ChildContext) -> JobResult {
         checkpoint_id: *checkpoint_id,
         target: Target::Packed(precision),
         loops: None,
+        weights: None,
         rejected: precision
             .is_none()
             .then_some("native PTQ requires symmetric per-tensor INT8 or packed INT4"),
@@ -158,6 +158,7 @@ struct Request {
     checkpoint_id: Uuid,
     target: Target,
     loops: Option<u32>,
+    weights: Option<WeightSelection>,
     rejected: Option<&'static str>,
 }
 
@@ -350,8 +351,18 @@ async fn prepare(
         Target::SafeTensors => scratch.output(),
         _ => scratch.canonical(),
     };
-    child.authorize_step()?;
-    let model = source.load(&device)?;
+    let (model, weight_average) = if let Some(weights) = &request.weights {
+        let sources =
+            Sources::resolve(child.home(), &db.registry(), &source.record, weights).await?;
+        let averaged = sources.load(&device, |_| Ok(child.authorize_step()?))?;
+        (
+            averaged.model,
+            Some(serde_json::to_value(averaged.provenance)?),
+        )
+    } else {
+        child.authorize_step()?;
+        (source.load(&device)?, None)
+    };
     child.authorize_step()?;
     let canonical_report = bundle::publish(
         &canonical,
@@ -361,6 +372,7 @@ async fn prepare(
             checkpoint_sha256: source.digest.to_string(),
             step: source.manifest.metadata.step,
             metrics_sha256: metrics_digest(&source.record.metrics_json)?,
+            weight_average,
             licence,
         },
         &bundle::GenerationConfig {

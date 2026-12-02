@@ -87,6 +87,7 @@ fn source(step: u64) -> Provenance {
         checkpoint_sha256: hex::encode(Sha256::digest(format!("local fixture step {step}"))),
         step: OptimizerStep::new(step),
         metrics_sha256: None,
+        weight_average: None,
         licence: "Original local test fixture".into(),
     }
 }

@@ -8,7 +8,7 @@ use super::{
     SourceHealth,
 };
 use crate::ledger::{
-    Actor, IntervalMeasurement, Ledger, ReleaseOutcome, ReleaseReason, Reservation,
+    Actor, EntryId, IntervalMeasurement, Ledger, ReleaseOutcome, ReleaseReason, Reservation,
 };
 
 /// Reservation-scoped worker accounting. Call `run_step` or obtain a true
@@ -118,6 +118,14 @@ impl<'a> AccountingSession<'a> {
     /// Charges the interval since the last verified reading. Missing, stale,
     /// reset and unchanged readings never create zero-cost ledger entries.
     pub async fn tick(&mut self) -> Result<EnergyReferenceEvent, EnergyError> {
+        self.tick_with_entry().await.map(|(event, _, _)| event)
+    }
+
+    /// Settles a completed unit and returns the immutable charge identity and
+    /// local monotonic cut. A delayed wall feed does not sample at the request.
+    pub async fn tick_with_entry(
+        &mut self,
+    ) -> Result<(EnergyReferenceEvent, EntryId, Instant), EnergyError> {
         if self.final_accounted {
             return Err(EnergyError::BudgetStopped);
         }
@@ -177,7 +185,10 @@ impl<'a> AccountingSession<'a> {
         Ok(())
     }
 
-    async fn book(&mut self, final_interval: bool) -> Result<EnergyReferenceEvent, EnergyError> {
+    async fn book(
+        &mut self,
+        final_interval: bool,
+    ) -> Result<(EnergyReferenceEvent, EntryId, Instant), EnergyError> {
         let kind = self.source.kind();
         if self.pending.is_none() {
             let reading = self.source.read()?;
@@ -269,7 +280,7 @@ impl<'a> AccountingSession<'a> {
                     EnergyError::Invalid("monotonic clock moved backwards".to_owned())
                 })?,
         )?;
-        Ok(EnergyReferenceEvent {
+        let event = EnergyReferenceEvent {
             ts: reading.utc,
             elapsed_ms,
             source_kind: kind,
@@ -286,7 +297,8 @@ impl<'a> AccountingSession<'a> {
             } else {
                 Quality::Measured
             },
-        })
+        };
+        Ok((event, outcome.entry_id, reading.monotonic))
     }
 }
 

@@ -1,3 +1,5 @@
+use lillm_telemetry::ledger::VerifiedBound;
+use lillm_train::config::Sha256Digest;
 use lillm_train::matched_quality::{self, AxisResult, Comparison, CrossingOutcome, CrossingRule};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -73,6 +75,8 @@ pub(super) struct RunEvidence {
     pub tokenizer_sha256: String,
     pub raw_coverage_sha256: String,
     pub evaluation_policy_sha256: String,
+    /// Energy and cost based on an approved whole-host bound, never a meter reading.
+    pub conservative_bound: Option<BoundEvidence>,
     pub streams: Vec<StreamEvidence>,
 }
 
@@ -81,6 +85,58 @@ pub(super) struct StreamEvidence {
     pub attempt_id: Uuid,
     pub inclusive_watermark: u64,
     pub prefix_sha256: String,
+    /// Immutable supervisor receipts that matched a committed validation event exactly.
+    pub validation_receipts: Vec<ReceiptEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub(super) struct BoundEvidence {
+    watts_milli: u64,
+    tariff_micro_eur_per_kwh: i64,
+}
+
+impl BoundEvidence {
+    pub(super) fn new(bound: VerifiedBound) -> Self {
+        Self {
+            watts_milli: bound.watts_milli,
+            tariff_micro_eur_per_kwh: bound.tariff_micro_eur_per_kwh,
+        }
+    }
+
+    pub(super) fn energy_policy(self) -> Sha256Digest {
+        Sha256Digest::of(
+            format!(
+                "supervised_conservative_whole_host_joules_v1:{}",
+                self.watts_milli
+            )
+            .as_bytes(),
+        )
+    }
+
+    pub(super) fn cost_policy(self) -> Sha256Digest {
+        Sha256Digest::of(
+            format!(
+                "supervised_conservative_whole_host_charged_v1:{}:{}",
+                self.watts_milli, self.tariff_micro_eur_per_kwh,
+            )
+            .as_bytes(),
+        )
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(super) struct ReceiptEvidence {
+    pub sequence: u64,
+    pub optimizer_step: u64,
+    pub event_sha256: String,
+    pub reservation_id: Uuid,
+    pub charge_entry_id: Option<Uuid>,
+    /// Cumulative supervisor monotonic active time; null when a prior attempt is unverified.
+    pub active_elapsed_ms: Option<u64>,
+    /// Cumulative whole-host energy charged as a bound, not physical measurement.
+    pub conservative_wall_joules: Option<u64>,
+    /// Cumulative booked cost under the bound; no interpolation of ledger charges.
+    pub conservative_cost_micro_eur: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]

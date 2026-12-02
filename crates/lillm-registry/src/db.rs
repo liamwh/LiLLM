@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use jiff::Timestamp;
+use lillm_telemetry::ledger::{self, LedgerError, ValidationReceipt};
 use lillm_telemetry::migration::{self, MigrationError, SqlMigration};
 use lillm_telemetry::units::MicroEuros;
 use serde::{Deserialize, Serialize};
@@ -201,6 +202,17 @@ impl Db {
     /// Access the durable job queue with the default watchdog timings.
     pub fn jobs(&self) -> JobQueue<'_> {
         JobQueue::new(self)
+    }
+
+    /// Read immutable supervisor receipts through one checkpoint watermark.
+    pub async fn validation_receipts(
+        &self,
+        run: Uuid,
+        attempt: Uuid,
+        watermark: u64,
+        limit: u32,
+    ) -> Result<Vec<ValidationReceipt>, LedgerError> {
+        ledger::validation_receipts(&self.pool, run, attempt, watermark, limit).await
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {

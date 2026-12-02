@@ -54,6 +54,9 @@ pub struct Provenance {
     pub step: OptimizerStep,
     /// Digest of source metrics, if available.
     pub metrics_sha256: Option<String>,
+    /// Versioned derivation record for EMA or finite checkpoint-average weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_average: Option<serde_json::Value>,
     /// Weight and tokenizer licensing terms or caveat.
     pub licence: String,
 }
@@ -362,9 +365,32 @@ fn validate_provenance(source: &Provenance) -> Result<(), ExportError> {
             .is_some_and(|sha| !sha256(sha))
         || source.licence.trim().is_empty()
         || source.licence.len() > 4096
+        || source.weight_average.as_ref().is_some_and(|value| {
+            let anchor = match value
+                .pointer("/variant/kind")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("ema") => value.pointer("/variant/source"),
+                Some("tail") => value
+                    .pointer("/variant/sources")
+                    .and_then(serde_json::Value::as_array)
+                    .filter(|sources| (2..=16).contains(&sources.len()))
+                    .and_then(|sources| sources.last())
+                    .and_then(|source| source.get("checkpoint")),
+                _ => None,
+            };
+            !anchor.is_some_and(|anchor| {
+                anchor
+                    .get("manifest_sha256")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(source.checkpoint_sha256.as_str())
+                    && anchor.get("step").and_then(serde_json::Value::as_u64)
+                        == Some(source.step.get())
+            })
+        })
     {
         return Err(invalid(
-            "source checkpoint/metrics digests or licence are invalid",
+            "source checkpoint/metrics digests, weight derivation or licence are invalid",
         ));
     }
     Ok(())
