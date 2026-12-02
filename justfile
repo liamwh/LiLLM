@@ -49,6 +49,12 @@ lint:
 fe-install:
     @cd frontend && bun install
 
+# Run the LiLLM Studio dev server (SvelteKit + Vite via Bun; once the app is created).
+fe-dev:
+    @cd frontend && bun run dev
+
+alias dev := fe-dev
+
 # ---- Documentation ----------------------------------------------------------
 
 # Lint all Markdown.
