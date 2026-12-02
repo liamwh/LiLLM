@@ -37,8 +37,8 @@ skip_untracked = false
 pre_bump_hooks = ["./scripts/bump-cargo-version.sh {{version}}"]
 post_bump_hooks = []
 
-# Allowed scopes: the seven workspace crates, the Studio frontend and the
-# repository-level areas. `version` is the scope cog gives its own bump commits.
+# `studio` is the application scope; retain `frontend` for frontend tooling
+# and existing commits. `version` is the scope cog uses for version bumps.
 # An unlisted scope fails `cog verify` and `cog check`.
 scopes = [
     "core",
@@ -49,6 +49,7 @@ scopes = [
     "server",
     "cli",
     "frontend",
+    "studio",
     "configs",
     "experiments",
     "fixtures",
