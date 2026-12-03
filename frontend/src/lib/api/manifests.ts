@@ -67,3 +67,22 @@ export const TokenizerManifest = Schema.Struct({
 	trained_at: Schema.optional(Schema.NullOr(Schema.String))
 });
 export type TokenizerManifest = typeof TokenizerManifest.Type;
+
+/** Recurrence facts of a registered model configuration (`ConfigView.config_json`). */
+export const ModelFacts = Schema.Struct({
+	family: Schema.String,
+	shape: Schema.Struct({ context_length: Count, n_q_heads: Count, n_layers: Count }),
+	loop: Schema.optional(
+		Schema.NullOr(
+			Schema.Struct({
+				prelude_layers: Count,
+				core_layers: Count,
+				coda_layers: Count,
+				max_inference_loops: Count,
+				train_loops: Schema.optional(Schema.NullOr(Count)),
+				variable_loops: Schema.optional(Schema.NullOr(Schema.Struct({ min: Count, max: Count })))
+			})
+		)
+	)
+});
+export type ModelFacts = typeof ModelFacts.Type;

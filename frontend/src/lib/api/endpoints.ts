@@ -102,3 +102,10 @@ export const ledger = (after: number, limit: number) => get('/energy/ledger', C.
 export const approve = (body: Body['Approve']) => post('/energy/approval', C.Created, body);
 export const releaseReserve = (body: Body['Release']) => post('/energy/reserve/release', C.Released, body);
 export const ledgerCsvUrl = '/api/v1/energy/ledger.csv';
+
+/** Reports whose rich structure the Studio shows verbatim; decoded as JSON values. */
+export const matchedQuality = (baseline: string, candidate: string) =>
+	get('/experiments/matched-quality', Schema.Unknown, { baseline, candidate });
+export const fixedTpp = (runId: string) => get(`/experiments/fixed-tpp/${id(runId)}`, Schema.Unknown);
+export const snapshot = (query: { run_id?: string; job_id?: string; stream: C.StreamName; after?: number; limit?: number }) =>
+	get('/events/snapshot', C.Snapshot, query);
