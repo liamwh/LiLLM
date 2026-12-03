@@ -63,6 +63,9 @@ experiments/results/
 # ...but never Rust source modules that happen to carry those names.
 !crates/**/src/shards/
 !crates/**/src/checkpoints/
+# ...and the Studio route directories that carry the same names.
+!frontend/src/routes/runs/
+!frontend/src/routes/checkpoints/
 /artifacts/
 /models/
 /cache/
